@@ -177,3 +177,7 @@ pyrightconfig.json
 
 .gitleaks.toml
 
+# Local working drafts & unindexed assets
+docs/draft/
+
+

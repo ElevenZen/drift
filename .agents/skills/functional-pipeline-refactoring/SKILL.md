@@ -2,23 +2,25 @@
 name: functional-pipeline-refactoring
 description: >-
   Use this skill when writing, auditing, or refactoring multi-stage data pipelines,
-  sequence/interval algorithms, 2D matrix transformations, parsers, or diff/patch
-  transformations in Drift. Provides concrete before/after functional refactoring
-  patterns (filter/star_filter -> map -> zip -> starmap, SpliceSpan + splice_spans
-  single-pass gap-interleaving, itertools.accumulate coordinate shifting,
-  positive/zero interval partitioning with bisect, context-bound frozen dataclass
-  pipeline records, 2D matrix transpose pipelines, and odd-arity choose/branch matching).
+  sequence/interval algorithms, 2D matrix transformations, dict transformations,
+  multi-error validators, parsers, or diff/patch transformations in Drift. Provides
+  10 concrete before/after functional refactoring patterns (filter/star_filter -> map ->
+  zip -> starmap, SpliceSpan + splice_spans single-pass gap-interleaving,
+  itertools.accumulate coordinate shifting, positive/zero interval partitioning with
+  bisect, context-bound frozen dataclass pipeline records, 2D matrix transpose
+  pipelines, odd-arity choose/branch matching, dict(starmap(...)) + multi-error
+  collection, and eager choose vs lazy branch pitfalls).
 ---
 
 # Functional Pipeline & Sequence Algorithm Refactoring Guide
 
-When implementing or auditing multi-stage transformations in Drift (such as `src/drift/adopt/`, `src/drift/render/`, or `src/drift/primitives/`), apply the following 8 patterns to eliminate nested comprehensions, positional tuple indexing, index loops, ad-hoc string boundary munging, and redundant passes.
+When implementing or auditing multi-stage transformations in Drift (such as `src/drift/adopt/`, `src/drift/config/`, `src/drift/render/`, or `src/drift/primitives/`), apply the following 10 patterns to eliminate nested comprehensions, procedural validation loops, positional tuple indexing, index loops, eager branch allocation bugs, ad-hoc string boundary munging, and redundant passes.
 
 ---
 
 ## Pattern 1: Decompose Nested Comprehensions into Linear `filter/star_filter -> map -> zip -> starmap` Stages
 
-Avoid multi-clause comprehensions that bind intermediate variables via `for y in [expr]` or interleave filtering and projection in a single expression. Break them into named, single-purpose functional stages, and always use the **tuple-unpacking triad (`star_filter`, `star_partition`, `starmap`)** when operating on `enumerate(...)` or `zip(...)` instead of indexing `item[0]` / `item[1]`.
+Avoid multi-clause comprehensions that bind intermediate variables via `for y in [expr]` or interleave filtering and projection in a single expression. Break them into named, single-purpose functional stages, always use the **tuple-unpacking triad (`star_filter`, `star_partition`, `starmap`)** when operating on `enumerate(...)` or `zip(...)` instead of indexing `item[0]` / `item[1]`, and **explicitly type-annotate the target variable of multi-step or multi-line functional call chains** (`existing_files: Tuple[Path, ...] = tuple(...)`) so readers immediately see each stage's output type without tracing nested higher-order calls from the inside out.
 
 ### Before (Anti-Pattern: Nested Multi-Clause Comprehension & Positional Tuple Indexing)
 ```python
@@ -44,16 +46,16 @@ pos_clean_spans = [
 ]
 ```
 
-### After (Canonical: Linear `filter -> map -> zip -> star_filter -> starmap`)
+### After (Canonical: Linear `filter -> map -> zip -> star_filter -> starmap` with Explicit Stage Type Hints)
 ```python
-candidate_pos_rh = tuple(filter(
+candidate_pos_rh: Tuple[DiffUnit, ...] = tuple(filter(
     lambda e: (
         (e.unit_type != DiffUnitType.EQUAL or e.dst_end == len(h_tokens))
         and bisect_right(pos_conf_ends, e.r_start) == bisect_left(pos_conf_starts, e.r_end)
     ),
     rh_pos,
 ))
-pos_t_ranges = tuple(map(
+pos_t_ranges: Tuple[Tuple[int, int], ...] = tuple(map(
     lambda tr_sub: (tr_sub[0].src_start, tr_sub[-1].src_end),
     map(
         lambda e: tr_pos[bisect_right(tr_pos_ends, e.r_start) : bisect_left(tr_pos_starts, e.r_end)],
@@ -70,7 +72,7 @@ valid_pos_clean = star_filter(
     lambda _e, _t_rng, repl: repl is not None,
     zip(candidate_pos_rh, pos_t_ranges, pos_replacements),
 )
-pos_clean_spans = tuple(starmap(
+pos_clean_spans: Tuple[_DerenderSpan, ...] = tuple(starmap(
     lambda e, t_rng, repl: _DerenderSpan(
         t_start=t_rng[0],
         t_end=t_rng[1],
@@ -155,12 +157,13 @@ When projecting or merging intervals along a shared 1D coordinate axis (such as 
 
 ---
 
-## Pattern 5: Context-Bound Frozen Dataclasses with Semantic `@property` Methods
+## Pattern 5: Context-Bound Frozen Dataclasses with Semantic `@property` / `@cached_property` Methods
 
-Never pass multi-element positional tuples (`raw[0]`, `raw[5]`, `pair[1][0]`) across internal pipeline stages, and avoid threading parent context objects repeatedly through helper closures.
-1. Define a `@dataclass(frozen=True)` (e.g., `_RawHunk`, `_DerenderSpan`, `_TokenOpcode`).
+Never pass multi-element positional tuples (`raw[0]`, `raw[5]`, `pair[1][0]`) across internal pipeline stages, avoid threading parent context objects repeatedly through helper closures, and **never** use `field(init=False)` + `object.__setattr__` on frozen dataclasses:
+1. Define a `@dataclass(frozen=True)` (e.g., `_RawHunk`, `_DerenderSpan`, `_TokenOpcode`, `DeliveryInspectionContext`, `EnvResolve`).
 2. **Bind Parent Context When Representing Slices**: When a pipeline record represents a slice of 1–2 parent objects (e.g., `_TokenOpcode` over `line_a: TokenizedLine` and `line_b: TokenizedLine`), store references to those parent objects on the dataclass so slice projections (`op.a_tokens`, `op.a_kinds`) and predicates (`op.is_space_only_equal`, `op.has_non_space_tokens`, `op.signature_tokens`) become zero-argument `@property` methods.
-3. Attach stage-transition conversions as methods on the source dataclass (e.g., `span.to_clean_hunk(t_tokens)`, `span.to_splice_span()`, `op.to_a_splice_span()`).
+3. **Pure Methods / `@cached_property` Over Eager `field(init=False)`**: Derive context-bound checks or expensive projections via methods (`ctx.check_is_symlink_pointing_into_drift_root(path)`) or `@functools.cached_property` (`env_resolve.impact`) rather than running eager `resolve()` I/O or `object.__setattr__` in `__post_init__`.
+4. Attach stage-transition conversions as methods on the source dataclass (e.g., `span.to_clean_hunk(t_tokens)`, `span.to_splice_span()`, `op.to_a_splice_span()`).
 
 ---
 
@@ -228,11 +231,56 @@ return branch(
 
 ---
 
+## Pattern 9: Functional Dictionary Construction (`dict(starmap(...))`) & Multi-Error Validation Collection
+
+Avoid procedural `for`-loops that append to `errors = []` or build dictionaries key-by-key, never silently filter out invalid user entries inside comprehensions (`{... if isinstance(v, dict)}`), and **never short-circuit on the first error** via `next(...)`, `errors[0]` / `conflicts[0]` slicing, or early `raise` inside element parsers when sibling entries can be validated independently.
+
+1. **Functional Dictionary Transformations**: Compose `star_filter` and `dict(starmap(...))` over `.items()` so non-matching types raise `ConfigError` inside the element parser instead of being silently dropped.
+2. **Functional Multi-Error Collection**: Project each candidate item to `Tuple[str, ...]` (or `Optional[str]`) via a pure `_check_*` helper and collect all errors in a single pass with `tuple(chain.from_iterable(starmap(_check_entry, mapping.items())))` (or `filter(None, ...)`), raising a single joined `ConfigError("\n".join(errors))`.
+3. **Outcome-Tuple `(result, err)` Collection Across Multi-Entry Parsers**: When each element requires full parsing/transformation that may itself raise `ConfigError` (e.g., `_parse_hook_subtable`, `parse_hook_spec`, `RenderEngineRegistry.overlay`), wrap element parsing in a pure `_capture_config_err(fn)` helper returning `Tuple[Optional[T], Optional[str]]`, map across **all** entries first, raise all collected errors together if any failed, and materialize the dictionary/tuple from the validated results.
+
+### Canonical Template
+```python
+def _check_spec_entry(hook_name: Any, spec: Any) -> Tuple[str, ...]:
+    if not isinstance(hook_name, str) or not hook_name:
+        return ("PackageHooks.specs keys must be non-empty strings.",)
+    if not isinstance(spec, HookSpec):
+        return (f"Hook '{hook_name}' must be a HookSpec instance, got {type(spec).__name__}.",)
+    return _collect_hook_spec_details(hook_name, spec)
+
+errors: Tuple[str, ...] = tuple(
+    chain.from_iterable(starmap(_check_spec_entry, self.specs.items()))
+)
+if errors:
+    raise ConfigError("\n".join(errors))
+```
+
+---
+
+## Pattern 10: Eager `choose()` vs Lazy `branch()` Pitfalls, Pathlib Algebra & Set-Intersection Matching
+
+Misusing `choose()` vs `branch()` or writing defensive/heuristic path checks causes subtle runtime bugs, `IndexError` crashes, wasted allocations, or Pyright narrowing errors:
+
+1. **Never pass `replace(...)`, constructors, I/O, or sequence/dict indexing to `choose()`**: Python evaluates all arguments to `choose(cond, expensive_expr, fallback)` **before** entering `choose()` — e.g., `choose(cond, all_steps, (steps[-1],))` crashes with `IndexError` when `steps` is empty even if `cond` is `True`! Always use `branch(cond, lambda: ..., lambda: ...)` whenever any branch allocates, touches I/O, indexes a collection, or may raise.
+2. **`branch()` Invokes Its Winning Callable Immediately**:
+   - `env_ctx = branch(exec_flags.load_envs, self.ctx.package_envs, nullcontext)` **calls** `self.ctx.package_envs()` or `nullcontext()` and returns the **context manager instance** — write `with env_ctx:`, **never** `with env_ctx():`!
+   - Conversely, `choose(cond, fn_a, fn_b)` returns `fn_a` or `fn_b` **uncalled**, which is ideal when selecting a handler function `trigger_fn = choose(is_source, _run_source, _run_installed)` to invoke later.
+3. **Pyright Narrowing Across `lambda:` Captures**: Static type checkers do not narrow `Optional[T]` variables captured inside `lambda:` closures if the outer variable could theoretically be rebound. Bind a non-optional local (`resolved_base: Path = base_dir`) after an early `if base_dir is None: return ...` guard before referencing it inside `branch(..., lambda: resolved_base / p, ...)`.
+4. **Pathlib Identity Algebra & Canonical `Path` Set Intersections**:
+   - Never write `branch(sub != Path("") and sub != Path("."), lambda: base / sub, lambda: base)` — in `pathlib`, `base / Path("") == base / Path(".") == base` holds unconditionally, so write `base / sub` directly.
+   - Prefer exact set membership on canonical `Path` endpoints (e.g., matching `stage_plan` mutating `dst_path`s against `install_plan.skipped` `src_path`s) over fragile `.parts` substring/segment heuristics.
+
+---
+
 ## Refactoring Audit Checklist
 
 Before finalizing any pipeline module, verify:
 - [ ] Are there any multi-clause comprehensions (`for ... for ... if ...`) that should be decomposed into `filter/star_filter -> map -> zip -> starmap`?
 - [ ] Are any `filter()` or `partition()` calls indexing tuple elements (`pair[0]`, `item[2]`) instead of unpacking via `star_filter()` or `star_partition()`?
+- [ ] Are dictionary transformations using `dict(starmap(...))` + `star_filter(...)`, and do validators/parsers collect **all** errors across every entry/sub-table instead of stopping at the first error (`next(...)`, `errors[0]`, or early `raise` in a loop)?
+- [ ] Are `choose()` calls strictly free of eager `replace(...)` allocations, constructor calls, `seq[-1]` / `d[k]` indexing, or side effects (using `branch()` with `lambda:` instead)?
+- [ ] When `branch()` selects a `@contextmanager` or `nullcontext`, is the returned context manager used directly (`with env_ctx:`) without an extra `()` call?
+- [ ] Are redundant `Path("")` / `Path(".")` guards before `base / sub` removed, and are path correlations computed via canonical `Path` sets rather than `.parts` heuristics?
 - [ ] Are disjoint sequence slice replacements using `SpliceSpan` + `splice_spans` rather than manual gap-slicing or list mutation?
 - [ ] Are any multi-branch conditionals nesting `choose(..., choose(...))` instead of using flat odd-arity `choose(p1, v1, p2, v2, ..., default)` or `branch(...)`?
 - [ ] Are any intermediate records represented as positional tuples with index lookups (`item[0]`, `item[3]`) instead of a context-bound `@dataclass(frozen=True)` with semantic `@property` methods?

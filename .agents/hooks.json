@@ -1,0 +1,12 @@
+{
+  "drift-invariant-gate": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ../script/audit_invariants.py --agy-stop-hook",
+        "timeout": 15
+      }
+    ]
+  }
+}
