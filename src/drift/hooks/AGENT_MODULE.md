@@ -2,9 +2,9 @@
 
 ## 1. Subpackage Purpose & Architectural Boundary
 * **Architectural Layer**: **Layer 2 (Python Preprocessor Hooks & Subprocess Lifecycle Hook Engines)**
-* **Core Responsibility**: Executes dynamic Python configuration preprocessor hooks (`config/drift_workspace.py` and `src/<pkg>/drift_package.py`) in a zero-`os.environ`-mutation clean room, and executes subprocess lifecycle hook scripts (`probe`, `pre_source`, `post_render`, `pre_install`, `post_install`, `pre_update`, `post_update`, `pre_uninstall`, `post_uninstall`, `health`) across `source`, `render`, and `install` tiers.
+* **Core Responsibility**: Executes dynamic Python configuration preprocessor hooks (`config/drift_workspace.py` and `src/<pkg>/drift_package.py`) in a zero-`os.environ`-mutation clean room, and executes subprocess lifecycle & custom hook specifications (`HookSpec` / `HookCommand` across `probe`, `prepare_source`, `post_render`, `pre_install`, `post_install`, `pre_update`, `post_update`, `pre_uninstall`, `post_uninstall`, `health`, and `[hooks.custom]`) across `source`, `render`, and `install` tiers (`PackageTier`).
 * **Dependency Rules**:
-  * **Allowed Imports**: [`../utils/`](../utils/), [`../core/`](../core/), [`../models/`](../models/) (in `trigger_hook.py` for `HookResult`), [`../config/`](../config/), and [`../render/`](../render/) (for compiling hook templates when triggered from `source`).
+  * **Allowed Imports**: [`../utils/`](../utils/), [`../core/`](../core/), [`../models/`](../models/) (`CommandStepResult`, `HookResult`), [`../config/`](../config/), and [`../render/`](../render/) (for compiling hook templates when triggered from `source`).
   * **Forbidden Imports**: Must **never** import from `primitives/` or `cli/`.
 
 ---
@@ -19,34 +19,34 @@
 ## 3. Module & Public API Catalog
 
 ### [`workspace_config_hook.py`](workspace_config_hook.py) — Dynamic Python Workspace Preprocessor (`config/drift_workspace.py`)
-* `WorkspaceHookContext(config, drift_root, env, facts, discovered_packages=())`: Clean-room context passed to `configure_workspace(context) -> Dict[str, Any]` with convenience properties `.os`, `.arch`, `.distro`, `.hostname`, `.user`.
+* `WorkspaceHookContext(config, drift_root, env=..., discovered_packages=...)`: Clean-room context passed to `configure_workspace(context) -> Dict[str, Any]` with `@property` `.facts` and convenience properties `.os`, `.arch`, `.distro`, `.hostname`, `.user`.
 * `apply_workspace_hook(drift_root: Path, config_dict: Dict[str, Any], secrets_file_dict: Optional[Mapping[str, str]] = None) -> Dict[str, Any]`: Resolves `[workspace] hook_file` (or default `config/drift_workspace.py`), builds an in-memory `real_env` snapshot without touching `os.environ`, and returns the transformed workspace config dictionary.
 
 ### [`package_config_hook.py`](package_config_hook.py) — Dynamic Python Package Preprocessor (`src/<pkg>/drift_package.py`)
-* `PackageHookContext(config, package_name, package_dir, drift_root=None, workspace_config=None, env=..., facts=..., package_facts=...)`: Clean-room context passed to `configure_package(context) -> Dict[str, Any]`.
-* `resolve_package_hook_path(package_dir: Path, config_dict: Dict[str, Any], package_name: str = "") -> Optional[Path]`: Resolves `[package] hook_file` (or default `src/<pkg>/drift_package.py`) using 3-state hybrid path validation.
-* `apply_package_hook(package_dir: Path, config_dict: Dict[str, Any], workspace_config: Optional[WorkspaceConfig] = None) -> Tuple[Dict[str, Any], Optional[Path]]`: Executes `configure_package(context)` in-memory and returns `(transformed_dict, resolved_hook_path)`.
+* `PackageHookContext(config, package_name, package_dir, drift_root=None, workspace_config=None, env=...)`: Clean-room context passed to `configure_package(context) -> Dict[str, Any]` with `@property` `.facts`, `.package_facts`, `.os`, `.arch`, `.distro`, `.hostname`, `.user`.
+* `resolve_package_hook_path(package_dir: Path, config_dict: Dict[str, Any]) -> Optional[Path]`: Resolves `[package] hook_file` (or default `src/<pkg>/drift_package.py`) using 3-state hybrid path validation.
+* `apply_package_hook(package_dir: Path, config_dict: Dict[str, Any], workspace_config: WorkspaceConfig) -> Tuple[Dict[str, Any], Optional[Path]]`: Executes `configure_package(context)` in-memory and returns `(transformed_dict, resolved_hook_path)`.
 
-### [`lifecycle_hooks.py`](lifecycle_hooks.py) — Subprocess Lifecycle Hook Engine
-* `HookExecFlags(dry_run=False, no_hooks=False, force=False, raise_on_error=True, inject_non_interactive_envs=True, ensure_hooks_executable_in_src=True, output_encoding="utf-8")`:
-  * `.resolve(flags: Optional[HookExecFlags], settings: Optional[SettingsConfig] = None, **overrides) -> HookExecFlags`: Merges explicit flags with workspace `[settings]` defaults.
-* `HookFailureDetails`: Structured diagnostic formatter for hook timeouts, non-zero exit codes, and OS errors.
-* `build_hook_execution_command(hook_path: Path) -> List[str]`: Dispatches between POSIX (`build_hook_execution_command_posix`) and Windows (`build_hook_execution_command_win32` supporting `.ps1`, `.bat`, `.cmd`, `.py`, `.sh`, `.bash`, `.exe`).
-* `assert_valid_hook_file(hook_path: Optional[Path], package_name: str, hook_name: str) -> Path`: Verifies hook file exists, is not a directory, and is executable on POSIX (raising `HookMissingError`).
-* `execute_hook_script(hook_path, package_name, hook_name, timeout=120, flags=None, is_fatal=True) -> bool`: Runs the hook subprocess with `cwd = hook_path.parent`, optionally injecting `NON_INTERACTIVE_HOOK_ENVS`, and raises `HookExecutionError(is_fatal=is_fatal)` on failure when `flags.raise_on_error` is `True`.
-* `trigger_hook_with_render(...)`, `trigger_pre_source_hook(...)`, `trigger_probe_hook(...)`, `trigger_hook(...)`: High-level trigger entry points handling on-the-fly template compilation for `pre_source` / `probe` hooks and direct execution for rendered/installed hooks.
+### [`lifecycle_hooks.py`](lifecycle_hooks.py) — Subprocess Lifecycle & Custom Hook Engine
+* `HookExecFlags(no_hooks=False, streaming=True, inject_non_interactive_envs=True, raise_on_error=True, load_envs=True, no_cache=False, dry_run=False, output_encoding=_default_hook_output_encoding())` & `resolve_options_hook_flags(flags=None, *, settings=None, dry_run=False, no_cache=False, fallback_no_hooks=None) -> HookExecFlags`:
+  * `.with_overrides(**changes) -> HookExecFlags`: Rebinds explicit fields while preserving `self._explicit_fields | frozenset(changes)` (unlike `dataclasses.replace`, which marks all fields explicit).
+  * `.resolve(flags: Optional[HookExecFlags], settings: Optional[SettingsConfig] = None, fallback=None, override=None) -> HookExecFlags`: Merges explicit flags with workspace `[settings]` defaults; `resolve_options_hook_flags` provides the shared `*Options.get_hook_flags()` helper across `RenderOptions`, `StageOptions`, `InstallOptions`, `UninstallOptions`, `AdoptOptions`, `DeployOptions`, and `plan_repo` without clobbering explicit caller flags when option booleans are `False`.
+* `assert_valid_hook_file(hook_path: Optional[Path], package_name: str, hook_name: str) -> Path`: Verifies hook file exists and is a regular file (raising logged `HookMissingError(..., hook_file=hook_path)`).
+* `resolve_execution_command(cmd: HookCommand, hook_name: str) -> Tuple[Path, List[str]]`: Resolves a `HookCommand` (`INTERNAL_SCRIPT`, `EXTERNAL_SCRIPT`, or `SYSTEM_BINARY`) into `(resolved_target, exec_cmd)`, handling POSIX shebang-first + extension-map fallback (`.sh`, `.bash`, `.zsh`, `.fish`, `.nu`, `.py`; raising `HookExecutionError` on non-executable files without shebang or recognized extension), Windows script interpreter resolution (`.ps1`, `.bat`, `.cmd`, `.py`, `.nu`, `.sh`, `.bash`, `.zsh`, `.fish`, `.exe`), and logged `HookBinaryMissingError` for missing `PATH` binaries.
+* `_build_hook_runtime_envs(spec: HookSpec, exec_flags: HookExecFlags) -> Dict[str, str]`: Builds subprocess runtime environment with `drift_hook`, `drift_non_interactive`, `drift_hook_name`, `drift_hook_tier`, and non-interactive external vars filtered against `spec.ctx.override_env_keys`.
+* `_execute_single_hook_command(cmd, spec, exec_flags, remaining_timeout) -> CommandStepResult`: Pure single-step subprocess runner returning `CommandStepResult` without raising on non-zero exit codes, timeouts, or non-executable POSIX scripts (`exit_code=126`).
+* `execute_hook_spec(spec: HookSpec, flags: Optional[HookExecFlags] = None) -> HookResult`: Enters `spec.ctx.package_envs()` when `exec_flags.load_envs` is `True` and sequentially executes `spec.commands` with short-circuiting on live failure (and multi-failure pre-flight error aggregation in dry-run via `_dry_run_skip_hook_spec`), assembling `HookResult(steps=...)` and delegating failure logging/raising to `_handle_hook_spec_failure` (honoring `spec.is_fatal` and `exec_flags.raise_on_error` in both live and dry-run preflight checks).
+* `compile_source_hook_spec(hooks: PackageHooks, spec: HookSpec, render_cache=None, no_cache=False) -> HookSpec` & `execute_source_hook_spec(hooks: PackageHooks, spec: HookSpec, render_cache=None, flags=None) -> HookResult`: Scopes `hooks.ctx.package_envs()` when `exec_flags.load_envs` is `True`, compiles internal source hook templates via `render_hooks(..., no_cache=exec_flags.no_cache)` (using `hooks.render_sandbox(enabled=exec_flags.dry_run, render_cache=render_cache)`), and delegates execution to `execute_hook_spec(..., flags=exec_flags.with_overrides(load_envs=False))`.
 
 ### [`trigger_hook.py`](trigger_hook.py) — Standalone Hook Execution (`drift hook`)
-* `trigger_hook_from_source(workspace_config, package_name, hook_name, flags=None) -> HookResult`
-* `trigger_hook_from_install(workspace_config, package_name, hook_name, stage=PackageStage.INSTALL, flags=None) -> HookResult` (supports both `PackageStage.INSTALL` and `PackageStage.RENDER`).
-* `run_primitive_trigger_hook(workspace_config, package_name, hook_name, from_tier: PackageStage = PackageStage.INSTALL, flags=None) -> HookResult`: Dispatches `drift hook <pkg> <hook_name> [--from <install|render|source>]`.
+* `run_primitive_trigger_hook(workspace_config, package_name, hook_name, from_tier: Optional[PackageTier] = None, flags=None, cwd=None) -> HookResult`: Unified tier-aware hook trigger validating tier readiness via `assert_package_tier_has_config` ([`../config/package_loader.py`](../config/package_loader.py)), loading `PackageConfig.from_tier(...)` without cross-tier fallback (when `from_tier` is omitted, lifecycle hooks follow `LIFECYCLE_HOOK_DEFAULT_TIERS` — `probe`/`prepare_source` $\to$ `SOURCE`, `post_render` $\to$ `RENDER`, remaining lifecycle hooks $\to$ `INSTALL` — while custom hooks inspect staged `INSTALL` config and dispatch to `spec.default_tier`; explicit `from_tier` inspects and executes strictly in `from_tier`), and delegating execution to `pkg_config.hooks.trigger(...)`.
 
 ---
 
 ## 4. Local Invariants & Modification Rules
 1. **Clean-Room Python Preprocessor Invariant**: `apply_workspace_hook` and `apply_package_hook` must **never** mutate `os.environ`. All environment variables and facts are passed strictly via `context.env`, `context.facts`, and `context.package_facts`.
-2. **User-Space Execution & Working Directory**: Subprocess lifecycle hooks always execute in user space (never prefixed with `sudo`) so all 6 tiers of `os.environ` are preserved, and always run with `cwd = hook_path.parent`.
-3. **Hook Fatality Respect (`is_fatal`)**: `execute_hook_script` and `handle_hook_execution_failure` propagate `is_fatal = pkg_hooks.is_failure_fatal(hook_name)` onto `HookExecutionError.is_fatal` so `install_repo.py` can distinguish fatal aborts from non-fatal post-hook warnings.
+2. **User-Space Execution & Tier-Default Working Directory**: Subprocess hooks always execute in user space (never prefixed with `sudo`) so all 6 tiers of `os.environ` are preserved, and run with `cmd.cwd` (defaulting to the compiled script directory for `INTERNAL_SCRIPT`, or the tier/target directory per `cmd.default_cwd(tier)` for `EXTERNAL_SCRIPT` and `SYSTEM_BINARY`).
+3. **Hook Fatality Respect (`spec.is_fatal`)**: `execute_hook_spec` and `_handle_hook_spec_failure` propagate `spec.is_fatal` onto `HookExecutionError.is_fatal` so `install_repo.py` can distinguish fatal aborts from non-fatal post-hook warnings.
 
 ---
 
@@ -54,6 +54,7 @@
 * **Feature Specifications**: [`docs/internals/configuration_and_hooks.md`](../../../docs/internals/configuration_and_hooks.md), [`docs/internals/rollback_and_wal.md`](../../../docs/internals/rollback_and_wal.md)
 * **Targeted Unit Tests**:
   ```bash
-  PYTHONPATH=src python3 -m unittest tests/test_hooks.py
-  PYTHONPATH=src python3 -m unittest tests/test_python_hooks.py
+  PYTHONPATH=src python3 -m unittest tests/test_hook.py
+  PYTHONPATH=src python3 -m unittest tests/test_package_hook.py
+  PYTHONPATH=src python3 -m unittest tests/test_workspace_hook.py
   ```

@@ -29,13 +29,13 @@ Quick answers to the most common operational questions. For flag details see [cl
 
 ## 6. Deploying Files Without Hooks & Debugging Broken Scripts
 * **Q**: How do I deploy a package's configuration files without executing its lifecycle hooks, or debug a broken hook script?
-* **A**: Deploy with **`--no-hooks`** to install the package's configuration files directly to disk without running any lifecycle hooks (`pre_install`, `post_update`, etc.). You can then test and debug any hook script in isolation using **`drift hook --from src <pkg> <hook> -v`**:
+* **A**: Deploy with **`--no-hooks`** to install the package's configuration files directly to disk without running any lifecycle hooks (`pre_install`, `post_update`, etc.). You can then test and debug any hook script in isolation using **`drift hook <pkg> <hook> --from source -v`**:
   ```bash
   # 1. Deploy the package's configuration files safely without running any hooks:
   drift deploy <pkg> --no-hooks
 
   # 2. Iterate and debug the hook script live from source with all injected variables & verbose output:
-  drift hook <pkg> <hook> --from src -v
+  drift hook <pkg> <hook> --from source -v
   ```
   This allows you to safely place your configuration files on disk while iterating on hook scripts in `src/<pkg>/` with full 6-tier environment variables and host facts injected.
 

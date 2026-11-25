@@ -2,12 +2,12 @@
 
 ## 1. Overview & Objectives
 
-This document specifies the technical design, command taxonomy, declarative schema model, and **compiler-based code generation architecture** for **Interactive Tab-Completions** in Drift across `bash`, `zsh`, and `fish`.
+This document specifies the technical design, command taxonomy, declarative schema model, and **compiler-based code generation architecture** for **Interactive Tab-Completions** in Drift across `bash`, `zsh`, `fish`, and `nu` / `nushell` (filtering out `hidden=True` error stubs and emitting all `--long` option aliases).
 
 ### Core Architectural Principles:
 1. **Single Source of Truth (`src/drift/cli/schema.py`)**: All commands, flags, descriptions, positional patterns, and choice hints live in a declarative Python schema. Shell scripts and CLI parser backends are compiled programmatically from this data model.
-2. **Rich Interactive Hints**: Shells with interactive menu support (Zsh and Fish) automatically display detailed documentation descriptions for subcommands, options, and fixed choices (e.g. lifecycle hooks, manual topics, install methods).
-3. **Dynamic Discovery**: Package names are queried live on `<TAB>` by walking upward from the cwd (or `-C / --directory`, in Bash/Zsh/Fish) to the nearest workspace root and listing its `src/`. The marker test is generated from `WORKSPACE_ROOT_MARKER_FILE_NAMES` via [`workspace_markers.py`](../../src/drift/cli/completion/workspace_markers.py), so it always matches the CLI's own discovery ([`resolve_drift_workspace_root`](../../src/drift/utils/workspace_root.py)).
+2. **Rich Interactive Hints**: Shells with interactive menu support (Zsh, Fish, and Nushell) automatically display detailed documentation descriptions for subcommands, options, and fixed choices (e.g. lifecycle hooks, package tiers, manual topics, install methods).
+3. **Dynamic Discovery**: Package names are queried live on `<TAB>` by walking upward from the cwd (or `-C / --directory` in Bash/Zsh/Fish; `$env.PWD` in Nushell) to the nearest workspace root and listing its `src/`. The marker test is generated from `WORKSPACE_ROOT_MARKER_FILE_NAMES` via [`workspace_markers.py`](../../src/drift/cli/completion/workspace_markers.py), so it always matches the CLI's own discovery ([`resolve_drift_workspace_root`](../../src/drift/utils/workspace_root.py)).
 4. **Dual-Mode `new` Command**: Seamlessly accepts free-text for brand-new packages or completes existing folders in `src/` to scaffold missing configuration files.
 5. **Zero-Latency Execution**: Generated shell scripts execute entirely in native shell memory, eliminating Python interpreter startup overhead during `<TAB>`.
 6. **Movable Global Flags**: Options designated in `MOVABLE_GLOBAL_FLAGS` (such as `--json` and `-v/--verbose`) are supported both before and after subcommands across all shell engines and CLI backends.
@@ -22,8 +22,8 @@ Drift commands are categorized into **8 distinct positional argument patterns**:
 | :--- | :--- | :--- | :--- |
 | **A. None** | `None` | `init`, `gc`, `repair` | Command flags only |
 | **B. Optional Pkgs** | `[packages...]` | `deploy`, `status`, `diff`, `adopt`, `rollback`, `health`, `plan`, etc. | Dynamic package names from `src/` |
-| **C. Required Pkgs** | `<packages...>` | `uninstall` | Dynamic package names from `src/` (1+) |
-| **D. Pkg + Hook** | `<package> <hook>` | `hook` | Arg 1: `src/` pkg; Arg 2: lifecycle hook |
+| **C. Required Pkgs** | `<packages...>` | `uninstall`, `enable`, `disable` | Dynamic package names from `src/` (1+) |
+| **D. Pkg + Hook** | `<package> <hook>` | `hook` | Arg 1: `src/` pkg; Arg 2: lifecycle or custom hook |
 | **E. Pkg + Paths** | `<package> <paths...>` | `add` | Arg 1: `src/` pkg; Arg 2+: host paths |
 | **F. New / Existing** | `<package_name>` | `new` | Free-text or existing `src/` folder |
 | **G. Fixed Choices** | `[topic]` / `[shell]` | `help`, `complete` | Static manual topics or shell targets |
@@ -47,7 +47,8 @@ Drift commands are categorized into **8 distinct positional argument patterns**:
     * [`src/drift/cli/completion/bash.py`](../../src/drift/cli/completion/bash.py) (`BashGenerator`)
     * [`src/drift/cli/completion/zsh.py`](../../src/drift/cli/completion/zsh.py) (`ZshGenerator`)
     * [`src/drift/cli/completion/fish.py`](../../src/drift/cli/completion/fish.py) (`FishGenerator`)
-    * $\rightarrow$ **Facade**: [`src/drift/cli/completion/__init__.py`](../../src/drift/cli/completion/__init__.py) (`generate_completion_script`)
+    * [`src/drift/cli/completion/nushell.py`](../../src/drift/cli/completion/nushell.py) (`NushellGenerator`)
+    * $\rightarrow$ **Operations & Re-Export Facade**: [`src/drift/cli/completion/completion_ops.py`](../../src/drift/cli/completion/completion_ops.py) & [`src/drift/cli/completion/__init__.py`](../../src/drift/cli/completion/__init__.py) (`generate_completion_script`, `render_completion_script`, `install_completion_scripts`, `get_default_completion_path`, `detect_active_shell`)
 
 ---
 
@@ -105,6 +106,7 @@ class CommandSpec:
     description: str
     positionals: List[PositionalSpec] = field(default_factory=list)
     options: List[OptionSpec] = field(default_factory=list)
+    hidden: bool = False
 
 @dataclass
 class CompletionSchema:
@@ -119,7 +121,7 @@ class CompletionSchema:
 ```python
 LIFECYCLE_HOOKS: List[Choice] = [
     Choice("probe", "Run pre-flight dynamic requirement probe"),
-    Choice("pre_source", "Run before reading source templates"),
+    Choice("prepare_source", "Run before reading source templates"),
     Choice("post_render", "Run after sandbox compilation"),
     Choice("pre_install", "Run before first-time installation"),
     Choice("post_install", "Run after successful first-time installation"),
@@ -157,6 +159,8 @@ SHELLS: List[Choice] = [
     Choice("bash", "GNU Bourne-Again Shell completion script"),
     Choice("zsh", "Z Shell completion script with rich descriptions"),
     Choice("fish", "Fish Shell declarative completion script"),
+    Choice("nu", "Nushell custom completion module"),
+    Choice("nushell", "Nushell custom completion module (alias)"),
 ]
 
 GLOBAL_OPTIONS: List[OptionSpec] = [

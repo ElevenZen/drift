@@ -128,7 +128,7 @@ Individual developers and system engineers want their personal terminal environm
 
 #### 4. Limitations in Server & Daemon Management
 * **No Sandbox Isolation**: Template compilation and target deployment happen in a single step. A template rendering syntax error or broken script affects the live target directly.
-* **Lack of Multi-Package Daemon Lifecycle Control**: Dotfile managers generally lack granular, staged lifecycle hooks (`pre_source`, `post_render`, `pre_install`, `post_update`, `health`) and cannot enforce daemon-safe event ordering (e.g. cleanly stopping a systemd service before replacing files).
+* **Lack of Multi-Package Daemon Lifecycle Control**: Dotfile managers generally lack granular, staged lifecycle hooks (`prepare_source`, `post_render`, `pre_install`, `post_update`, `health`) and cannot enforce daemon-safe event ordering (e.g. cleanly stopping a systemd service before replacing files).
 * **Unstructured Host Drift Handling**: When active files on the host change, dotfile managers either require manual copying (`chezmoi re-add`) or fail to provide structured diffing and patch backporting.
 
 ---

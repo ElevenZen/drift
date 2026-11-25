@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org)
-[![Build Status](https://img.shields.io/badge/tests-1550%20passed-brightgreen)](tests/)
+[![Build Status](https://img.shields.io/badge/tests-1655%20passed-brightgreen)](tests/)
 
 ---
 
@@ -35,7 +35,7 @@ Drift treats configuration as **packages** compiled from templates. It previews 
 
 ### 2. Deploy transactionally
 * **Full-cycle sandbox preview**: `drift plan` simulates the entire `render → stage → deliver` pipeline in an ephemeral sandbox before mutating a single file.
-* **Safe delivery & lifecycle hooks**: `drift deploy` delivers symlinks or physical copies with collision guards, automatic backups (`backup/<pkg>/`), `[requirements]` platform filtering, topological dependency ordering, and pre/post lifecycle hooks.
+* **Safe delivery & lifecycle hooks**: `drift deploy` delivers symlinks or physical copies with collision guards, automatic backups (`backup/<pkg>/`), `[package.requirements]` platform filtering, topological dependency ordering, and pre/post lifecycle hooks.
 * **Write-ahead log & rollback**: Every file mutation is journaled so a mid-deploy failure rolls back automatically (or manually via `drift rollback`).
 
 ### 3. Reconcile drift, both ways (3-Way Template De-Rendering)

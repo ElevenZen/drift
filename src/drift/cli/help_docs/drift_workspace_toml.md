@@ -5,9 +5,9 @@ In Drift, the entire workspace is orchestrated by the global `config/drift_works
 
 This document provides a comprehensive reference for all global workspace configuration tables and settings, including:
 1. **Directory Topology & Defaults (`[workspace]`)**: Relative locations of source templates (`src/`), compilation sandbox (`render/`), deployment database (`install/`), backup archive (`backup/`), global default destination path (`default_target_directory`), default install method (`default_install_method = "symlink" | "copy"`), and custom Python workspace hooks (`hook_file`).
-2. **Unified 6-Tier Environment Variables (`[env]`)**: Symmetrical workspace variables across 4 sub-tables (`[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`) evaluated via Kahn's topological sort algorithm with cyclic dependency detection, host fact injection, secret vault interpolation, and cross-section referencing.
-3. **Template Rendering Engine DAGs (`[render.<name>]`)**: Multi-level template compilation engines (e.g. `envsubst`, `mustache`, `jinja2`, `var`) with dependency resolution and `.drift/render/` sandboxing.
-4. **Behavioral Settings (`[settings]`)**: Global workspace runtime flags including automatic non-interactive environment injection (`PAGER=cat`, `CI=true`) during lifecycle hook runs, and optional Git identity configuration (`git_user_name`, `git_user_email`) for internal auto-commits in `render/` and `install/` repositories.
+2. **Unified 6-Tier Environment Variables & `[secrets]` (`[env]`, `[secrets]`)**: Symmetrical workspace variables across 4 sub-tables (`[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`) plus in-memory secret decryption (`[secrets]` / `config/secrets.env`), evaluated via Kahn's topological sort algorithm with cyclic dependency detection, host fact injection, and cross-section referencing.
+3. **Template Rendering Engine DAGs (`[render.<name>]`)**: Multi-level template compilation engines (e.g. `envsubst`, `mustache`, `jinja2`) with dependency resolution and `.drift/render/` sandboxing.
+4. **Behavioral Settings (`[settings]`)**: Global workspace runtime flags including non-interactive hook environment injection, source hook executable normalization (`ensure_hooks_executable_in_src`), Windows symlink opt-in (`enable_symlink_on_windows`), hook output decoding (`hook_output_encoding`), auto-rollback policy (`rollback`), and optional Git identity configuration (`git_user_name`, `git_user_email`).
 5. **Active Packages Registry (`[packages.enable]`)**: Declarative enablement and disablement of package folders, supporting explicit keys and fallback `DEFAULT = true | false`.
 6. **Dynamic Python Workspace Hooks (`drift_workspace.py`)**: Programmatic preprocessor executed before variable stitching—the best place to dynamically download global configuration or secrets from remote servers and inject them into `[env.default]` / `[env.secrets]`.
 
@@ -61,7 +61,7 @@ default_install_method = "symlink"
 # 1. Topological Stitching in [env.*]: Variables can reference each other (e.g. DRIFT_SAMPLE_SOCKS_PROXY = "...${SOCKS_PROXY_HOST}:${SOCKS_PROXY_PORT}").
 #    Drift automatically evaluates dependencies using Kahn's topological sort algorithm with cycle detection.
 # 2. External References: You can reference host environment variables (${HOME}, ${USER}), secret vault entries,
-#    and auto-populated system facts (${drift_os}, ${drift_arch}, ${drift_distro}, ${drift_hostname}, ${drift_user}).
+#    and auto-populated system facts (${drift_os}, ${drift_arch}, ${drift_distro}, ${drift_hostname}, ${drift_user}, ${drift_ip_addresses}).
 # 3. Unidirectional Evaluation Flow: ONLY variables defined in [env.*] (and inherited process environment/facts)
 #    can be referenced across other drift_workspace.toml sections. Variables outside environment tables cannot be referenced inside environment tables.
 # 4. Values-Only Scope: Variable stitching and interpolation occurs STRICTLY within configuration field values
@@ -84,6 +84,17 @@ DRIFT_SAMPLE_ENV_EDITOR = "vim"
 
 # [env.fallback]
 # DRIFT_SAMPLE_FALLBACK_VAR = "workspace_level_fallback"
+
+
+# ---------------------------------------------------------------------
+# Declarative In-Memory Secret Decryption (Optional)
+# ---------------------------------------------------------------------
+# Decrypt encrypted secret files (age, gpg, sops) or query CLI password managers (op, bw, pass)
+# strictly in memory (shell=False). When omitted, Drift loads config/secrets.env if present.
+# [secrets]
+# secrets_file = "secrets.env.age"           # %s: relative to 'config/' (or absolute / ~)
+# key_file = "~/.ssh/id_ed25519"             # %i: optional key/identity file
+# decrypt_command = "age -d -i %i %s"        # stdout parsed as UTF-8 KEY=VALUE lines
 
 
 # ---------------------------------------------------------------------
@@ -132,6 +143,15 @@ render_command = "mustache %i %s"
 # during lifecycle hook executions. Defaults to true.
 # hook_inject_non_interactive_envs = true
 
+# Automatically chmod +x (0o755) scripts under src/<pkg>/drift_hooks/ during compilation. Defaults to true.
+# ensure_hooks_executable_in_src = true
+
+# Allow native symlink deployment on Windows when Developer Mode or admin privileges are active. Defaults to false.
+# enable_symlink_on_windows = false
+
+# Character encoding used to decode hook stdout/stderr ("system" uses locale encoding, or explicit codec like "utf-8").
+# hook_output_encoding = "system"
+
 # Optional Git identity for render/ and install/ auto-commits.
 # Useful on machines without a global Git user or to use a separate identity.
 # Applied to render/.git/config and install/.git/config during 'drift repair'.
@@ -174,8 +194,8 @@ For programmatic workspace configuration and fleet management across heterogeneo
 
 ### Execution Model & Pipeline Order
 1. **Multi-File Discovery & Merging**: Discovers candidate workspace configuration files (`config/drift_workspace.toml`, `config/drift_workspace.local.toml`, or custom layers) and `.envst.toml` templates, merging them sequentially into a raw configuration dictionary.
-2. **Dynamic Python Workspace Hook (Preprocessor)**: Executes `configure_workspace(context)` BEFORE variable stitching with **zero footprint on `os.environ`**. The hook receives the raw merged dictionary and has full in-memory access to resolved host facts (`context.facts`), system facts (`context.os`, `context.arch`, `context.distro`, etc.), active environment snapshot (`context.env`), and discovered package folder names (`context.discovered_packages`). The hook can inject `[env.default]` / `[env.secrets]`, dynamically toggle `[packages.enable]`, or customize default paths.
-3. **Variable Stitching & Topological Resolution (Compiler)**: Resolves the `[env.default]` and `[env.secrets]` tables (including any injected by the hook) according to Kahn's topological sort algorithm and variable self-referencing.
+2. **Dynamic Python Workspace Hook (Preprocessor)**: Executes `configure_workspace(context)` BEFORE variable stitching with **zero footprint on `os.environ`**. The hook receives the raw merged dictionary and has full in-memory access to resolved host facts (`context.facts`), system facts (`context.os`, `context.arch`, `context.distro`, etc.), active environment snapshot (`context.env`), and discovered package folder names (`context.discovered_packages`). The hook can inject `[env.override]`, `[env.secrets]`, `[env.default]`, or `[env.fallback]`, dynamically toggle `[packages.enable]`, or customize default paths.
+3. **Variable Stitching & Topological Resolution (Compiler)**: Resolves `[env.secrets]`, `[env.fallback]`, `[env.default]`, and `[env.override]` tables (including any injected by the hook) according to Kahn's topological sort algorithm and variable self-referencing.
 4. **Cross-Section Interpolation**: Interpolates `${VAR}` expressions across non-env sections (`default_target_directory`, render engine fields, etc.).
 5. **Schema Validation & Model Construction**: Instantiates the strongly-typed `WorkspaceConfig` object.
 
@@ -185,7 +205,7 @@ The `context` object passed into `configure_workspace(context)` is an instance o
 * `context.drift_root`: Absolute `Path` to the active Drift workspace root directory.
 * `context.discovered_packages`: List of all package directory names found under `src/` (`List[str]`).
 * `context.env`: Full in-memory environment snapshot including workspace secrets and host facts (`Dict[str, str]`). The hook executes without mutating ambient `os.environ`.
-* `context.facts`: Detected system facts (`drift_os`, `drift_arch`, `drift_distro`, `drift_hostname`, `drift_user`).
+* `context.facts`: Detected system facts (`drift_os`, `drift_arch`, `drift_distro`, `drift_hostname`, `drift_user`, `drift_ip_addresses`).
 * Helper properties: `context.os`, `context.arch`, `context.distro`, `context.hostname`, `context.user`.
 
 ### Example `drift_workspace.py`
@@ -301,7 +321,7 @@ Drift automatically computes a Directed Acyclic Graph (DAG) using **Kahn's topol
 * **Unidirectional Boundary**: Variables defined outside `[env]` cannot be referenced inside `[env]`.
 
 ### 3. Values-Only Scope & Escaping
-* Variable interpolation applies **strictly to configuration field values** (strings, arrays, and numbers).
+* Variable interpolation applies **strictly to string configuration field values** (strings and string elements inside arrays/tables).
 * Variable syntax is **never evaluated inside TOML keys, table names, or section headers** (such as `[render.${NAME}]` or `[packages.enable]`).
 * To output literal `${VAR}` or `$VAR` without interpolation, escape with a backslash: `\${VAR}` or `\$VAR`.
 
@@ -311,9 +331,9 @@ Drift automatically computes a Directed Acyclic Graph (DAG) using **Kahn's topol
 The `[render.<name>]` section defines how templates in `src/` are compiled into static configuration files in `render/`.
 
 ### 1. Engine Configuration Parameters
-* **`suffix`**: The template file suffix that triggers this engine (e.g. `suffix = "envst"` matches `*.envst` files).
+* **`suffix`**: The bare alphanumeric template file suffix that triggers this engine (e.g. `suffix = "envst"` matches `*.envst` and `*.envst.<ext>` files).
 * **`input_file`**: An optional data or environment file passed into the compiler. Must reside within the `config/` directory under drift root (paths outside `config/` are forbidden).
-* **`render_command`**: The shell command to execute, where `%i` is replaced by the resolved input file path and `%s` is replaced by the source template path. Use `"internal"` for built-in engines like `[render.var]`.
+* **`render_command`**: The shell command to execute, where `%i` is replaced by the resolved input file path and `%s` is replaced by the source template path. Use `"internal"` for built-in zero-dependency variable substitution (`[render.envsubst]`).
 
 ### 2. Multi-Engine DAG Dependency Chaining
 If an engine's `input_file` is itself a template produced by another render engine (for example, `mustache.envst.json` which has the `.envst` suffix of the `envsubst` engine):
@@ -321,9 +341,10 @@ If an engine's `input_file` is itself a template produced by another render engi
 2. Drift compiles the input template first using the prerequisite engine.
 3. The compiled artifact in `render/<pkg>/.drift/render/workspace/` is then supplied as the input file `%i` to the downstream engine.
 
-### 3. Two-Phase Sandbox Compilation
-* **Phase 1 (Workspace Scope)**: Global workspace engines compile package configuration templates (e.g. `drift_package.envst.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml` $\rightarrow$ final evaluated `render/<pkg>/.drift/drift_package.toml`).
-* **Phase 2 (Package Scope)**: Package-level engines (defined in `drift_package.toml`) are overlaid onto workspace engines, workspace and package engine input templates are rendered into `render/<pkg>/.drift/render/workspace/` and `render/<pkg>/.drift/render/package/`, and package payload files are compiled into `render/<pkg>/`.
+### 3. Three-Phase Sandbox Compilation
+* **Phase 1 (Package Config & Env)**: Global workspace engines compile package configuration templates (`drift_package.envst.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), run `drift_package.py`, and emit `render/<pkg>/.drift/drift_package.toml`.
+* **Phase 2 (Control-Plane Hooks, Requirements & `prepare_source`)**: Package-level engines (defined in `drift_package.toml`) are overlaid onto workspace engines, `src/<pkg>/drift_hooks/` compiles into `render/<pkg>/.drift/hooks/`, `[package.requirements]` and `probe` are evaluated, and `prepare_source` runs.
+* **Phase 3 (Payload Dotfiles)**: Workspace and package engine input templates render into `render/<pkg>/.drift/render/{workspace,package}/`, and package payload files compile into `render/<pkg>/`.
 
 
 ## 📦 Package Enablement & Fleet Targeting Rules ([packages.enable])

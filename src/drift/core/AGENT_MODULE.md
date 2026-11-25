@@ -20,28 +20,29 @@
 
 ### [`constants.py`](constants.py) & [`mixins.py`](mixins.py) — Enums, Constants & Test Mode
 * **Enums**:
-  * `PackageStage(str, Enum)`: `SOURCE = "source"`, `RENDER = "render"`, `INSTALL = "install"`.
-  * `InstallMethod(str, Enum)`: `SYMLINK = "symlink"`, `COPY = "copy"`.
-  * `RollbackPolicy(str, Enum)`: `AUTO = "auto"`, `ALWAYS = "always"` (alias `"yes"`), `NEVER = "never"` (alias `"no"`), with `.from_value(val, context)`.
-  * `BackupSubfolder(str, Enum)`: `OVERWRITTEN = "overwritten"`, `DELETED = "deleted"`.
-  * `DirMode(str, Enum)`: `IGNORE_DIR`, `INCLUDE_ALL_DIR`, `ONLY_EMPTY_DIR`.
-  * `ExitCode(IntEnum)`: `SUCCESS = 0`, `GENERAL_ERROR = 1`, `CONFIG_ERROR = 2`, `DRIFT_DETECTED = 3`, `RENDER_ERROR = 4`, `COLLISION_ERROR = 5`.
-* **Transaction State Tuples**:
-  * `MIDWAY_TRANSACTION_STATES = ("staging", "installing")`: Crash interlocks blocking new operations without `--force`.
-  * `ROLLBACK_ELIGIBLE_STATES = ("staging", "staged", "installing")`: States unconditionally eligible for rollback.
+  * `PackageTier(str, Enum)`: `SOURCE = "source"`, `RENDER = "render"`, `INSTALL = "install"`, with `.from_str(val)`.
+  * `InstallMethod(str, Enum)`: `DEFAULT = "symlink"`, `SYMLINK = "symlink"`, `COPY = "copy"`, with `.from_str(val)`.
+  * `RollbackPolicy(str, Enum)`: `AUTO = "auto"`, `ALWAYS = "always"` (alias `"yes"`), `NEVER = "never"` (alias `"no"`), with `.from_val(val, context)`.
+  * `BackupSubfolder(str, Enum)`: `OVERWRITTEN = "overwritten"`, `DELETED = "deleted"`, `WAL = "wal"`, `STASH = "stash"`.
+  * `DirMode(str, Enum)`: `NO_DIR = "no-dir"`, `ONLY_EMPTY_DIR = "only-empty-dir"`, `ALL_DIRS = "all-dirs"`, with `.from_str(val)`.
+  * `ExitCode(IntEnum)`: `SUCCESS = 0`, `GENERAL_ERROR = 1`, `CONFIG_ERROR = 2`, `DRIFT_DETECTED = 3`, `RENDER_ERROR = 4`, `COLLISION_ERROR = 5`, `HEALTH_CHECK_FAILED = 6`, `HOOK_SKIPPED = 7`.
+* **Hook Constants**: `LIFECYCLE_HOOK_NAMES`, `INSTALLATION_HOOK_NAMES`, `UNINSTALL_HOOK_NAMES`, `DRY_RUN_ENABLED_HOOKS`, `LIFECYCLE_HOOK_DEFAULT_TIERS`.
+* **Transaction State Sets**:
+  * `MIDWAY_TRANSACTION_STATES = frozenset({"staging", "installing"})`: Crash interlocks blocking new operations without `--force`.
+  * `ROLLBACK_ELIGIBLE_STATES = frozenset({"staging", "staged", "installing"})`: States unconditionally eligible for rollback.
 * **Ignore Defaults**: `DEFAULT_DRIFT_IGNORE_CONTENT` (scaffolded `.drift_ignore` text) = header + `DEFAULT_DRIFT_IGNORE_JUNK_CONTENT` + deploy-policy block (`^/README.*`, `^/LICENSE.*`, `^/COPYING.*`, `.drift/`). `DEFAULT_IGNORE_PATTERNS` parses the full text; `DEFAULT_JUNK_IGNORE_PATTERNS` parses only the junk block (bytecode, tool caches, VCS, editor temp, OS metadata) and is the only set safe to enforce at render time.
-* **Test Mode Controls**: `set_test_mode(enabled: bool, enable_logging: bool = False) -> None`, `in_test_mode() -> bool`.
-* **Mixins ([`mixins.py`](mixins.py))**: `AlwaysTruthy` base class and `@always_truthy` decorator (`__bool__` always returns `True`).
+* **Test Mode Controls**: `set_test_mode(enabled: bool, enable_logging: bool = False) -> None`.
+* **Mixins ([`mixins.py`](mixins.py))**: `AlwaysTruthy` base class (`__bool__` always returns `True`).
 
 ### [`exceptions.py`](exceptions.py) & [`serialization.py`](serialization.py) — Domain Exceptions & JSON Serialization
 * `DriftError(Exception)`: Base domain exception (`exit_code`, `packages: List[str]`, `logged: bool`).
-* **Subclasses**: `ConfigError` (`ExitCode.CONFIG_ERROR`; subclasses `CyclicDependencyError`, `WorkspaceNotFoundError`), `SafeguardError` (bypassable operational safeguards; subclasses `DriftDetectedError` with `ExitCode.DRIFT_DETECTED`, `MidwayTransactionError`, `DirtySourceFileError`, `PackageDisabledError`, `PackageEnabledError`, and `MissingDependencyError(SafeguardError, ConfigError)` with `ExitCode.CONFIG_ERROR`), `RenderError` & `RenderCollisionError` (`ExitCode.RENDER_ERROR`), `InstallCollisionError` & `CrossPackageCollisionError` (`ExitCode.COLLISION_ERROR`), `HookMissingError`, `HookExecutionError(is_fatal: bool)`, `MidwayCrashError`, `PackageInstallDirMissingError`, `TargetPermissionError`, `AdminPrivilegeError`.
-* `SerializableModel` & `serialize_for_json(obj: Any) -> Any`: Recursive dataclass/Path/Enum-to-JSON serializer.
+* **Subclasses**: `ConfigError` (`ExitCode.CONFIG_ERROR`; subclasses `CyclicDependencyError`, `WorkspaceNotFoundError`), `SafeguardError` (bypassable operational safeguards; subclasses `DriftDetectedError` with `ExitCode.DRIFT_DETECTED`, `MidwayTransactionError`, `DirtySourceFileError`, `PackageDisabledError`, `PackageEnabledError`, and `MissingDependencyError(SafeguardError, ConfigError)` with `ExitCode.CONFIG_ERROR`), `RenderError` & `RenderCollisionError` (`ExitCode.RENDER_ERROR`), `InstallCollisionError` & `CrossPackageCollisionError` (`ExitCode.COLLISION_ERROR`), `HookMissingError(hook_name, hook_file)` (subclass `HookBinaryMissingError(binary_name: str)`), `HookExecutionError(is_fatal: bool, exit_code: Optional[int])`, `MidwayCrashError`, `PackageInstallDirMissingError`, `TargetPermissionError`, `AdminPrivilegeError`.
+* `assert_valid_drift_root(drift_root: Any, model_name: str) -> None`, `SerializableModel`, & `serialize_for_json(obj: Any) -> Any`: Strictly-absolute `Path` validator for model `drift_root` fields and recursive dataclass/Path/Enum/Mapping-to-JSON serializer honoring `field(metadata={"serialize": False})` to omit non-serialized runtime context fields.
 
 ### [`ignore.py`](ignore.py) — `.drift_ignore` PCRE Regex Engine
 * `DriftIgnore.load_from_dir(package_dir: Path, is_source: bool = False) -> DriftIgnore`: Loads `.drift_ignore` (from root if `is_source=True`, else `.drift/.drift_ignore`; rejects nested ignore files with `ValueError`).
 * `DriftIgnore.match_path(rel_path: Union[str, Path], is_dir: bool = False) -> bool`: Evaluates GNU Stow 2-group PCRE regex patterns (Group 1 with `/` matches `/rel_path`; Group 2 without `/` matches `basename`) and permanently ignores `.drift/`.
-* `DriftIgnore.filter_deployable_files(install_pkg_dir: Path, include_empty_dirs: bool = False) -> List[Path]`: Returns sorted relative deployable paths (translating `<dir>/.drift_keep` to `<dir>` when `include_empty_dirs=True`).
+* `DriftIgnore.filter_deployable_files(install_pkg_dir: Path, include_empty_dirs: bool = True) -> List[Path]`: Returns sorted relative deployable paths (translating `<dir>/.drift_keep` to `<dir>` when `include_empty_dirs=True`).
 * `resolve_deployable_paths_with_empty_dirs(paths: Iterable[Path]) -> Tuple[List[Path], Set[Path]]`: Maps `.drift_keep` stub paths to parent empty directories.
 
 ### [`folder_diff.py`](folder_diff.py) — Directory Tree Comparison
@@ -50,7 +51,7 @@
 * `list_folder_paths(src_dir: Path, base_rel=None, ignore_handler=None, resolve_symlinks=True, translate_mode=None, dir_mode=DirMode.ALL_DIRS, dest_dir=None, ignore_junk_files=False) -> List[Path]`: Recursively lists paths in `src_dir`. `ignore_junk_files=True` skips `DEFAULT_JUNK_IGNORE_PATTERNS` entries (matched relative to `src_dir`, independent of `base_rel`; used by render Phase 2 & 3).
 
 ### [`file_action.py`](file_action.py) — `FileAction` Algebra, Execution & Write-Ahead Log (WAL)
-* `FileActionType(str, Enum)`: `CREATE_SYMLINK`, `CREATE_COPY`, `UPDATE_COPY`, `UPDATE_PERMISSION`, `ENSURE_DIR`, `CREATE_DIR`, `CREATE_KEEP_FILE`, `SKIP_IDENTICAL`, `BACKUP_OVERWRITE`, `BACKUP_PRUNE`, `DELETE_ITEM`, `DELETE_TREE`, `RENDER_ITEM`, `WRITE_CONFIG`, `INFO_MESSAGE`.
+* `FileActionType(str, Enum)`: `CREATE_SYMLINK`, `CREATE_COPY`, `UPDATE_COPY`, `UPDATE_PERMISSION`, `ENSURE_DIR`, `CREATE_KEEP_FILE`, `SKIP_IDENTICAL`, `BACKUP_OVERWRITE`, `BACKUP_PRUNE`, `DELETE_ITEM`, `DELETE_TREE`, `RENDER_ITEM`, `WRITE_CONFIG`, `WRITE_CACHE`, `INFO_MESSAGE`.
 * `FileAction`, `NormalFileAction`, `BackupFileAction(backup_pkg_root: Path, ...)`: Action dataclasses with polymorphic `FileAction.from_dict(data)` deserialization and `rebase_file_action(action, old_base, new_base)`.
 * `FileActionExecutionContext(sudo=False, resolve_symlinks=True, convert_line_endings=None, wal_dir=None)`.
 * `execute_single_action(context: FileActionExecutionContext, action: FileAction) -> None` & `execute_delivery_actions(context: FileActionExecutionContext, actions: Sequence[FileAction]) -> None`: Executes planned actions sequentially and appends reversible actions to `context.wal_dir / "actions.json"`.
@@ -59,15 +60,15 @@
   * `rollback_package_wal(pkg_backup_root: Path, sudo: bool = False) -> bool`: Replays `wal/actions.json` in reverse (LIFO) order to undo host mutations.
   * `restore_wal_stash(pkg_backup_root: Path, sudo: bool = False) -> None`: Restores stashed prior backups from `wal/stash/` back to `overwritten/` and `deleted/`.
   * `clear_package_wal(pkg_backup_root: Path, sudo: bool = False) -> None`: Removes `backup/<pkg>/wal/`.
-* `format_action_line(action, drift_root=None) -> str`, `format_action_summary(actions) -> str`, `is_mutating_action(action) -> bool`, `filter_display_actions(actions, show_skipped=False) -> List[FileAction]`.
+* `format_action_line(action, drift_root=None) -> str`, `format_action_summary(actions) -> str`, `is_mutating_action(action) -> bool`, `filter_display_actions(actions, verbose: bool = False) -> List[FileAction]`.
 
 ### [`folder_delivery.py`](folder_delivery.py) — Pure Per-Path Folder Delivery Planner
-* `DeliveryInspectionContext`: Frozen context (`target_dir`, `source_dir`, `drift_root`, `install_method`, `is_first_time`, `backup_pkg_dir`, `backup_subfolder`, `source_dir_mask`, `reverse_mode`, `reinstall`).
+* `DeliveryInspectionContext`: Frozen context (`target_dir`, `source_dir`, `drift_root`, `install_method`, `is_first_time`, `backup_pkg_dir`, `backup_subfolder`, `source_dir_mask`, `reverse_mode`, `reinstall`), with `.check_is_symlink_pointing_into_drift_root(symlink_path: Path) -> bool` (resolving `self.drift_root` on demand rather than eagerly in `__post_init__`).
 * `assert_target_dir_outside_drift_root(target_dir: Path, drift_root: Path) -> None`: Raises `InstallCollisionError` if `target_dir.resolve()` is inside or equal to `drift_root.resolve()`.
 * `plan_folder_delivery(context: DeliveryInspectionContext, deployable_files: Sequence[Path], deployed_files: Sequence[Path] = (), empty_dirs: AbstractSet[Path] = frozenset()) -> List[FileAction]`: Pure, side-effect-free planner inspecting ancestor directories (shallowest-first), leaf files/symlinks/empty dirs, and historical orphans.
 * `plan_backup_restoration(backup_overwritten_dir, target_dir, drift_root, backup_pkg_dir) -> List[FileAction]`: Compiles backup restoration actions (routing any ancestor collision backups to `deleted/`).
 * `plan_symlink_conversions(deployed_files, target_dir, install_pkg_dir) -> List[FileAction]`: Compiles symlink-to-copy actions for `drift uninstall --detach`.
-* `plan_file_removals(deployed_files, target_dir, shared_Protected_dirs=frozenset()) -> List[FileAction]`: Compiles `DELETE_ITEM` actions for uninstalled files/dirs (deepest-first).
+* `plan_file_removals(deployed_files, target_dir) -> List[FileAction]`: Compiles `DELETE_ITEM` actions for uninstalled files/dirs (deepest-first).
 * `plan_actions_from_folder_diff(diff: FolderDiff, src_dir: Path, dst_dir: Path) -> List[FileAction]`: Compiles staging actions from a `FolderDiff`.
 
 ### [`state_registry.py`](state_registry.py) — `install/state.toml` Database & Rollback Eligibility
@@ -76,7 +77,7 @@
   * `load_state_registry(filepath: Path) -> StateRegistry`, `save_state_registry(registry: StateRegistry) -> None`, `load_head_state_registry(install_base: Path) -> StateRegistry` (parses `git show HEAD:state.toml`).
   * `.set_package_state(pkg, state, last_deployed=None)`, `.sync_deployed_files(pkg, target_directory, install_method, deployable_files=(), sudo=False)`, `.remove_package(pkg)`.
   * `.get_target_migrated_from(pkg, current_target) -> Optional[Path]`, `.build_destination_ownership_map(exclude_packages=None) -> Dict[Path, str]`.
-  * `.get_rollback_eligible_packages(target_packages=None, install_base=None) -> List[str]`.
+  * `.get_rollback_eligible_packages(target_packages=None, install_base=None) -> List[Tuple[str, str]]`.
 * `check_is_package_uncommitted_in_install(pkg: str, state_registry: StateRegistry, install_base: Path, head_registry: Optional[StateRegistry] = None) -> bool`: Returns `True` iff `pkg` is `"installed"`, `install/<pkg>` exists on disk, and `install/<pkg>` has uncommitted Git changes or `pkg` is absent from `HEAD:state.toml`.
 * `check_is_package_rollback_eligible(pkg: str, state_registry: StateRegistry, install_base: Optional[Path] = None, head_registry: Optional[StateRegistry] = None) -> bool`: Returns `True` iff `install/<pkg>` exists and `pkg` is in `ROLLBACK_ELIGIBLE_STATES` or `check_is_package_uncommitted_in_install` is `True`.
 

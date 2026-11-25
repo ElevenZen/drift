@@ -30,7 +30,7 @@ Let $\mathcal{W}$ represent the workspace state, consisting of the declarative s
 $$\mathcal{W} = (\mathcal{S}, \mathcal{R}, \mathcal{I}, \mathcal{H}, \mathcal{M})$$
 
 The live deployment workflow is a composition of four state-mutating transitions:
-$$\mathcal{W}_{t+1} = (\text{Install} \circ \text{Stage} \circ \text{Render} \circ \text{Sentinel})(\mathcal{W}_t)$$
+$$\mathcal{W}_{t+1} = (\text{Install} \circ \text{Stage} \circ \text{Sentinel} \circ \text{Render})(\mathcal{W}_t)$$
 
 The planning engine models this sequence as a pure, side-effect-free simulation function $\Pi$:
 $$\Pi(\mathcal{W}_t) \to \text{WorkspaceDeployPreview}$$
@@ -77,12 +77,12 @@ This guarantees:
 
 ## 3. Four-Phase Architecture & Call Chain
 
-The planning pipeline is decomposed into four discrete, testable phases coordinated by [`preview_deploy`](../../src/drift/primitives/plan_repo.py) (and exposed via [`run_primitive_plan`](../../src/drift/primitives/plan_repo.py)):
+The planning pipeline is decomposed into four discrete, testable phases coordinated by [`preview_deploy`](../../src/drift/primitives/plan_repo.py):
 
 ```text
 preview_deploy(workspace_config, target_pkgs, options: DeployOptions)
 │
-├── Step 1: Discover active target packages from src/ (filter_source_packages_by_target)
+├── Step 1: Discover target packages & assert enabled (filter_source_packages_by_target, assert_target_packages_enabled)
 ├── Step 2: Check midway transaction crash locks in install/state.toml (check_midway_states)
 ├── Step 3: Load source PackageConfig metadata (load_source_package_metadata, dry_run=True)
 ├── Step 4: Resolve dependency DAG & topological order (resolve_target_package_order)
@@ -93,18 +93,19 @@ preview_deploy(workspace_config, target_pkgs, options: DeployOptions)
 ├── Ephemeral Sandbox Context (enter_plan_sandbox)
 │   │
 │   ├── Phase 1: Sandbox Template Compilation (execute_sandbox_render_phase)
-│   │   ├── RenderCache & Merkle lockfile validation (render.lock)
+│   │   ├── RenderCache & Merkle lockfile validation (.drift/render_lock.json)
 │   │   ├── render_package(sandbox_workspace_config, pkg_dir, options)
-│   │   └── rebase action paths to canonical render/ -> (render_plans, render_errors)
+│   │   └── DigestionResult.rebase to canonical render/ -> (render_plans, render_errors)
 │   │
 │   ├── Phase 2: Sandbox Staging Planning (execute_sandbox_stage_phase)
+│   │   ├── assert_packages_hooks_exist(will_install_payload=True)
 │   │   ├── plan_package_stage(pkg, install_base, render_base)
 │   │   └── rebase action paths to canonical render/ -> (stage_plans, stage_errors)
 │   │
 │   └── Phase 3: Physical Delivery Planning (execute_sandbox_install_phase)
 │       ├── Batch Guard: assert_no_cross_package_conflicts(eligible_pkgs)
-│       └── Package Loop (with dependency checks turned OFF):
-│           ├── assert_packages_install_ready(no_deps=True)
+│       └── Package Loop (with full_universe_deps=None):
+│           ├── assert_packages_install_ready(will_install_payload=True)
 │           ├── PackageInstallContext.from_package(install_workspace_config, ...)
 │           └── plan_package_install(context, deployable_files, deployed_files, ...) -> (install_plans, install_errors)
 │
@@ -120,7 +121,7 @@ Before compiling templates, Drift inspects active host files using [`prepare_rev
 * Evaluates differences between `install/` state and live host files.
 * Does **not** mutate `install/` or write to `state.toml`.
 * Detects runtime modifications (GUI changes, emergency hot-fixes).
-* If drift is found on any targeted package, records a `drift_warning` and flags the preview status as `DRIFT_DETECTED` (unless bypassed via `--force`).
+* If drift is found on any targeted package, conservatively records a `drift_warning` and flags the preview status as `DRIFT_DETECTED` (unless bypassed via `--force`; note that live `drift deploy` renders first and auto-resolves convergent drifts whose reverse-synced `install/` matches freshly rendered `render/`).
 
 ### 3.2 Phase 1: Ephemeral Sandbox Template Compilation
 Managed within [`enter_plan_sandbox`](../../src/drift/primitives/plan_repo.py):
@@ -131,7 +132,7 @@ Managed within [`enter_plan_sandbox`](../../src/drift/primitives/plan_repo.py):
   - `render_path_mask = real_workspace.render_path`
   - `install_path_mask = real_workspace.install_path`
   - Isolated `RenderCache()` instance
-* Calls [`render_package`](../../src/drift/render/render_package.py) in topological DAG order.
+* Calls [`render_package`](../../src/drift/render/render_package.py) in topological DAG order and verifies that compiled `.drift/drift_package.toml` was emitted in the sandbox (marking missing config emission as a `FAILED` render error so staging, install planning, and dependent packages are skipped).
 * Rebases all generated `FileAction` paths so that planned actions point to canonical `render/` rather than the temporary directory.
 * If a package fails compilation, records `render_errors[pkg]` and blocks downstream packages that depend on it.
 
@@ -144,11 +145,11 @@ Executed in [`execute_sandbox_stage_phase`](../../src/drift/primitives/plan_repo
 
 ### 3.4 Phase 3: Physical Delivery Planning
 Executed in [`execute_sandbox_install_phase`](../../src/drift/primitives/plan_repo.py):
-* Discovers candidate deployable files from `sandbox_render/<pkg>`.
+* Loads each eligible package's compiled configuration strictly via `PackageConfig.from_install_dir` from the install-sandboxed `sandbox_render/<pkg>/.drift/drift_package.toml` (preserving canonical `render_path_mask` and `install_path_mask` for `drift_package_*` facts) and discovers candidate deployable files.
 * **Batch Pre-Flight Guard**: Calls [`assert_no_cross_package_conflicts`](../../src/drift/primitives/package_assertions.py) across all eligible packages to audit against intra-batch destination collisions (two packages claiming the same file) and inter-package collisions (conflicting with previously installed packages in `state.toml`).
 * **Decoupled Package-by-Package Loop**: Iterates through packages in topological order with **dependency checks explicitly turned off** (`full_universe_deps=None` / `no_deps=True`), as dependency ordering was already validated upfront.
-* Calls [`assert_packages_install_ready`](../../src/drift/primitives/install_repo.py) to verify target directory permissions and hook readiness per package.
-* Invokes [`plan_package_install`](../../src/drift/primitives/install_repo.py), compiling concrete `FileAction`s (`CREATE_SYMLINK`, `UPDATE_COPY`, `BACKUP_OVERWRITE`, `BACKUP_PRUNE`, `SKIP_IDENTICAL`).
+* Calls [`assert_packages_install_ready`](../../src/drift/primitives/install_repo.py) to verify target directory permissions and hook readiness (`will_install_payload=True`) per package.
+* Invokes [`plan_package_install`](../../src/drift/primitives/install_repo.py), compiling concrete `FileAction`s (`CREATE_SYMLINK`, `UPDATE_COPY`, `BACKUP_OVERWRITE`, `BACKUP_PRUNE`, `SKIP_IDENTICAL`) and filtering `hooks_to_trigger` strictly to configured installation hooks (`PackageDeployPreview.format_text` surfaces `(in-place via existing symlinks)` / `(already linked)` when staged payload updates flow through existing symlinks, and `(no host file changes)` for control-plane-only updates with hooks).
 
 ---
 
@@ -198,6 +199,7 @@ When errors occur during planning, Drift guarantees that the user is explicitly 
 ### 5.1 Terminal Output Conventions
 * **Summary Banner**:
   `📊 Summary: N package(s) planned | X with changes | Y unchanged | Z drifted`
+* **`drift_root`-Relative Workspace Paths**: Every leaf action-formatting plan/preview model (`PackageRenderResult`, `PackageStagePlan`, `PackageInstallPlan`, `PackageUninstallPlan`, `PackageReverseSyncPlan`, `AddResourcePlan`, and `PackageDeployPreview`) carries a required non-serialized `drift_root: Path` field so self-contained `.format_text()` formats any path inside `drift_root` (`src/<pkg>/...`, `render/<pkg>/...`, `install/<pkg>/...`, `backup/<pkg>/...`) as a concise relative POSIX path via `format_action_line(action, drift_root=self.drift_root)`, while keeping external host destination/source paths absolute POSIX paths (and keeping `--json` canonical).
 * **Unchanged Package Collapsing**: Unchanged packages are collapsed into a clean footer line by default (`✨ 3 package(s) unchanged: git, tmux, zsh`), avoiding visual clutter.
 * **Full Expansion (`-a / --all`)**: Displays complete action listings for all packages, including `SKIP_IDENTICAL` actions when run with `-v / --verbose`.
 * **Actionable Drift Advice**: When host drift is present, provides immediate command suggestions:
@@ -208,10 +210,12 @@ Drift supports dual CLI backends (Typer and Argparse). Flag handling is unified 
 * `drift deploy --dry-run` and `drift deploy -n` are transparent aliases to `drift plan`.
 * Flags supported across both backends:
   - `-a, --all, --show-all`: Expands all package sections.
-  - `-f, --force`: Bypasses drift abort status.
+  - `-f, --force`: Bypasses drift abort status and disabled-package safeguard.
+  - `--adhoc, --ad-hoc`: Allows planning explicitly disabled target packages without modifying `[packages.enable]`.
   - `-r, --reinstall`: Simulates full reinstallation (bypassing staging skip).
   - `-c, --clean, --no-cache`: Forces cache-free template compilation.
-  - `--with-hooks`: Executes pre-flight hooks in isolated scratch sandboxes.
-  - `--no-hooks, --no-hook`: Bypasses lifecycle hooks (default).
+  - `--with-hooks, --with-hook`: Executes `prepare_source` hooks in isolated scratch sandboxes during Phase 1 planning (programmatic callers passing `DeployOptions(flags=HookExecFlags(no_hooks=False))` also honor explicit `flags`).
+  - `--no-hooks, --no-hook`: Bypasses pre-flight hook existence validation as well as hook execution.
   - `--no-deps`: Bypasses prerequisite dependency assertions.
+  - `-v, --verbose`: Includes `SKIP_IDENTICAL` actions in expanded text output.
   - `--json`: Outputs structured JSON.

@@ -24,7 +24,7 @@ The table below contrasts the representation and lifecycle of empty folders acro
 | **`src/`** (Declarative Source) | Concrete empty folder | **No** | Created by user or `drift adopt` ([`ensure_dir`](../../src/drift/utils/file_ops.py)) |
 | **`render/`** (Render Engine Output) | Empty folder containing `.drift_keep` | **Yes** (0 bytes) | Populated by [`render_package`](../../src/drift/render/render_package.py) |
 | **`install/`** (Staged Git Repository) | Empty folder containing `.drift_keep` | **Yes** (0 bytes) | Synchronized via [`stage_repo`](../../src/drift/primitives/stage_repo.py) and tracked in Git |
-| **Host System** (Target Filesystem) | Concrete empty folder | **No** | Created via [`plan_folder_delivery`](../../src/drift/core/folder_delivery.py) (`CREATE_DIR`) |
+| **Host System** (Target Filesystem) | Concrete empty folder | **No** | Created via [`plan_folder_delivery`](../../src/drift/core/folder_delivery.py) (`ENSURE_DIR`) |
 
 ---
 
@@ -51,11 +51,11 @@ The forward pipeline deploys declarative empty directories from `src/` to the ho
    - `list_folder_paths(src_pkg_dir, dir_mode=DirMode.ONLY_EMPTY_DIR)` discovers all empty leaf directories in the source package.
    - When [`render_package`](../../src/drift/render/render_package.py) encounters a directory entry (`DirectoryNode`), it writes an empty `.drift_keep` file inside the rendered target directory.
 2. **Stage Phase ([`src/drift/primitives/stage_repo.py`](../../src/drift/primitives/stage_repo.py))**:
-   - `compare_folder` mirrors all files and directories from `render/` to `install/` with 100% structural fidelity.
+   - `compare_folders` mirrors all files and directories from `render/` to `install/` with 100% structural fidelity.
    - `.drift_keep` files are committed to the `install/` Git repository, enabling standard Git porcelain status diffs to detect additions, deletions, and modifications of empty directories.
 3. **Deployment Planning ([`src/drift/core/folder_delivery.py`](../../src/drift/core/folder_delivery.py))**:
    - [`filter_deployable_files`](../../src/drift/core/ignore.py) with `include_empty_dirs=True` scans deployable files. When it encounters `.drift_keep`, it records the parent directory as a deployable leaf node and filters out the `.drift_keep` file itself.
-   - In [`plan_folder_delivery`](../../src/drift/core/folder_delivery.py), empty directory leaf nodes generate `FileActionType.CREATE_DIR` actions.
+   - In [`plan_folder_delivery`](../../src/drift/core/folder_delivery.py), empty directory leaf nodes generate `FileActionType.ENSURE_DIR` actions.
    - Empty directories are **always** created as concrete directories on the host, never symlinked.
 4. **State Tracking ([`src/drift/core/state_registry.py`](../../src/drift/core/state_registry.py))**:
    - The directory path (e.g. `empty_folder`) is recorded in `deployed_files` inside `StateRegistry`.
@@ -118,13 +118,13 @@ The `drift adopt` command reconciles Git porcelain diffs from `install/` into de
 ```
 Git Porcelain Status in install/
         │
-        ▼  get_package_drifts() [src/drift/primitives/adopt_repo.py]
+        ▼  plan_package_adopt() [src/drift/adopt/adopt_plan.py]
   - Split .drift_keep renames -> deletions + additions
   - Translate .drift_keep additions -> parent directory additions
   - Translate .drift_keep deletions -> parent directory deletions
-  - Strip corrupt / non-empty .drift_keep with loud warnings
+  - Route modified / non-empty .drift_keep -> modifications (reset to 0 bytes with warning)
         │
-        ▼  execute_package_adopt()
+        ▼  execute_package_adopt() [src/drift/adopt/adopt_package.py]
   - handle_single_addition [directory]:
       ├── Pre-existing in src/   -> Skip cleanly
       ├── Collision with file    -> Conflict warning
@@ -137,25 +137,25 @@ Git Porcelain Status in install/
   git -C install/ add -- <pkg>/<rel_dir> (stages .drift_keep addition or deletion)
 ```
 
-### 1. Translation & Sanitization ([`get_package_drifts`](../../src/drift/primitives/adopt_repo.py))
+### 1. Translation & Sanitization ([`src/drift/adopt/adopt_plan.py`](../../src/drift/adopt/adopt_plan.py))
 
 * **Rename Splitting**: Renames involving `.drift_keep` (e.g. `mv dir_a/.drift_keep dir_b/.drift_keep`) are split into a deletion of `dir_a` and an addition of `dir_b`.
 * **Path Translation**: Additions and deletions of `<path>/.drift_keep` are translated directly to `<path>`.
-* **Corruption Guards**: Any `.drift_keep` that has non-empty contents or appears in `git status` modifications logs a loud `⚠️ [CORRUPT]` warning and is stripped from adopt planning.
+* **Corruption Guards**: Any `.drift_keep` that has non-empty contents logs a loud `⚠️ [CORRUPT]` warning and routes into `modifications` so `handle_single_modification` resets it to 0 bytes via `ensure_empty_keep_file`.
 
-### 2. Directory Addition Reconciliation ([`handle_single_addition`](../../src/drift/primitives/adopt_repo.py))
+### 2. Directory Addition Reconciliation ([`handle_single_addition`](../../src/drift/adopt/adopt_handlers.py))
 
 * **Pre-existing Directory**: If the target directory already exists in `src/`, the addition is cleanly skipped and marked resolved.
 * **File Collision**: If a regular file or template exists with the same name in `src/`, a conflict is raised.
-* **Adoption**: [`adopt_addition`](../../src/drift/primitives/adopt_repo.py) calls [`ensure_dir`](../../src/drift/utils/file_ops.py) in the source package. The `.drift_keep` stub is **never** copied into `src/`.
+* **Adoption**: [`adopt_addition`](../../src/drift/adopt/adopt_actions.py) calls [`ensure_dir`](../../src/drift/utils/file_ops.py) in the source package. The `.drift_keep` stub is **never** copied into `src/`.
 
-### 3. Directory Deletion Reconciliation ([`handle_single_deletion`](../../src/drift/primitives/adopt_repo.py))
+### 3. Directory Deletion Reconciliation ([`handle_single_deletion`](../../src/drift/adopt/adopt_handlers.py))
 
 * **Empty Directory**:
-  - Non-interactive & interactive: [`adopt_deletion`](../../src/drift/primitives/adopt_repo.py) removes the empty directory using [`remove_tree`](../../src/drift/utils/file_ops.py).
+  - Non-interactive & interactive: [`adopt_deletion`](../../src/drift/adopt/adopt_actions.py) removes the empty directory using [`remove_tree`](../../src/drift/utils/file_ops.py).
 * **Non-Empty Directory Guard**:
   - **Non-Interactive Mode**: Discards deletion with a warning log, preserving source files (the directory will be restored on next deployment).
-  - **Interactive Mode**: [`_prompt_non_empty_directory_deletion_interactive`](../../src/drift/primitives/adopt_repo.py) displays:
+  - **Interactive Mode**: [`_prompt_non_empty_directory_deletion_interactive`](../../src/drift/adopt/adopt_handlers.py) displays:
     1. Itemized list of existing source files that would be destroyed.
     2. Prominent warning on option `[2] Adopt deletion`.
     3. Explicit confirmation prompt `[y/N]` before performing `remove_tree`.
@@ -176,7 +176,7 @@ The empty folder lifecycle is validated by comprehensive unit and integration te
 
 * [`tests/test_render.py`](../../tests/test_render.py): Validates `.drift_keep` generation during package render for empty directories.
 * [`tests/test_stage.py`](../../tests/test_stage.py): Validates 1:1 mirroring of `.drift_keep` into `install/` staging repo.
-* [`tests/test_install.py`](../../tests/test_install.py): Validates `filter_deployable_files` translation, `CREATE_DIR` delivery on host, omission of `.drift_keep` on host, and shared empty directory declarations.
+* [`tests/test_install.py`](../../tests/test_install.py): Validates `filter_deployable_files` translation, `ENSURE_DIR` delivery on host, omission of `.drift_keep` on host, and shared empty directory declarations.
 * [`tests/test_uninstall.py`](../../tests/test_uninstall.py): Validates reference-counted deletion and safe skipping of populated host directories.
 * [`tests/test_reverse_sync.py`](../../tests/test_reverse_sync.py):
   - `test_reverse_sync_fcd_empty_dir_creates_keep_file`: Verifies `CREATE_KEEP_FILE` in `install/` on new host empty folders.
@@ -184,10 +184,10 @@ The empty folder lifecycle is validated by comprehensive unit and integration te
   - `test_reverse_sync_fcd_empty_dir_populated_prunes_keep_file`: Verifies pruning `.drift_keep` when child files are added.
   - `test_orphan_prune_forward_mode_preserves_populated_host_directory`: Verifies `DELETE_ITEM` safety guard in forward mode.
 * [`tests/test_adopt.py`](../../tests/test_adopt.py):
-  - `test_get_package_drifts_keep_file_addition_translation`: Verifies `.drift_keep` addition translated to parent dir.
-  - `test_get_package_drifts_keep_file_deletion_translation`: Verifies `.drift_keep` deletion translated to parent dir.
-  - `test_get_package_drifts_keep_file_rename_split`: Verifies keep file rename split into addition and deletion.
-  - `test_get_package_drifts_corrupt_keep_file_warning`: Verifies corruption warning on modified/non-empty keep files.
+  - `test_plan_package_adopt_keep_file_addition_translation`: Verifies `.drift_keep` addition translated to parent dir.
+  - `test_plan_package_adopt_keep_file_deletion_translation`: Verifies `.drift_keep` deletion translated to parent dir.
+  - `test_plan_package_adopt_keep_file_rename_split`: Verifies keep file rename split into addition and deletion.
+  - `test_plan_package_adopt_corrupt_keep_file_warning`: Verifies corruption warning on modified/non-empty keep files.
   - `test_handle_single_addition_empty_dir_non_interactive`: Verifies clean directory creation in `src/` without stub file.
   - `test_handle_single_addition_empty_dir_preexisting_skips`: Verifies skipping pre-existing source directories.
   - `test_handle_single_addition_empty_dir_file_collision`: Verifies conflict handling on file/folder collision.

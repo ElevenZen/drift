@@ -31,7 +31,6 @@ target_directory = "~/.config/my_app"
 # Optional Windows-specific target folder path.
 # Used instead of target_directory when running on Windows (win32).
 # Supports %USERPROFILE%, %APPDATA%, %LOCALAPPDATA%, ~, etc.
-# Aliases accepted: target_directory_windows, target_directory_win32, target_directory_winos, target_directory_win.
 # target_directory_windows = "%LOCALAPPDATA%/my_app"
 
 # Optional dynamic Python package hook file path (relative to src/<pkg>/, defaults to "drift_package.py" if present)
@@ -80,7 +79,7 @@ fully_controlled_dirs = [
 # os = ["linux"]                     # Allowed OS: "linux", "darwin", "windows", "freebsd"
 # arch = ["x86_64", "aarch64"]        # Allowed Arch: "x86_64", "arm64", "aarch64", "x86"
 # distro = ["arch", "ubuntu"]         # Allowed Linux Distro IDs from /etc/os-release
-# binaries = ["sway", "waybar"]       # Executables required in host $PATH
+# binary = ["sway", "waybar"]         # Executables required in host startup $PATH
 # env = ["WAYLAND_DISPLAY"]           # Required environment variables when starting drift
 # ip = ["192.168.1.0/24"]             # Allowed LAN IPs (exact IP, CIDR subnet e.g. 10.0.0.0/8, or wildcard e.g. 192.168.1.*)
 
@@ -138,14 +137,19 @@ APP_DATA_DIR = "${HOME}/.local/share/${drift_package_name}"
 # are strictly isolated and never deployed/symlinked to the target directory.
 #
 # Working Directory (`cwd`) Semantics:
-# All lifecycle hooks always execute with `cwd = hook_path.parent` (the directory containing the executed script),
-# allowing sibling helpers (e.g. `source ./lib/helper.sh`) to be sourced naturally relative to the script.
+# Package-internal scripts (`drift_hooks/*`) execute with `cwd = script_path.parent` (the directory containing
+# the executed script), allowing sibling helpers (`source ./lib/helper.sh`) to be sourced naturally.
+# External script paths and `$PATH` binary commands execute with `cwd = pkg_tier_dir`.
 # The host target directory is always accessible via `$drift_package_target_dir`.
 #
 # Privilege Model:
 # All hooks run in user space with full environment variable inheritance (all 6 tiers).
 # If a hook command requires root privileges, use 'sudo' explicitly inside the hook script.
-timeout = 120
+# Package-wide scalar hook defaults (accept native bool/number or ${VAR}-stitched strings):
+timeout = 120          # Seconds (positive number), or false / -1 / "none" / "disable" to disable timeout
+preflight_check = true
+# Control whether installation hook failure is treated as a fatal deployment error requiring rollback (default: true).
+failure_is_fatal = true
 
 # Run pre-flight dynamic requirement probe (Exit 0 = Met, Exit != 0 = Unmet -> package gracefully skipped)
 # Executed during pre-flight requirement validation with cwd = hook_path.parent
@@ -153,13 +157,10 @@ timeout = 120
 
 # Run before reading/writing source package files (e.g. generating dynamic files based on system status before render, adopt, or add)
 # Executed before reading source templates with cwd = hook_path.parent
-pre_source = "drift_hooks/generate_dynamic_templates.sh"
+prepare_source = "drift_hooks/generate_dynamic_templates.sh"
 
 # Run before a first-time installation (cwd = hook_path.parent)
 pre_install = "drift_hooks/bootstrap.sh"
-
-# Run after a first-time installation (cwd = hook_path.parent, target accessible via $drift_package_target_dir)
-post_install = "echo 'Completed installation!'"
 
 # Run before updating an already installed package (cwd = hook_path.parent)
 pre_update = "drift_hooks/backup_settings.sh"
@@ -179,28 +180,42 @@ post_render = "drift_hooks/generate_checksums.sh"
 # Run runtime health check probes on installed package (cwd = hook_path.parent)
 health = "drift_hooks/health_check.sh"
 
-# Control whether installation hook failure is treated as a fatal deployment error requiring rollback (default: true).
-# Set to false if hook failure does not corrupt system files and only requires stopping with a report.
-# Can also be set to a list of installation hook names: e.g. failure_is_fatal = ["pre_install", "post_install"]
-# (Allowed hook names: pre_install, post_install, pre_update, post_update)
-failure_is_fatal = true
+# Any hook needing per-hook timeout, preflight_check, or failure_is_fatal (installation hooks only)
+# can be written as a sub-table with 'command' (str or list[str]):
+[hooks.post_install]
+command = "echo 'Completed installation!'"
+timeout = 30
+preflight_check = true
+failure_is_fatal = false
+
+# Custom ad-hoc hooks invoked via `drift hook <pkg> <name>`:
+[hooks.custom]
+reload = "systemctl --user reload my-app"
+
+[hooks.custom.build]
+tier = "source"           # 'source' | 'render' | 'install' (custom hooks only; default: 'install')
+timeout = 60
+preflight_check = true
+command = "drift_hooks/build.sh"
 
 
 # Optional Windows-specific hook overrides.
-# When running on Windows (win32), hook paths defined here automatically
-# override the default [hooks] entries.
-# Aliases accepted: [hooks.windows], [hooks.win32], [hooks.winos], [hooks.win].
+# When running on Windows (win32), entries defined here override or partially patch [hooks] entries.
 # On Windows, '.exe' binary files are executed directly as native executables,
 # and following file types are automatically executed via their respective interpreters:
 #   • .ps1  -> powershell.exe -NoProfile -ExecutionPolicy Bypass -File <script>
 #   • .bat / .cmd -> cmd.exe /c <script>
 #   • .py   -> python <script>
-#   • .sh / .bash -> bash.exe <script> (if available in PATH)
+#   • .nu   -> nu.exe <script>
+#   • .sh / .bash / .zsh / .fish -> bash.exe / zsh.exe / fish.exe <script> (if available in PATH)
 [hooks.windows]
 pre_install = "drift_hooks/bootstrap.exe"
-post_install = "drift_hooks/setup.ps1"
 post_update = "drift_hooks/reload_service.bat"
 health = "drift_hooks/health_check.ps1"
+
+# Partial Windows override: inherits timeout = 30, preflight_check = true, failure_is_fatal = false from [hooks.post_install]
+[hooks.windows.post_install]
+command = "drift_hooks/setup.ps1"
 
 
 # ---------------------------------------------------------------------
@@ -230,12 +245,12 @@ render_command = "bash -c 'cat %i %s'"
 
 ## 🪝 Lifecycle Hooks Execution Matrix
 
-All lifecycle hooks execute **in user space without `sudo`**, with their working directory (`cwd`) set to `hook_path.parent` (the directory containing the executed script), preserving all 6 tiers of environment variables (`$drift_package_*`, `$drift_*`, `[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`). The target directory is accessible via `$drift_package_target_dir`. If elevated root privileges are required for a specific command (e.g., restarting a service), write `sudo` explicitly within the hook script.
+All lifecycle and custom hooks execute **in user space without `sudo`**, preserving all 6 tiers of environment variables (`$drift_package_*`, `$drift_*`, `[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`). For package-internal scripts (`drift_hooks/...`), the working directory (`cwd`) defaults to `script_path.parent`; for external host scripts and bare `PATH` commands, `cwd` defaults to the active tier's package directory (`src/<pkg>`, `render/<pkg>`, or `install/<pkg>`). The target directory is always accessible via `$drift_package_target_dir`. If elevated root privileges are required for a specific command (e.g., restarting a service), write `sudo` explicitly within the hook script.
 
 | Hook Name | Lifecycle Trigger Stage |
 | :--- | :--- |
 | `probe` | Pre-flight requirement validation (`deploy`, `render`, `status`) |
-| `pre_source` | Before reading/writing templates (`render`, `adopt`, `add`, `deploy`) |
+| `prepare_source` | Before reading/writing templates (`render`, `adopt`, `add`, `deploy`) |
 | `post_render` | After sandbox compilation (`render`, `deploy`) |
 | `pre_install` | Before first-time deployment (`apply`, `deploy`, `rollback`) |
 | `post_install` | After first-time deployment (`apply`, `deploy`, `rollback`) |
@@ -246,28 +261,28 @@ All lifecycle hooks execute **in user space without `sudo`**, with their working
 | `health` | During `drift health` probe execution |
 
 > [!IMPORTANT]
-> **Unified Hook Working Directory (`cwd`)**: Across all lifecycle hooks, the execution working directory defaults to `hook_path.parent` (the directory containing the executed script). This allows sibling helper scripts (e.g., `. ./helper.sh` or `. ./lib/utils.sh`) to be sourced naturally relative to the script regardless of execution stage. The destination target directory is accessible via `$drift_package_target_dir`.
+> **Hook Working Directory (`cwd`)**: For internal scripts inside `drift_hooks/`, the execution working directory defaults to `script_path.parent` across every hook (including `drift health`), allowing sibling helper scripts such as `. ./helper.sh` or `. ./lib/utils.sh` to be sourced naturally relative to the script regardless of tier. External scripts and `PATH` binaries default to the active tier's package directory (`src/<pkg>`, `render/<pkg>`, or `install/<pkg>`). The destination target directory is always accessible via `$drift_package_target_dir`.
 
 > [!TIP]
 > **Dedicated `drift_hooks/` Directory & `.drift/hooks/` Isolation**:
 > Place lifecycle scripts inside `src/<pkg>/drift_hooks/` (e.g., `drift_hooks/bootstrap.sh`). Drift automatically compiles them to `render/<pkg>/.drift/hooks/` and stages them into `install/<pkg>/.drift/hooks/`. Because `.drift/` is an internal Drift metadata directory, hook scripts and helper libraries are completely isolated from deployment and never deployed or symlinked to the host target directory.
 
 > [!IMPORTANT]
-> **Hook File Paths & Template Compilation**: All hook fields in `drift_package.toml` are defined using their **post-rendering paths** (without template engine suffixes like `.envst`). If your source repository contains a template script like `drift_hooks/health.sh.envst` or `drift_hooks/pre_source.sh.envst`, configure `health = "drift_hooks/health.sh"` or `pre_source = "drift_hooks/pre_source.sh"`. Drift automatically detects, compiles, and stages matching templates into the render sandbox before executing the hook.
+> **Hook File Paths & Template Compilation**: All hook fields in `drift_package.toml` are defined using their **post-rendering paths** (without template engine suffixes like `.envst`). If your source repository contains a template script like `drift_hooks/health.sh.envst` or `drift_hooks/prepare_source.sh.envst`, configure `health = "drift_hooks/health.sh"` or `prepare_source = "drift_hooks/prepare_source.sh"`. Drift automatically detects, compiles, and stages matching templates into the render sandbox before executing the hook.
 
 > [!NOTE]
-> Pass `--no-hooks` (or `--no-hook`) on relevant CLI commands (`render`, `apply`, `deploy`, `adopt`, `add`, `uninstall`, `rollback`, `gc`) to bypass hook execution entirely.
+> Pass `--no-hooks` (or `--no-hook`) on relevant CLI commands (`render`, `stage`, `apply`, `deploy`, `plan`, `adopt`, `add`, `uninstall`, `rollback`, `gc`) to bypass hook execution entirely.
 
 > [!TIP]
-> **Triggering Hooks Directly**: You can trigger any individual lifecycle hook script in isolation using the low-level command:
+> **Triggering Hooks Directly**: You can trigger any individual lifecycle or custom hook script in isolation using the low-level command:
 > ```bash
-> drift hook <package> <hook-name> [--from source|install] [--json]
+> drift hook <package> <hook-name> [--from source|render|install] [--json]
 > ```
-> This executes the hook with its standard working directory (`hook_path.parent`), stage directory context, and complete environment variable injections.
+> When `--from` is omitted, Drift resolves lifecycle hooks using their canonical default tiers (`probe` and `prepare_source` -> `source`, `post_render` -> `render`, and all remaining lifecycle hooks -> `install`) and custom `[hooks.custom]` hooks by inspecting `install` and dispatching to their configured `tier` (default `install`), executing with standard `cwd` rules (`script_path.parent` for `drift_hooks/*`, `pkg_tier_dir` for external/PATH commands) and full environment variable injections.
 
 ## 🌐 Package Environment Variables & Preemption Order
  
-When executing lifecycle hooks (such as `pre_source`, `post_render`, `pre_install`, `post_update`, `pre_uninstall`, `post_uninstall`, `health`) and when rendering package template files (e.g. `.envst` templates via `envsubst`), Drift automatically injects authoritative host facts and package-specific environment variables:
+When executing lifecycle hooks (such as `prepare_source`, `post_render`, `pre_install`, `post_update`, `pre_uninstall`, `post_uninstall`, `health`) and when rendering package template files (e.g. `.envst` templates via `envsubst`), Drift automatically injects authoritative host facts and package-specific environment variables:
  
 ### 🖥️ Auto-Populated System Facts:
 *   **`$drift_os`**: Target OS family (`linux`, `darwin`, `windows`, `freebsd`).
@@ -275,6 +290,7 @@ When executing lifecycle hooks (such as `pre_source`, `post_render`, `pre_instal
 *   **`$drift_distro`**: Linux distribution ID or OS identifier (`ubuntu`, `arch`, `debian`, `fedora`, `macos`, `windows`).
 *   **`$drift_hostname`**: Host network hostname.
 *   **`$drift_user`**: Current user login name.
+*   **`$drift_ip_addresses`**: Semicolon-separated (`;`) non-loopback host IPv4/IPv6 addresses.
 
 ### 📦 Package-Specific Facts:
 *   **`$drift_package_name`**: Name / directory name of the package.
@@ -321,8 +337,8 @@ The `context` object passed into `configure_package(context)` is an instance of 
 * `context.package_dir`: Absolute path to the package's source directory (`Path`).
 * `context.workspace_config`: The parent `WorkspaceConfig` object (`Optional[WorkspaceConfig]`).
 * `context.env`: Full in-memory environment snapshot including workspace secrets, host facts, and package facts (`Dict[str, str]`). The hook executes without mutating ambient `os.environ`.
-* `context.facts`: Detected system facts (`drift_os`, `drift_arch`, `drift_distro`, `drift_hostname`, `drift_user`).
-* `context.package_facts`: Detected package facts (`drift_package_name`, `drift_package_source_dir`, `drift_package_render_dir`, `drift_package_install_dir`).
+* `context.facts`: Detected system facts (`drift_os`, `drift_arch`, `drift_distro`, `drift_hostname`, `drift_user`, `drift_ip_addresses`).
+* `context.package_facts`: Detected package facts (`drift_package_name`, `drift_package_source_dir`, `drift_package_src_dir`, `drift_package_render_dir`, `drift_package_install_dir`, `drift_package_target_dir`, `drift_package_install_method`).
 * Helper properties: `context.os`, `context.arch`, `context.distro`, `context.hostname`, `context.user`.
 
 ### Example `drift_package.py`
@@ -355,7 +371,7 @@ def configure_package(context: PackageHookContext) -> Dict[str, Any]:
     # 3. Dynamically set host requirements
     reqs = pkg.setdefault("requirements", {})
     if context.arch == "x86_64":
-        reqs["binaries"] = ["my_app_x86"]
+        reqs["binary"] = ["my_app_x86"]
 
     # 4. Fetch remote secrets / config and inject into package [env.override]
     # token = subprocess.check_output(["op", "read", "op://vault/my_app/api_token"], text=True).strip()
@@ -367,7 +383,7 @@ def configure_package(context: PackageHookContext) -> Dict[str, Any]:
 ```
 
 
-## 🎨 Package-Level Render Engines & 2-Phase Compilation
+## 🎨 Package-Level Render Engines & 3-Phase Compilation
 
 Packages can define custom render engines or override global workspace render engines via `[render.<name>]` in `drift_package.toml`.
 
@@ -378,9 +394,10 @@ When a package defines a `[render.<name>]` table for an engine already defined i
 * **`render_command`**: Inherited from the workspace engine if omitted in the package config.
 
 ### 2. Multi-Phase Compilation Chain & Sandbox Isolation
-Drift evaluates compilation pipelines across two distinct, isolated phases:
-1. **Phase 1 (Workspace Scope)**: Global workspace engines compile templated package configuration files (e.g. `src/<pkg>/drift_package.envst.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml` $\rightarrow$ final evaluated `render/<pkg>/.drift/drift_package.toml`). *(Only global workspace engines can compile package configuration templates).*
-2. **Phase 2 (Package Scope)**: Package configurations are loaded from `render/<pkg>/.drift/drift_package.toml`, package engines are overlaid onto workspace engines, and any package-level input templates are rendered into the package's internal sandbox (`render/<pkg>/.drift/render/package/`). Package files and templates under `src/<pkg>/` are then compiled using the effective engine registry. *(Engines defined in `drift_package.toml` operate exclusively on package source files).*
+Drift evaluates compilation pipelines across three distinct phases:
+1. **Phase 1 (Package Config & Environment)**: Global workspace engines compile templated package configuration files (`src/<pkg>/drift_package.envst.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), `drift_package.py` runs with untouched `os.environ`, and resolved static TOML is written to `render/<pkg>/.drift/drift_package.toml`. *(Only global workspace engines can compile package configuration templates).*
+2. **Phase 2 (Control-Plane Hooks, Requirements & `prepare_source`)**: Package engines are overlaid onto workspace engines, `src/<pkg>/drift_hooks/` compiles into `render/<pkg>/.drift/hooks/`, `[package.requirements]` and `probe` are evaluated, and `prepare_source` runs.
+3. **Phase 3 (Payload Dotfiles)**: Workspace and package-level input templates compile into `render/<pkg>/.drift/render/{workspace,package}/`, and package payload files/templates under `src/<pkg>/` compile into `render/<pkg>/` using the effective engine registry. *(Engines defined in `drift_package.toml` operate exclusively on package hooks and payload files).*
 
 ### 3. Reverse Sync, Add, & Adopt Integration
 All downstream primitives (`drift adopt`, `drift add`, `drift reverse-sync`) automatically respect package-level render engine definitions and suffix mappings when reconciling file modifications, renames, and imports.
@@ -460,36 +477,35 @@ Drift enforces strict guardrails to prevent broken environments:
 
 You can bypass dependency validation guards when needed:
 * **`--no-deps`**:
-  Available on `stage`, `apply`, `deploy`, and `uninstall` commands. Bypasses prerequisite existence checks and broken dependency guards.
+  Available on `stage`, `apply`, `deploy`, `plan`, and `uninstall` commands. Bypasses prerequisite existence checks and broken dependency guards.
 * **`--force` (`-f`)**:
-  Available on `uninstall`. Forcibly removes targeted packages even if remaining packages depend on them.
+  Available on `stage`, `apply`, `deploy`, `plan`, and `uninstall` (among others). Includes `--no-deps` and `--adhoc` where applicable, and forcibly removes targeted packages on `uninstall` even if remaining packages depend on them.
 * **`drift gc` (Garbage Collection)**:
-  Audits the state database, removes ghost package entries whose physical directories have been deleted, and uninstalls orphaned packages no longer present in `src/`.
+  Audits the state database, removes ghost package entries whose physical directories have been deleted, and uninstalls orphaned installed packages (disabled in workspace config, removed from `src/`, or configured with `enable_install = false`).
 
 
 ## 🛡️ Declarative Host Requirements ([package.requirements])
 
-Packages can define declarative pre-flight criteria in `[package.requirements]` that must be satisfied for the package to be deployed to the host machine.
+Packages can define declarative pre-flight criteria in `[package.requirements]` that must be satisfied for the package payload to be compiled and deployed to the host machine.
 
-### 1. Zero-Cost Skipping (Evaluated Strictly Before Rendering)
+### 1. Pre-Payload Skipping (Evaluated in Phase 2)
 
 > [!IMPORTANT]
-> **Pre-Rendering Evaluation**: Host requirements are evaluated **strictly before template rendering begins** in Primitive 2. If any requirement is unmet:
+> **Pre-Payload Evaluation**: Host requirements are evaluated in **Phase 2** of Primitive 2 (after `.drift/` control-plane config and hooks compile, and strictly before Phase 3 payload rendering begins). If any requirement is unmet:
 > * The package is marked as `SKIPPED` immediately.
-> * No template engines are invoked.
-> * No intermediate render sandbox files (`render/<pkg>/`) are compiled or written.
-> * Zero filesystem overhead is incurred, and the rest of the workspace proceeds normally.
+> * No payload template engines are invoked and no deployable payload files in `render/<pkg>/` are compiled or staged.
+> * The rest of the workspace proceeds normally without error.
 
 ### 2. Supported Requirement Criteria
 
 | Field | Type | Description & Matching Rules |
 | :--- | :--- | :--- |
-| **`os`** | `list[str]` | Target OS family: `"linux"`, `"darwin"`, `"windows"`, `"freebsd"`. |
-| **`arch`** | `list[str]` | CPU architecture: `"x86_64"`, `"arm64"`, `"aarch64"`, `"x86"`. |
-| **`distro`** | `list[str]` | Linux distribution IDs from `/etc/os-release` (matches `ID` or `ID_LIKE`), e.g. `"arch"`, `"ubuntu"`, `"debian"`, `"fedora"`. On macOS/Windows, matches `"macos"` or `"windows"`. |
-| **`binaries`** | `list[str]` | Names of executable binaries that must exist in host `$PATH` (e.g. `["sway", "waybar"]`). |
-| **`env`** | `list[str]` | Environment variable names that must be present and non-empty in the ambient environment (e.g. `["WAYLAND_DISPLAY"]`). |
-| **`ip`** | `list[str]` | Host LAN IPv4 addresses or subnets. Supports exact IP (`"192.168.1.100"`), CIDR subnet (`"10.0.0.0/8"`, `"192.168.1.0/24"`), or wildcard (`"192.168.1.*"`). |
+| **`os`** | `str \| list[str]` | Target OS family: `"linux"`, `"darwin"`, `"windows"`, `"freebsd"`. |
+| **`arch`** | `str \| list[str]` | CPU architecture: `"x86_64"`, `"arm64"`, `"aarch64"`, `"x86"`. |
+| **`distro`** | `str \| list[str]` | Linux distribution IDs from `/etc/os-release` (matches `ID` or `ID_LIKE`), e.g. `"arch"`, `"ubuntu"`, `"debian"`, `"fedora"`. On macOS/Windows, matches `"macos"` or `"windows"`. |
+| **`binary`** | `str \| list[str]` | Names of executable binaries that must exist in host startup `$PATH` (e.g. `["sway", "waybar"]`). |
+| **`env`** | `str \| list[str]` | Environment variable names that must be present and non-empty in the host startup environment (e.g. `["WAYLAND_DISPLAY"]`). |
+| **`ip`** | `str \| list[str]` | Host non-loopback IPv4/IPv6 addresses or subnets. Supports exact IP (`"192.168.1.100"`, `"fe80::1"`), CIDR subnet (`"10.0.0.0/8"`, `"fd00::/8"`), or wildcard (`"192.168.1.*"`). |
 
 ### 3. Pre-Flight Dynamic Probe Hook (`probe`)
 In addition to static TOML fields, packages can configure a dynamic verification script via `[hooks] probe = "drift_hooks/check.sh"`.
@@ -507,7 +523,7 @@ target_directory = "~/.config/sway"
 os = ["linux"]
 arch = ["x86_64", "aarch64"]
 distro = ["arch", "fedora"]
-binaries = ["sway", "waybar"]
+binary = ["sway", "waybar"]
 env = ["WAYLAND_DISPLAY"]
 
 [hooks]

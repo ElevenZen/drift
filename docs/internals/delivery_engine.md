@@ -20,7 +20,7 @@ The folder delivery engine solves these challenges by acting as a **pure, declar
 2. **Exhaustive Collision Matrix**: Handles every permutation of source node type (file, symlink, directory) and target node state (missing, concrete file, symlink to source, foreign symlink, broken symlink, directory).
 3. **Ancestor-First Reification**: Inspects and resolves parent directory collisions strictly from shallowest to deepest before evaluating leaf nodes.
 4. **Manifest-Driven Orphan Pruning**: Compares candidate deployable files against historical `deployed_files` manifests to safely prune orphaned files without touching unrelated user data.
-5. **Universal Primitive Support**: Serves as the shared delivery backbone for installation (`install_repo.py`), reverse sync (`reverse_sync.py`), staging (`stage_repo.py`), uninstallation (`uninstall_repo.py`), detach (`drift detach`), and dry-run planning (`plan_repo.py`).
+5. **Universal Primitive Support**: Serves as the shared delivery backbone for installation (`install_repo.py`), reverse sync (`reverse_sync.py`), staging (`stage_repo.py`), uninstallation (`uninstall_repo.py`), detach (`drift uninstall --detach`), and dry-run planning (`plan_repo.py`).
 
 ---
 
@@ -79,7 +79,7 @@ The core delivery engine exposes five primary planning interfaces, each coordina
 ```text
 plan_folder_delivery(context, deployable_files, deployed_files)
 │
-├── 1. Boundary Safety Assertion
+├── 1. Boundary Safety Assertion (when not context.reverse_mode)
 │   └── assert_target_dir_outside_drift_root(target_dir, drift_root)
 │
 ├── 2. Ancestor Directory Inspection (Shallowest -> Deepest)
@@ -182,7 +182,7 @@ Plans the safe restoration of historical files backed up in `backup/<pkg>/overwr
 * Re-routes any secondary collisions into `backup/<pkg>/deleted/`, guaranteeing zero data loss during restore attempts.
 
 ### 4.3 Symlink Detach (`plan_symlink_conversions`)
-Implements `drift detach <pkg>`, converting a live symlinked deployment into standalone physical copies:
+Implements `drift uninstall <pkg> --detach`, converting a live symlinked deployment into standalone physical copies:
 * Filters `deployed_files` strictly to active symlinks pointing into `install/<pkg>/`.
 * Generates paired actions: `DELETE_ITEM` (unlinking the symbolic pointer) followed immediately by `CREATE_COPY` (copying the canonical file from `install/<pkg>/`).
 
@@ -205,7 +205,7 @@ When delivering a leaf file from source to target, the engine evaluates the phys
 | **File** | Missing / Non-existent | `CREATE_SYMLINK` / `CREATE_COPY` | Initial file creation |
 | **File** | Ancestor backed up | `CREATE_SYMLINK` / `CREATE_COPY` | Target recreated in new directory |
 | **File** | Directory (blocking) | `BACKUP_OVERWRITE` (tree) $\to$ `CREATE_*` | Directory blocking file |
-| **File** | Symlink $\to$ Correct Source | `SKIP_IDENTICAL` (or `CREATE_SYMLINK` if `reinstall`) | Symlink already points to source |
+| **File** | Symlink $\to$ Correct Source | `SKIP_IDENTICAL` (`CREATE_SYMLINK` if `reinstall`; `DELETE_ITEM` $\to$ `CREATE_COPY` if `InstallMethod.COPY`) | Symlink already points to source |
 | **File** | Symlink $\to$ Workspace Internal | `BACKUP_OVERWRITE` $\to$ `CREATE_*` | Conflicting internal symlink |
 | **File** | Symlink $\to$ Foreign External | `BACKUP_OVERWRITE` $\to$ `CREATE_*` | Colliding external symlink |
 | **File** | Broken Symlink | `BACKUP_OVERWRITE` $\to$ `CREATE_*` | Broken symlink collision |

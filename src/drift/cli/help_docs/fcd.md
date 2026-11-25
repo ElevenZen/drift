@@ -57,7 +57,7 @@ New physical file created on host system.
 ------------------------------------------------------------
 
 Reconciliation options:
-[1] Adopt and copy into source package (Creates src/qbittorrent/dot-config/qBittorrent/themes/dark.qbtheme)
+[1] Adopt and copy into source package (Creates src/qbittorrent/themes/dark.qbtheme)
 [2] Ignore file (Unlinks from install/, appends 'themes/dark.qbtheme' to .drift_ignore to prevent future reverse-sync)
 [3] Discard file (Stages file to install/ database so it is deleted from host on next deployment)
 [4] Skip file

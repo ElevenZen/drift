@@ -19,7 +19,7 @@ Before modifying any live file on your system, Drift runs a comprehensive pre-fl
 
 ### 2. Inter-Package Dependency Order & Topological Scheduling
 Packages are not installed arbitrarily; they are sequenced through an inter-package dependency Directed Acyclic Graph (DAG):
-* **Topological Ordering (Kahn's Algorithm)**: Drift resolves dependency relationships declared in `[package.dependencies]`.
+* **Topological Ordering (Kahn's Algorithm)**: Drift resolves dependency relationships declared in `[package] dependencies` (`dependencies = [...]` or `[[package.dependencies]]`).
 * **Prerequisites Always First**: Prerequisite packages are staged, installed, and updated before dependent packages are processed.
 * **Cycle Validation**: Detects and halts on cyclic dependencies with `ConfigError` before any files are touched or modified on the host.
 * **Uninstall Reversal**: When removing packages (`drift uninstall`), Drift executes in strict reverse topological order (dependents uninstalled before prerequisites).
@@ -99,7 +99,7 @@ install/
 
 * **100% 1:1 Structural Fidelity**: Every package directory `install/<pkg>/` mirrors `render/<pkg>/` strictly. All payload files, `.drift_ignore`, `drift_package.toml`, and control-plane directories (`.drift/hooks/`, `.drift/render/`) are preserved strictly 1:1.
 * **State Registry Database (`state.toml`)**:
-  * Authoritative record of package statuses (`installed`, `installing`, `failed`, `migrating`).
+  * Authoritative record of package transaction states (`"staging"`, `"staged"`, `"installing"`, `"installed"`).
   * Records active target directories, deployment methods, and file manifests.
   * Enables surgical delta computation, target directory migration detection, and atomic rollbacks.
 

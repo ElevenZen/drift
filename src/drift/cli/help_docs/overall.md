@@ -67,7 +67,7 @@ Drift's architecture is powered by four primary operational primitives:
 ### 3. 📦 Stage (Primitive 4: `drift stage`)
 * **Inter-Package Dependency DAG**: Sequences packages in topological order using Kahn's algorithm so prerequisites stage before dependents.
 * **Delta Computation**: Compares `render/` against `install/`, identifying added, modified, and deleted files.
-* **Database Commit**: Commits changes into `install/` with 100% 1:1 structural fidelity and writes staging manifests.
+* **Staging Sync**: Mirrors changes into `install/` with 100% 1:1 structural fidelity and records staging manifests in `install/state.toml` (`"staged"`). (Git commits in `install/.git` are created subsequently by `drift install-commit` or `drift deploy`).
 
 ### 4. 🚀 Apply & Commit (Primitive 5 & 6: `drift apply` & `drift install-commit`)
 * **Collision Audit & Backups**: Proactively checks for host collisions and archives untracked blocking files into `backup/`.
@@ -100,21 +100,25 @@ Understanding these core concepts establishes the mental model:
 *   `drift init`                    Initializes a new Git-backed Drift workspace & databases.
 *   `drift new <pkg>`               Scaffolds a new package directory with `drift_package.toml` metadata.
 *   `drift add <pkg> <paths>`       Imports external target-system configurations into package source.
-*   `drift adopt <pkg>`             Backports uncommitted system drifts back into package templates.
+*   `drift enable|disable <pkgs>`   Enables or disables packages in `[packages.enable]` (`--local`).
+*   `drift plan [pkgs]`             Previews full-cycle compilation, staging, and delivery in a sandbox.
+*   `drift adopt [pkgs]`            Backports uncommitted system drifts back into package templates.
 *   `drift deploy [pkgs]`           Composite command: compiles (render), stages, and deploys configs.
 *   `drift render [pkgs]`           Sandbox-compiles templates and stitched environment into `render/`.
 *   `drift render-commit [pkgs]`    Commits rendered changes in the isolated `render/` repository.
-*   `drift stage [pkgs]`            Calculates deltas and stages changes from `render/` to `install/`.
+*   `drift stage [pkgs]`            Calculates deltas and stages changes from `render/` into `install/`.
 *   `drift apply [pkgs]`            Deploys staged files from `install/` to active host targets.
-*   `drift install-commit [pkgs]`  Commits deployed state changes in the `install/` database repository.
+*   `drift install-commit [pkgs]`   Commits deployed state changes in the `install/` database repository.
+*   `drift hook <pkg> <hook>`       Triggers a lifecycle or custom hook directly (`--from`).
 *   `drift health [pkgs]`           Runs runtime health check probes on installed packages.
-*   `drift uninstall [pkgs]`        Removes deployed symlink/copy mappings on host paths, restoring backups.
+*   `drift uninstall <pkgs>`        Removes deployed symlink/copy mappings on host paths, restoring backups.
 *   `drift rollback [pkgs]`         Resets staging/deploy midway failures to restore a stable state.
 *   `drift status`                  Audits and inspects current template, staging, and system-drift status.
 *   `drift diff`                    Compares and visualizes template, deployment, or active system layers.
 *   `drift gc`                      Purges orphan packages, ghost records, and zombie database directories.
 *   `drift repair`                  Audits and self-heals workspace structure and Git databases.
 *   `drift complete [shell]`        Generates or installs interactive shell tab-completions.
+*   `drift help [topic]`            Displays offline topic manuals in your terminal pager.
 
 ---
 

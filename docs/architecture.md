@@ -89,10 +89,10 @@ Drift separates configuration management into four physical tiers backed by `bac
 | :--- | :--- | :--- | :--- | :--- |
 | **P1** | `drift reverse-sync` | [`reverse_sync.py`](../src/drift/primitives/reverse_sync.py) | `run_primitive_1_reverse_sync` | `ReverseSyncResult` |
 | **P2** | `drift render` | [`render_repo.py`](../src/drift/primitives/render_repo.py) | `run_primitive_2_render_packages` | `RenderResult` |
-| **P3** | `drift render-commit` | [`render_repo.py`](../src/drift/primitives/render_repo.py) | `run_primitive_3_commit_render_repo` | `None` |
+| **P3** | `drift render-commit` | [`render_repo.py`](../src/drift/primitives/render_repo.py) | `run_primitive_3_commit_render_repo` | `bool` (`CommitResult` on CLI) |
 | **P4** | `drift stage` | [`stage_repo.py`](../src/drift/primitives/stage_repo.py) | `run_primitive_4_stage_render_to_install` | `StageResult` |
 | **P5** | `drift apply` | [`install_repo.py`](../src/drift/primitives/install_repo.py) | `run_primitive_5_install` | `InstallResult` |
-| **P6** | `drift install-commit` | [`install_repo.py`](../src/drift/primitives/install_repo.py) | `run_primitive_6_commit_install_repo` | `InstallCommitResult` |
+| **P6** | `drift install-commit` | [`install_repo.py`](../src/drift/primitives/install_repo.py) | `run_primitive_6_commit_install_repo` | `bool` (`CommitResult` on CLI) |
 | **P7** | `drift uninstall` | [`uninstall_repo.py`](../src/drift/primitives/uninstall_repo.py) | `run_primitive_7_uninstall_packages` | `UninstallResult` |
 | **P8** | `drift rollback` | [`rollback_repo.py`](../src/drift/primitives/rollback_repo.py) | `run_primitive_8_rollback_recovery` | `RollbackResult` |
 | **P9** | `drift gc` | [`workspace_gc.py`](../src/drift/primitives/workspace_gc.py) | `run_primitive_9_purge_workspace_garbage` | `GcResult` |
@@ -100,20 +100,23 @@ Drift separates configuration management into four physical tiers backed by `bac
 | **P11** | `drift add` | [`add_resource.py`](../src/drift/primitives/add_resource.py) | `run_primitive_11_add_resources` | `AddResourceResult` |
 | **P12** | `drift health` | [`package_health.py`](../src/drift/primitives/package_health.py) | `run_primitive_health_checks` | `HealthResult` |
 | **P13** | `drift clone` | [`workspace_clone.py`](../src/drift/primitives/workspace_clone.py) | `run_primitive_clone` | `CloneResult` |
-| **P14** | `drift repair` | [`workspace_repair.py`](../src/drift/primitives/workspace_repair.py) | `repair_drift_workspace` | `RepairResult` |
+| **P14** | `drift repair` | [`workspace_repair.py`](../src/drift/primitives/workspace_repair.py) | `run_primitive_14_repair_workspace` / `repair_drift_workspace` | `RepairResult` |
 | **P15** | `drift diff` | [`workspace_diff.py`](../src/drift/primitives/workspace_diff.py) | `run_primitive_15_workspace_diff` | `DiffResult` |
 | **P16** | `drift status` | [`workspace_status.py`](../src/drift/primitives/workspace_status.py) | `run_primitive_status` | `StatusResult` |
-| **P17** | `drift plan` | [`plan_repo.py`](../src/drift/primitives/plan_repo.py) | `preview_deploy` / `run_primitive_plan` | `WorkspaceDeployPreview` |
+| **P17** | `drift plan` | [`plan_repo.py`](../src/drift/primitives/plan_repo.py) | `preview_deploy` | `WorkspaceDeployPreview` |
 | **Orch** | `drift deploy` | [`deploy_repo.py`](../src/drift/primitives/deploy_repo.py) | `run_primitive_deploy_pipeline` | `DeployResult` |
 | **Orch** | `drift adopt` | [`adopt_repo.py`](../src/drift/primitives/adopt_repo.py) | `run_primitive_adopt_drifts` | `AdoptResult` |
-| **Init** | `drift init` | [`workspace_init.py`](../src/drift/primitives/workspace_init.py) | `init_drift_workspace` | `WorkspaceConfig` |
+| **Enable** | `drift enable` / `disable` | [`workspace_enable.py`](../src/drift/primitives/workspace_enable.py) | `run_primitive_packages_enable` | `PackageEnableResult` |
+| **Hook** | `drift hook` | [`trigger_hook.py`](../src/drift/hooks/trigger_hook.py) | `run_primitive_trigger_hook` | `HookResult` |
+| **Init** | `drift init` | [`workspace_init.py`](../src/drift/primitives/workspace_init.py) | `init_drift_workspace` | `WorkspaceConfig` (`InitResult` on CLI) |
 
 * **Two-Stage Split Entry Points (`prepare_*` / `execute_*`)**:
-  * **P1 (`reverse_sync`)**: `prepare_reverse_sync` $\rightarrow$ `execute_reverse_sync`
+  * **P1 (`reverse_sync`)**: `prepare_reverse_sync` $\rightarrow$ `execute_reverse_sync_plan`
   * **P4 (`stage_repo`)**: `prepare_stage_packages` $\rightarrow$ `execute_stage_packages`
   * **P5 (`install_repo`)**: `prepare_install` $\rightarrow$ `execute_install`
   * **P7 (`uninstall_repo`)**: `prepare_uninstall_packages` $\rightarrow$ `execute_uninstall_packages`
   * **P11 (`add_resource`)**: `prepare_add_resources` $\rightarrow$ `execute_add_resources`
+  * **`workspace_enable`**: `prepare_packages_enable` $\rightarrow$ `execute_packages_enable`
   * **`adopt_repo`**: `prepare_adopt` $\rightarrow$ `execute_adopt`
 
 ### 3.2 Domain Exceptions & Standard Process Exit Codes ([`src/drift/core/exceptions.py`](../src/drift/core/exceptions.py))
@@ -123,14 +126,14 @@ Drift separates configuration management into four physical tiers backed by `bac
 | **`0`** | `ExitCode.SUCCESS` | — | Operation completed cleanly |
 | **`1`** | `ExitCode.GENERAL_ERROR` | `DriftError` (+ runtime subclasses) | Runtime, hook, permission, or transaction error |
 | **`2`** | `ExitCode.CONFIG_ERROR` | `ConfigError`, `MissingDependencyError` | Invalid schema, missing/cyclic dependency, missing workspace, or CLI syntax error |
-| **`3`** | `ExitCode.DRIFT_DETECTED` | `DriftDetectedError` | Uncommitted host drift in `install/` during `deploy` / `plan` / `stage` |
+| **`3`** | `ExitCode.DRIFT_DETECTED` | `DriftDetectedError` | Uncommitted host drift detected in `deploy` / `plan` / `stage` / `status` (without `-l`) |
 | **`4`** | `ExitCode.RENDER_ERROR` | `RenderError`, `RenderCollisionError` | Template compilation failure or output path collision |
 | **`5`** | `ExitCode.COLLISION_ERROR` | `InstallCollisionError`, `CrossPackageCollisionError` | Target inside `drift_root` or cross-package conflict |
 | **`6`** | `ExitCode.HEALTH_CHECK_FAILED` | — | Package health check probe failed (`drift health`) |
 | **`7`** | `ExitCode.HOOK_SKIPPED` | — | Direct hook trigger skipped (`drift hook`) |
 
 * **`SafeguardError` Subclasses (Bypassable via `--force`, `--adhoc`, or `--no-deps`)**: `DriftDetectedError` (`ExitCode.DRIFT_DETECTED = 3`), `MissingDependencyError` (`ExitCode.CONFIG_ERROR = 2`), `MidwayTransactionError` (`1`), `DirtySourceFileError` (`1`), `PackageDisabledError` (`1`), and `PackageEnabledError` (`1`).
-* **Other `ExitCode.GENERAL_ERROR` (`1`) Subclasses**: `HookMissingError`, `HookExecutionError`, `MidwayCrashError`, `PackageInstallDirMissingError`, `TargetPermissionError`, and `AdminPrivilegeError`.
+* **Other `ExitCode.GENERAL_ERROR` (`1`) Subclasses**: `HookMissingError`, `HookBinaryMissingError`, `HookExecutionError`, `MidwayCrashError`, `PackageInstallDirMissingError`, `TargetPermissionError`, and `AdminPrivilegeError`.
 * **Other `ExitCode.CONFIG_ERROR` (`2`) Subclasses**: `CyclicDependencyError` and `WorkspaceNotFoundError`.
 
 ---
@@ -147,7 +150,7 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
 | **Layer 2** | `src/drift/config/` | [`config/AGENT_MODULE.md`](../src/drift/config/AGENT_MODULE.md) | `WorkspaceConfig`, `PackageConfig`, `RenderEngineRegistry`, templates |
 | **Layer 2** | `src/drift/hooks/` | [`hooks/AGENT_MODULE.md`](../src/drift/hooks/AGENT_MODULE.md) | `HookExecFlags`, subprocess hook runner, Python config hooks |
 | **Layer 2–3** | `src/drift/render/` | [`render/AGENT_MODULE.md`](../src/drift/render/AGENT_MODULE.md) | Merkle AST (`render_dag`), graph expansion, `RenderLockfile`, `RenderCache` |
-| **Layer 2–3** | `src/drift/adopt/` | [`adopt/AGENT_MODULE.md`](../src/drift/adopt/AGENT_MODULE.md) | 3-way template de-rendering, `git merge-file` patching, single-pkg adoption |
+| **Layer 2–3** | `src/drift/adopt/` | [`adopt/AGENT_MODULE.md`](../src/drift/adopt/AGENT_MODULE.md) | Pure-Python 3-way template de-rendering, `diff3` patching, single-pkg adoption |
 | **Layer 3–4** | `src/drift/primitives/` | [`primitives/AGENT_MODULE.md`](../src/drift/primitives/AGENT_MODULE.md) | Primitives `P1`–`P17`, `deploy_repo`, `adopt_repo`, dependency/workspace guards |
 | **Layer 5** | `src/drift/cli/` | [`cli/AGENT_MODULE.md`](../src/drift/cli/AGENT_MODULE.md) | Declarative `schema.py`, Argparse/Typer backends, handlers, tab-completions |
 
@@ -175,7 +178,7 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
 8. **Render Engine Scope Invariant**:
    * Package configuration templates (`src/<pkg>/drift_package.<suffix>.toml`) can only be compiled by global workspace render engines (`drift_workspace.toml`) during Phase 1 bootstrap. Package-level `[render.<name>]` engines operate strictly in Phase 2 (hooks) and Phase 3 (payload).
 9. **Lifecycle Hooks & `drift_hooks/` Isolation**:
-   * All relative lifecycle hook scripts and helper dependencies must reside inside `src/<pkg>/drift_hooks/` (compiled to `.drift/hooks/`). All hooks execute in user space without `sudo` with `cwd = hook_path.parent` and `$drift_package_target_dir` in `os.environ`.
+   * All relative lifecycle hook scripts and helper dependencies must reside inside `src/<pkg>/drift_hooks/` (compiled to `.drift/hooks/`). All hooks execute in user space without `sudo` (internal scripts with `cwd = script_path.parent`, external scripts/binaries with `cwd = pkg_tier_dir`) and `$drift_package_target_dir` in `os.environ`.
 10. **Target Migration, Conflict Audit, WAL & 3-State Auto-Rollback**:
     * Changing `target_directory` triggers atomic migration (undeploys old target paths and forces redeployment at the new target without running uninstall hooks or restoring backups).
     * Cross-package destination conflicts are audited upfront across the batch and `state.toml` (`CrossPackageCollisionError`).
@@ -190,7 +193,7 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
     * `drift plan` and `drift deploy --dry-run` execute inside an ephemeral sandbox (`tmp_sandbox/render/`) with zero mutations to `render/`, `install/`, host files, or Git state ($\Delta \mathcal{W} = \varnothing$), using `source_dir_mask` to evaluate existing host symlinks against canonical `install/` paths.
 14. **3-State Path Taxonomy & Cross-Platform Anchor Invariant**:
     * `pathlib.Path` instances fall into 3 mutually exclusive states: **Strictly Relative** (`not p.anchor`), **Partially Anchored** (`bool(p.anchor) and not p.is_absolute()`), and **Strictly Absolute** (`p.is_absolute()`).
-    * Relative fields enforce `not p.anchor`; absolute fields enforce `p.is_absolute()`; hybrid fields explicitly reject Partially Anchored paths (`check_is_partially_anchored_path`) before resolving `p if p.anchor else (base_dir / p)`.
+    * Relative fields enforce `check_is_relative_path(p)`; absolute fields enforce `check_is_absolute_path(p)`; hybrid fields explicitly reject Partially Anchored paths (`check_is_partially_anchored_path`) via `resolve_hybrid_path` before branching `branch(check_is_absolute_path(p), lambda: p, lambda: base_dir / p)`.
 
 ---
 
@@ -209,8 +212,8 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
 | **3-Way Template De-Rendering (Architecture)** | [`template_adopt_architecture.md`](internals/template_adopt_architecture.md) | `DiffUnit`, `AdoptPatch`, `SpliceSpan`, pure-Python Two-Step `diff3` pipeline |
 | **Dry-Run (`drift plan`)** | [`plan_engine.md`](internals/plan_engine.md) | Ephemeral sandbox, `source_dir_mask`, fault isolation |
 | **Environment Precedence** | [`env_modeling.md`](internals/env_modeling.md) | 6-tier precedence, `SystemFacts`, Kahn's DAG, secret masking |
-| **Empty Folders** | [`empty_folder_dataflow.md`](internals/empty_folder_dataflow.md) | `.drift_keep` synthesis, `CREATE_DIR`, FCD & `adopt` handling |
-| **CLI & Tab-Completion** | [`tab_completion.md`](internals/tab_completion.md) | Declarative `schema.py`, Argparse/Typer backends, shell compilers |
+| **Empty Folders** | [`empty_folder_dataflow.md`](internals/empty_folder_dataflow.md) | `.drift_keep` synthesis, `ENSURE_DIR`, FCD & `adopt` handling |
+| **CLI & Tab-Completion** | [`tab_completion.md`](internals/tab_completion.md) | Declarative `schema.py`, Argparse/Typer backends, Bash/Zsh/Fish/Nushell compilers |
 
 ### 6.2 Top-Level Reference & Project Documents (`docs/`)
 * **Product Overview & Five-Minute Tour**: [`README.md`](../README.md)
@@ -220,6 +223,7 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
 * **CLI Command & Flag Manual**: [`docs/cli.md`](cli.md)
 * **Troubleshooting & FAQ**: [`docs/troubleshooting.md`](troubleshooting.md)
 * **Strategic Roadmap & Project Review**: [`docs/roadmap.md`](roadmap.md)
+* **Engineering Tech Debt & Post-Release Cleanups**: [`docs/tech_debt.md`](tech_debt.md)
 * **Engineering Changelog & Milestones**: [`docs/changes.md`](changes.md)
 * **Domain Knowledge Base**: `docs/knowledge/` (OS packaging mechanisms, file permissions, hook designs, cloud config studies)
 

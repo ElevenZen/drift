@@ -36,7 +36,7 @@ workspace/
 * **`render/`**: Sandbox directory where templates compile under active environment variables. Completely decoupled from host destination paths.
 * **`install/`**: Local state tracking database recording deployed file states, checksums, and package manifests.
 * **`backup/`**: Safety net directory where Drift archives existing host files before overwriting or pruning them during deployments.
-* **`.gitignore`**: Protects ephemeral state, sandbox builds, and private credentials (`render/`, `install/`, `backup/`, `*.local.toml`, `secrets.env`).
+* **`.gitignore`**: Protects ephemeral state, sandbox builds, and private credentials (`render/`, `install/`, `*.local.toml`, `config/secrets.env`).
 
 ---
 
@@ -56,15 +56,15 @@ For programmatic fleet management and conditional orchestration:
 *   The recommended, canonical location to securely fetch global configurations or tokens from secret managers (1Password, Vault, Bitwarden) and inject them into `[env.secrets]` or `[env.default]`.
 *   Can dynamically toggle `[packages.enable]` based on detected CPU architecture, OS, or hostname.
 
-### 3. 🔒 Environment Secret Vault (`config/secrets.env`) & 6-Tier Precedence
+### 3. 🔒 Environment Secret Vault (`config/secrets.env`) & `[secrets]` Providers
 Keep sensitive tokens, passwords, and private emails strictly out of git:
-*   **Dotenv Secret Vault**: `config/secrets.env` stores uncommitted key-value pairs (e.g. `GITHUB_TOKEN="ghp_xxx"`).
+*   **Encrypted `[secrets]` & Dotenv Vault**: Decrypt Age/GPG/SOPS files or CLI vaults (`op`, `bw`, `pass`) strictly in memory via `[secrets]`, or store local key-value pairs in git-ignored `config/secrets.env` (e.g. `GITHUB_TOKEN="ghp_xxx"`).
 *   **6-Tier Hierarchy**: Resolves Overrides (Tier 1) > System/Package Facts (Tier 2) > CLI & Ambient Context (Tier 3) > Secrets (Tier 4) > Defaults (Tier 5) > Fallbacks (Tier 6).
 *   **Transient Clean-Room Isolation (`package_envs`)**: Secrets are loaded in memory, masked in debug logs (`KEY=****`), and completely cleaned up after execution without leaking into parent shells.
 
 ### 4. 🧩 Native Variable Stitching & Topological Resolution (`[env]`)
 Resolve derived environment variables natively within TOML without external tools:
-*   **In-TOML Stitching**: Define derived values like `PROXY_URL = "http://${HOST}:${PORT}"` in `[env.default]`, `[env.secrets]`, or `[env.override]`.
+*   **In-TOML Stitching**: Define derived values like `PROXY_URL = "http://${HOST}:${PORT}"` across `[env.default]`, `[env.secrets]`, `[env.override]`, and `[env.fallback]`.
 *   **Kahn's DAG Algorithm**: Automatically evaluates inter-variable dependencies and detects cyclic dependency loops.
 *   **Unidirectional Cross-Section Referencing**: Resolved variables can be referenced in non-env sections (e.g. `default_target_directory = "${HOME}/.config"`).
 
@@ -77,7 +77,7 @@ Declaratively control which packages deploy on the active machine:
 ### 6. 🎨 Multi-Level Template Render Engines (`[render.<name>]`)
 Compile dotfile templates using extensible, declarative engines:
 *   **Engine DAG Dependencies**: Declare input files (`input_file`) and shell render commands (`render_command`). If an input file is itself a template (e.g. `mustache.envst.json`), Drift compiles it first via topological dependency sorting.
-*   **Built-In Engines**: Native zero-dependency variable substitution (`var`), `envsubst`, and external CLI tools (`mustache`, `jinja2`).
+*   **Built-In & External Engines**: Native zero-dependency variable substitution (`envsubst` with `render_command = "internal"`), external `envsubst`, and CLI tools (`mustache`, `jinja2`).
 *   **Phase 1 Sandboxing**: Compiles package configuration templates and intermediate engine inputs into isolated `.drift/render/` sandboxes.
 
 ### 7. 🗄️ Decoupled 2-Stage Staging & State Tracking Database (`render/` and `install/`)
@@ -126,7 +126,7 @@ The workspace coordinates the four core Drift primitives across all packages:
 
 1.  **Reverse-Sync (Primitive 1)**: Inspects live host modifications and imports untracked or edited files back into `src/` (`drift adopt`).
 2.  **Render (Primitive 2)**: Stitches 6-tier variables and compiles source templates into `render/`.
-3.  **Stage (Primitive 4)**: Calculates deltas, orders packages by dependency DAG, and commits changes into `install/`.
+3.  **Stage (Primitive 4)**: Calculates deltas, orders packages by dependency DAG, and stages changes into `install/` (committed via `install-commit` / `deploy`).
 4.  **Apply (Primitive 5)**: Projects relative symlinks (`symlink`) or writes physical copies (`copy`) to target host directories with collision checks.
 
 ---

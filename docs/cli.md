@@ -15,7 +15,7 @@ drift [--global-flags] <command> [arguments...] [--command-flags]
 | **`add`** | `<pkg> <paths...>` | `-n`, `--no-hooks` | Import host files with `dot-` prefix translation |
 | **`enable`** | `<packages...>` | `--local`, `-n` | Enable packages in `[packages.enable]` (format-preserving edit) |
 | **`disable`** | `<packages...>` | `--local`, `-n` | Disable packages in `[packages.enable]` (does not uninstall) |
-| **`status`** | `[packages...]` | `--json` | Audit template evolution and active host drift |
+| **`status`** | `[packages...]` | `-l`, `--json` | Audit template evolution and active host drift |
 | **`diff`** | `[packages...]` | `-t`, `-s`, `--stat`, `-y` | Visualize diffs across `src/`, `render/`, `install/` |
 | **`deploy`** | `[packages...]` | `-f`, `--adhoc`, `--gc`, `-r`, `-c`, `-n`, `--rollback` | Sentinel-guarded render, stage, and apply (`--gc` to purge orphans) |
 | **`plan`** | `[packages...]` | `-a`, `-f`, `--adhoc`, `-r`, `-c`, `--with-hooks` | Full-cycle dry-run deployment preview in sandbox |
@@ -31,7 +31,7 @@ drift [--global-flags] <command> [arguments...] [--command-flags]
 | **`render`** | `[packages...]` | `-c`, `-n`, `--with-hooks` | *(Low-Level)* Compile templates into `render/` |
 | **`render-commit`** | `[packages...]` | `-m "msg"` | *(Low-Level)* Commit compiled `render/` changes |
 | **`reverse-sync`** | `[packages...]` | `--json` | *(Low-Level)* Sync live host changes into `install/` |
-| **`stage`** | `[packages...]` | `-f`, `--no-deps` | *(Low-Level)* Stage `render/` into `install/` DB |
+| **`stage`** | `[packages...]` | `-f`, `-n`, `--no-deps`, `--no-hooks` | *(Low-Level)* Stage `render/` into `install/` DB |
 | **`apply`** | `[packages...]` | `-f`, `-n`, `-r`, `--rollback` | *(Low-Level)* Apply `install/` to host filesystem |
 | **`install-commit`** | `[packages...]` | `-m "msg"` | *(Low-Level)* Commit deployed state in `install/` |
 | **`hook`** | `<pkg> <hook_name>` | `--from <install\|render\|source>` | *(Low-Level)* Trigger a specific lifecycle hook |
@@ -64,14 +64,14 @@ Initializes the current (or `-C`) directory literally as a drift workspace (neve
     2.  Verifies the enclosing Git repository is healthy (not bare, detached, or mid-merge/rebase) unless `--force` is given.
     3.  Creates `.gitignore` entries to isolate `render/` and `install/` database files.
     4.  Initializes `render/` and `install/` as independent, untracked local Git repositories.
-    5.  Creates default directory structure (`src/`, `config/drift_workspace.toml`, `config/envsubst.bash`, `config/mustache.envst.json`, `install/state.toml`).
+    5.  Creates default directory structure (`src/`, `config/drift_workspace.toml`, `config/drift_workspace.local.toml`, `config/drift_workspace.py`, `config/secrets.env`, `config/mustache.envst.json`, `config/jinja2.mustache.json`, `install/state.toml`).
 *   **Terminal Output**:
     ```bash
     ✨ Initialized drift workspace!
     📁 Created render/ sandbox Git database.
     📁 Created install/ local state Git database.
-    📝 Generated drift_workspace.toml template.
-    📝 Generated config/envsubst.bash, config/mustache.envst.json, and config/jinja2.mustache.json.
+    📝 Generated drift_workspace.toml, drift_workspace.local.toml, drift_workspace.py, and secrets.env.
+    📝 Generated config/mustache.envst.json and config/jinja2.mustache.json.
     ```
 
 ---
@@ -92,7 +92,7 @@ Create a new package directory with the default `drift_package.toml` configurati
 Import physical active system configuration files or directories into your declarative source folder.
 *   **Command Signature**: `drift add <package> <paths...> [-n / --dry-run] [--no-hooks / --no-hook] [--json]`
 *   **Dry-Run Mode**: Passing `-n / --dry-run` performs all symlink resolutions, prefix translations, and path calculations, previewing changes without touching disk.
-*   **Bypass Lifecycle Hooks**: Passing `--no-hooks` (or `--no-hook`) bypasses execution of the `pre_source` hook.
+*   **Bypass Lifecycle Hooks**: Passing `--no-hooks` (or `--no-hook`) bypasses execution of the `prepare_source` hook.
 *   **Dot-Prefix Translation**: Files and directories starting with `.` are automatically translated to `dot-` prefixes (e.g., `.config/nvim/init.lua` $\rightarrow$ `dot-config/nvim/init.lua`).
 *   **Symlink Resolution Policy**: If an input path is a symlink pointing outside the state database, Drift resolves the target and copies physical contents for reproducibility.
 
@@ -113,10 +113,10 @@ Toggle `[packages.enable]` entries without opening an editor.
 
 ---
 
-### D. Status Inspection: `drift status [-n] [--json]`
-Analyzes and aggregates current system alignment across three vectors:
+### D. Status Inspection: `drift status [packages...] [-l|--list] [--json]`
+Analyzes and aggregates current system alignment across three vectors (or lists package installation and enablement roster when `-l / --list` is passed):
 *   **Template Status [A]**: Did template files under `src/` evolve compared to `render/`?
-*   **System Drift Status [B]**: Has the host system drifted from `install/` due to runtime edits?
+*   **System Drift Status [B]**: Has the host system drifted from `install/` due to runtime edits? (When `[B]` is `DRIFTED` and `-l` is not passed, `drift status` exits with code `3` `DRIFT_DETECTED`).
 *   **Pending Delta [Δ]**: Are there differences waiting to be deployed from `render/` to `install/`?
 
 ```bash
@@ -138,8 +138,8 @@ Provides deep comparisons between configuration layers:
 *   **`drift diff [packages...] --template` (or `-t`, Diff A)**: Visualizes Template Evolution (`src/` vs `render/`).
 *   **`drift diff [packages...] --system` (or `-s`, Diff B)**: Visualizes Active System Drift (`System` vs `install/`).
 *   **`drift diff [packages...] --stat`**: Shows a concise diffstat summary of file change counts.
-*   **`drift diff [packages...] --side-by-side` (or `-y`)**: Launches an interactive visual diff session in your configured editor (`$VISUAL`, `$EDITOR`, Neovim `nvim -p -d`, Vim `vim -p -d`, VS Code `code --wait --diff`, or GNU Emacs `ediff`) comparing changed file pairs across multiple tabs/windows.
-*   **Diff Filtering**: Excludes internal synthetic artifacts (`.gitignore*`) and editor/OS temporary files (`TEMPORARY_FILE_PATTERNS`) while cleanly displaying user modifications to package metadata (`drift_package.toml`, `.drift_ignore`).
+*   **`drift diff [packages...] --side-by-side` (or `-y`)**: Launches an interactive visual diff session in your configured editor (`$VISUAL`, `$EDITOR`, Neovim/Vim `<editor> <left> -c "vert diffsplit <right>"`, VS Code / VSCodium `code` / `codium` / `code-oss` / `code-insiders` `--wait --diff`, or GNU Emacs `ediff`) comparing changed file pairs.
+*   **Diff Filtering**: Excludes internal synthetic artifacts (`.drift/render_lock.json`) and editor/OS temporary files (`TEMPORARY_FILE_PATTERNS`, including `*.gitignore*`) while cleanly displaying user modifications to package metadata (`drift_package.toml`, `.drift_ignore`).
 *   **`--json`**: Returns a typed `DiffResult` containing per-package added, modified, and deleted files.
 
 ---
@@ -203,7 +203,7 @@ Simulates the entire multi-stage deployment pipeline end-to-end in an ephemeral 
 2.  **Phase 1: Ephemeral Sandbox Template Compilation**:
     Executes in a disposable scratch directory (`tmp_sandbox/render/`). Validates Merkle hashes against existing lockfiles for fast cache hits, compiles changed templates, and rebases planned action paths back to canonical `render/` paths while keeping the real `render/.git` repository 100% clean.
 3.  **Phase 2: Sandbox Staging Planning**:
-    Diffs `sandbox_render/<pkg>` directly against canonical `install/<pkg>`, generating declarative `PackageStagePlan` actions (`CREATE_COPY`, `UPDATE_COPY`, `DELETE_FILE`, `UPDATE_PERMISSION`, `ENSURE_DIR`) without modifying `install/`.
+    Diffs `sandbox_render/<pkg>` directly against canonical `install/<pkg>`, generating declarative `PackageStagePlan` actions (`CREATE_COPY`, `UPDATE_COPY`, `DELETE_ITEM`, `UPDATE_PERMISSION`, `ENSURE_DIR`) without modifying `install/`.
 4.  **Phase 3: Physical Delivery Planning**:
     Discovers candidate files, checks destination directory writability, and runs batch pre-flight guards against intra-batch and cross-package destination collisions. Uses **Symlink Path Masking** (`source_dir_mask`) to evaluate existing host symlinks accurately against canonical `install/` destinations, preventing false conflict reports.
 
@@ -214,7 +214,7 @@ Simulates the entire multi-stage deployment pipeline end-to-end in an ephemeral 
 *   `--adhoc / --ad-hoc`: Allows planning packages that are currently disabled in `config/drift_workspace.toml` without enabling them.
 *   `-r / --reinstall`: Simulates full reinstallation of all packages, bypassing staging delta skipping and previewing all file deliveries.
 *   `-c / --clean / --no-cache`: Bypasses render cache and lockfile, forcing clean re-rendering simulation.
-*   `--with-hooks`: Authorizes execution of pre-flight lifecycle hooks (`probe` and `pre_source`) in isolated scratch sandboxes to resolve dynamic requirements and generated templates for high-accuracy planning.
+*   `--with-hooks / --with-hook`: Authorizes execution of pre-flight lifecycle hooks (`probe` and `prepare_source`) in isolated scratch sandboxes to resolve dynamic requirements and generated templates for high-accuracy planning.
 *   `--no-hooks / --no-hook`: Bypasses all lifecycle hooks (default behavior during planning for zero-mutation safety).
 *   `--no-deps`: Bypasses missing package dependency errors during topological ordering.
 *   `--json`: Outputs typed `WorkspaceDeployPreview` in structured JSON format.
@@ -233,7 +233,8 @@ Simulates the entire multi-stage deployment pipeline end-to-end in an ephemeral 
 
 #### Exit Codes
 *   `0`: Success (all planned packages are valid and ready to deploy).
-*   `1`: General/Domain Error (syntax error, cyclic dependency, template compilation failure, permission error, cross-package collision).
+*   `1`: Sandbox / Pre-Flight Domain Error (per-package compilation/staging/delivery error, permission error, or cross-package collision captured in the preview).
+*   `2`: CLI syntax error, invalid workspace configuration, or cyclic dependency error (`ConfigError`).
 *   `3`: System drift detected on target packages without `--force`.
 
 ---
@@ -266,7 +267,8 @@ Incorporate runtime system and GUI changes back into your declarative source tem
     - `--accept-conflicts`: Non-interactive resolution that forces conflicting patches to apply directly into source templates with standard Git merge conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).
     - `--force / -f`: Bypasses the file-level Git cleanliness safeguard on target source files (`src/<package>/...`), allowing adoption even if targeted source files have uncommitted local modifications.
     - `-n / --dry-run`: Previews all pending additions, deletions, renames, and modifications (including conflict dry-run inspection) without writing changes to disk or advancing Git commits.
-    - `--no-hooks / --no-hook`: Bypasses execution of `pre_source` package lifecycle hooks.
+    - `--no-hooks / --no-hook`: Bypasses execution of `prepare_source` package lifecycle hooks.
+    - `--with-render`: Explicitly enables rendering drifted packages in `src/` to `render/` before evaluating and adopting drifts (default behavior; mutually exclusive with `--no-render`).
     - `--no-render`: Bypasses rendering drifted packages in `src/` to `render/` before evaluating and adopting drifts.
     - `--no-reverse-sync / --no-sync`: Bypasses pulling live host configuration changes into `install/` before evaluating and adopting drifts.
     - `--json`: Outputs a structured `AdoptResult` in JSON format containing lists of adopted additions, deletions, modifications, renames, and overall execution status.
@@ -284,8 +286,8 @@ Incorporate runtime system and GUI changes back into your declarative source tem
       5. `[5] Skip file`: Leaves the file unmerged and unstaged in `install/` as uncommitted local drift.
 
     - **Conflicted Modifications & Renames (Patch Has Conflicts)**:
-      1. `[1] Write Merge Conflicts`: Writes merge conflict markers into the template using `patch --merge` and moves to the next file.
-      2. `[2] Open Merge Conflict Editor`: Writes merge conflict markers into the template using `patch --merge` and opens `$EDITOR`.
+      1. `[1] Write Merge Conflicts`: Writes pure-Python `diff3` (`<<<<<<<` / `|||||||` / `=======` / `>>>>>>>`) or 2-way merge conflict markers into the template and moves to the next file.
+      2. `[2] Open Merge Conflict Editor`: Writes merge conflict markers into the template and opens `$EDITOR`.
       3. `[3] Open Side-by-Side Reference`: Opens the template alongside the live static drift in side-by-side split.
       4. `[4] Over-render & Freeze`: Backs up original template to `.bak` and overwrites it with static live content.
       5. `[5] Discard / Restore`: Discards drift and restores original template on next deployment.
@@ -321,7 +323,7 @@ Incorporate runtime system and GUI changes back into your declarative source tem
 
 ### K. Garbage Collection: `drift gc [-n] [--no-hooks] [--json]`
 Identifies and purges orphaned and untracked database entities across the workspace.
-*   **Orphan Packages**: Uninstalls packages present in `install/` state database but disabled in `drift_workspace.toml`.
+*   **Orphan Packages**: Uninstalls installed packages (whose `install/<pkg>/` directory exists on disk) that are disabled in `drift_workspace.toml`, deleted from `src/` (missing source package config), or configured with `enable_install = false`.
 *   **Ghost Registry Entries**: Removes entries from `install/state.toml` whose corresponding `install/<pkg>/` directory is missing on disk.
 *   **Zombie Folders**: Identifies and purges package subdirectories in `render/` and `install/` that lack valid configuration files or belong to unregistered/disabled packages.
 *   **Redundant WAL Folders**: Purges stale `backup/<pkg>/wal/` Write-Ahead Log directories for packages that are cleanly committed (`"installed"` with no uncommitted changes in `install/`), unregistered in `state.toml`, or ghost entries, while preserving WAL folders for any rollback-eligible package.
@@ -343,10 +345,14 @@ Clones a remote or local Git repository and immediately reconstructs and heals t
 
 ---
 
-### N. Package Runtime Health Probing: `drift health [packages...] [--from install|source] [--timeout] [--json]`
+### N. Package Runtime Health Probing: `drift health [packages...] [--from install|render|source] [-t|--timeout] [--json]`
 Executes runtime health check probes on packages to verify if deployed services, daemons, terminal environments, and host tools are operating properly.
-*   **Command Signature**: `drift health [packages...] [--from <install|source>] [--timeout <seconds>] [--json]`
-*   **Execution Invariants**: Reads from `install/<pkg>/` (`--from install`, default) or `src/<pkg>/` (`--from source`), executing with probe script directory (`hook_path.parent`) as active CWD in user space and injecting all package environment variables. The target directory is accessible via `$drift_package_target_dir`.
+*   **Command Signature**: `drift health [packages...] [--from / --from-tier <install|render|source>] [-t / --timeout <seconds>] [--json]`
+*   **Execution Invariants**:
+    - Evaluates packages from `install/<pkg>/` (`--from install`, default), `render/<pkg>/` (`--from render`), or `src/<pkg>/` (`--from source`).
+    - Pass `-t / --timeout <seconds>` (`> 0` to enforce a deadline, or `-1` to disable timeout enforcement).
+    - Executes `INTERNAL_SCRIPT` hooks (`drift_hooks/*`) with `cwd = script_path.parent` and `EXTERNAL_SCRIPT` / `SYSTEM_BINARY` hooks with `cwd = pkg_tier_dir`, injecting all 6-tier package environment variables (`$drift_package_target_dir`, etc.).
+    - Exits with code `6` (`HEALTH_CHECK_FAILED`) if any evaluated package reports `UNHEALTHY`, `MISSING_HOOK`, `TIMEOUT`, or `ERROR` (including legacy root `drift_package.toml` in compiled tiers); packages with `NO_HOOK` or `NOT_INSTALLED` are cleanly skipped.
 
 ---
 
@@ -381,7 +387,7 @@ Generates zero-latency native shell tab-completion scripts compiled directly fro
 ### P. Mini User Manual: `drift help [topic]`
 Provides built-in documentation with automatic terminal pager fallback.
 *   **Syntax**: `drift help [topic]`
-*   **Available Topics**: `overall`, `package`, `src`, `render`, `install`, `fcd`, `ignore`, `drift_package.toml`, `drift_workspace.toml`, `workspace`, `health`, `clone`, `faq`.
+*   **Available Topics**: `overall`, `package`, `src`, `render`, `install`, `deploy`, `rollback`, `fcd`, `ignore`, `drift_package.toml`, `drift_workspace.toml`, `workspace`, `health`, `clone`, `faq`.
 
 ---
 
@@ -392,14 +398,14 @@ For advanced continuous integration, scripting, and pipeline automation:
     *   **Options & Flags**:
         - `packages...`: Optional package name(s) to render. If omitted, renders all active packages enabled in `config/drift_workspace.toml`.
         - `-c / --clean / --no-cache`: Bypasses the render cache and lockfile (`render/<pkg>/.drift/render_lock.json`), forcing clean re-compilation of all templates and static assets.
-        - `-n / --dry-run`: Simulates Merkle DAG construction and digestion without modifying the filesystem or touching the live `render/` Git repository. Outputs inspectable `FileAction`s (`RENDER_ITEM`, `CREATE_COPY`, `UPDATE_COPY`, `SKIP_IDENTICAL`, `ENSURE_DIR`, `DELETE_FILE`, `PRUNE_DIR`).
-        - `--with-hooks / --with-hook`: During `--dry-run`, authorizes execution of pre-flight preparation hooks (`probe` and `pre_source`) to resolve dynamic requirements and generated source templates for an accurate plan. Templated hooks are rendered into isolated temporary directories so `render/` remains 100% clean. (Mutually exclusive with `--no-hooks`).
+        - `-n / --dry-run`: Simulates Merkle DAG construction and digestion without modifying the filesystem or touching the live `render/` Git repository. Outputs inspectable `FileAction`s (`RENDER_ITEM`, `WRITE_CONFIG`, `WRITE_CACHE`, `CREATE_COPY`, `UPDATE_COPY`, `SKIP_IDENTICAL`, `ENSURE_DIR`, `DELETE_ITEM`).
+        - `--with-hooks / --with-hook`: During `--dry-run`, authorizes execution of pre-flight preparation hooks (`probe` and `prepare_source`) to resolve dynamic requirements and generated source templates for an accurate plan. Templated hooks are rendered into isolated temporary directories so `render/` remains 100% clean. (Mutually exclusive with `--no-hooks`).
         - `--no-hooks / --no-hook`: Bypasses execution of all package lifecycle hooks. Note that in `--dry-run` mode, `--no-hooks` is active by default (zero-mutation simulation).
         - `--json`: Outputs structured `RenderResult` in machine-readable JSON format.
     *   **Incremental Merkle DAG Engine**: Drift constructs a typed Abstract Syntax Tree (AST) dependency graph for each package. Files whose input files, template contents, environment variables, and render engine definitions are invariant are skipped instantly (`SKIP_IDENTICAL` / 0ms) via cryptographic SHA-256 Merkle hashes tracked in `render/<pkg>/.drift/render_lock.json`. Obsolete rendered files are automatically scoped and pruned without touching live dotfiles.
-2.  **`drift render-commit [packages...] -m "message" [--json]`**: Stages and commits compiled sandbox changes (`Primitive 3`).
+2.  **`drift render-commit [packages...] -m "message" [--json]`**: Stages and commits compiled sandbox changes (`Primitive 3`), emitting a structured `CommitResult` when `--json` is passed.
 3.  **`drift reverse-sync [packages...] [--json]`**: Pulls live host configuration changes into `install/` (`Primitive 1`).
-4.  **`drift stage [packages...] [--force] [--no-deps] [--json]`**: Computes delta and stages sandbox to `install/` (`Primitive 4`). Pass `--force` to bypass midway failed state checks and uncommitted modifications in `install/` *(does not bypass `enable_install = false`)*. Pass `--no-deps` to bypass missing prerequisite checks.
+4.  **`drift stage [packages...] [-n|--dry-run] [--force] [--no-deps] [--no-hooks|--no-hook] [--json]`**: Computes delta and stages sandbox to `install/` (`Primitive 4`). Pass `-n / --dry-run` to preview planned staging operations without writing to `install/`. Pass `--force` to bypass midway failed state checks and uncommitted modifications in `install/` *(does not bypass `enable_install = false`)*. Pass `--no-deps` to bypass missing prerequisite checks, or `--no-hooks / --no-hook` to skip hook existence pre-flight checks.
 5.  **`drift apply [packages...] [--force] [-n] [-r|--reinstall] [--rollback <policy>] [--no-deps] [--no-hooks] [--json]`**: Deploys `install/` state to host paths (`Primitive 5`).
     - `-n / --dry-run`: Simulates deployment and previews the inspectable deployment plan without modifying the host filesystem or executing lifecycle hooks.
     - `-r / --reinstall`: Forces full reinstallation and lifecycle hook execution regardless of change status.
@@ -409,8 +415,8 @@ For advanced continuous integration, scripting, and pipeline automation:
     - `--rollback <auto|always|yes|never|no>`: Overrides automatic whole-batch rollback behavior when a fatal installation or hook failure occurs during `apply` (`auto`, `always`/`yes`, `never`/`no`).
     - `--no-deps`: Bypasses missing prerequisite dependency checks during topological ordering.
     - `--no-hooks / --no-hook`: Bypasses executing lifecycle hooks (`pre_install`, `post_install`, etc.).
-6.  **`drift install-commit [packages...] -m "message" [--json]`**: Commits deployed configurations inside `install/` (`Primitive 6`).
-7.  **`drift hook <package> <hook-name> [--from <install|render|source>] [--json]`**: Directly executes a specific lifecycle hook script for a single package.
+6.  **`drift install-commit [packages...] -m "message" [--json]`**: Commits deployed configurations inside `install/` (`Primitive 6`), emitting a structured `CommitResult` when `--json` is passed.
+7.  **`drift hook <package> <hook-name> [--from / --from-tier <install|render|source>] [--json]`**: Directly executes a lifecycle hook or custom `[hooks.custom]` hook for a single package after verifying workspace health (`assert_workspace_healthy`). When `--from` is omitted, lifecycle hooks follow `LIFECYCLE_HOOK_DEFAULT_TIERS` (`probe`/`prepare_source` -> `source`, `post_render` -> `render`, remaining lifecycle hooks -> `install`) and custom hooks inspect `install` and dispatch to their configured `spec.default_tier`. Disabled (`"disable"`), unconfigured, or unknown hooks raise `ConfigError` (`ExitCode.CONFIG_ERROR` = `2`); `ExitCode.HOOK_SKIPPED` (`7`) is returned when hook execution yields `HookResult(status="SKIPPED")`.
 
 ---
 
@@ -454,8 +460,8 @@ Drift enforces a clear architectural distinction between **bypassable operationa
 | **`3`** | `DRIFT_DETECTED` | Sentinel guard tripped: uncommitted host drift in `install/` |
 | **`4`** | `RENDER_ERROR` | Template compilation failure or output path collision in `render/` |
 | **`5`** | `COLLISION_ERROR` | Target inside `drift_root` or cross-package destination conflict |
-| **`6`** | `HEALTH_CHECK_FAILED` | Package health check probe failed or returned non-zero exit code |
-| **`7`** | `HOOK_SKIPPED` | Direct hook trigger skipped because hook is unconfigured or disabled |
+| **`6`** | `HEALTH_CHECK_FAILED` | Package health check failed (`UNHEALTHY`, `MISSING_HOOK`, `TIMEOUT`, or `ERROR`) |
+| **`7`** | `HOOK_SKIPPED` | Direct hook trigger returned `HookResult(status="SKIPPED")` (e.g. skipped dry-run or non-executed hook) |
 
 ---
 
@@ -470,10 +476,13 @@ To maintain absolute consistency between the CLI runtime, interactive help, argu
       * [`src/drift/cli/typer_backend.py`](../src/drift/cli/typer_backend.py) (`generate_typer_app` via Metaprogramming)
       * $\rightarrow$ **Dispatcher**: [`src/drift/cli/cli_handlers.py`](../src/drift/cli/cli_handlers.py) (`DriftCLIContext & handle_*`)
       * $\rightarrow$ **Execution**: [`src/drift/cli/actions.py`](../src/drift/cli/actions.py) (`execute_*`)
-    * **Shell Completion Generators**:
+    * **Shell Completion Generators & Installers**:
       * [`src/drift/cli/completion/bash.py`](../src/drift/cli/completion/bash.py) (`BashGenerator`)
       * [`src/drift/cli/completion/zsh.py`](../src/drift/cli/completion/zsh.py) (`ZshGenerator`)
       * [`src/drift/cli/completion/fish.py`](../src/drift/cli/completion/fish.py) (`FishGenerator`)
+      * [`src/drift/cli/completion/nushell.py`](../src/drift/cli/completion/nushell.py) (`NushellGenerator`)
+      * [`src/drift/cli/completion/completion_ops.py`](../src/drift/cli/completion/completion_ops.py) (`generate_completion_script`, `render_completion_script`, `install_completion_scripts`)
+      * [`src/drift/cli/completion/workspace_markers.py`](../src/drift/cli/completion/workspace_markers.py) (shared shell workspace-discovery helpers)
 
 ### 1. Pure Declarative Schema (`src/drift/cli/schema.py`)
 - Defines data models: `OptionSpec`, `PositionalSpec`, `CommandSpec`, `CompletionSchema`, and choice registries (`LIFECYCLE_HOOKS`, `HELP_TOPICS`, `SHELLS`, etc.).
@@ -496,3 +505,4 @@ To maintain absolute consistency between the CLI runtime, interactive help, argu
 - **Bash Generator (`bash.py`)**: Produces native `_drift_completion()` with `_drift_packages()` dynamic package scanning and positional argument counters.
 - **Zsh Generator (`zsh.py`)**: Produces `#compdef drift` using `_arguments` and `_describe` with interactive documentation menus.
 - **Fish Generator (`fish.py`)**: Produces declarative `complete -c drift` rules with condition predicates (`__fish_use_subcommand` / `__fish_seen_subcommand_from`).
+- **Nushell Generator (`nushell.py`)**: Produces native `export extern "drift ..."` signatures with custom `nu-complete drift-*` completers for packages, hooks, tiers, shells, rollback policies, and help topics.

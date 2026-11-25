@@ -31,11 +31,15 @@
 * `as_posix(path: Union[str, PurePath]) -> str`: Converts a `Path`, `PurePath`, or string into a POSIX path string.
 * `as_windows(path: Union[str, PurePath]) -> str`: Converts a `Path`, `PurePath`, or string into a Windows backslash path string.
 * `expand_path(path_input: Union[str, Path]) -> Path`: Expands `~` and environment variables (`$VAR`, `%VAR%`) into a `Path`.
-* `check_is_relative_path(path: Path) -> bool`: Returns `True` iff `not path.anchor` (**State 1: Strictly Relative**).
-* `check_is_partially_anchored_path(path: Path) -> bool`: Returns `True` iff `bool(path.anchor) and not path.is_absolute()` (**State 2: Partially Anchored**, e.g. Windows `/foo` or `C:foo`).
+* `check_has_path_separator(token: str) -> bool`: Returns `True` iff `token` contains `/` or `\`.
+* `check_is_relative_path(path: PurePath) -> bool`: Returns `True` iff `not path.anchor` (**State 1: Strictly Relative**).
+* `check_is_partially_anchored_path(path: PurePath) -> bool`: Returns `True` iff `bool(path.anchor) and not path.is_absolute()` (**State 2: Partially Anchored**, e.g. Windows `/foo`, `\foo`, or `C:foo`).
+* `check_is_absolute_path(path: PurePath) -> bool`: Returns `True` iff `path.is_absolute()` (**State 3: Strictly Absolute**, root on POSIX, drive/UNC + root on Windows).
+* `check_is_confined_relative_path(path: PurePath, allow_dot: bool = True) -> bool`: Returns `True` iff `path` is strictly relative (State 1) and does not escape upward via `..` (nor collapse to `.` when `allow_dot=False`).
+* `resolve_hybrid_path(path: Path, base_dir: Path, field_desc: str = "path", error_cls: Type[Exception] = ValueError) -> Path`: Resolves a 3-state hybrid path (returns `path` if strictly absolute, `base_dir / path` if relative, or raises `error_cls` if partially anchored).
 * `is_relative_to(path: Path, other: Path) -> bool`: Cross-version `Path.is_relative_to` check.
-* `encode_dot_prefix(relative_path: Path) -> Path`: Translates `dot-` segments to `.` (`dot-config/nvim` $\rightarrow$ `.config/nvim`). Requires `not relative_path.anchor`.
-* `decode_dot_prefix(relative_path: Path) -> Path`: Translates `.` segments back to `dot-` (`.config/nvim` $\rightarrow$ `dot-config/nvim`). Requires `not relative_path.anchor`.
+* `encode_dot_prefix(relative_path: Path) -> Path`: Translates `dot-` segments to `.` (`dot-config/nvim` $\rightarrow$ `.config/nvim`). Requires `check_is_relative_path(relative_path)`.
+* `decode_dot_prefix(relative_path: Path) -> Path`: Translates `.` segments back to `dot-` (`.config/nvim` $\rightarrow$ `dot-config/nvim`). Requires `check_is_relative_path(relative_path)`.
 * `relative_path_between(from_dir: Path, to_path: Path) -> Path`: Computes relative path from `from_dir` to `to_path`.
 * `compute_relative_symlink_target(source_path: Path, link_parent_dir: Path) -> Path`: Computes relative symlink target pointing from `link_parent_dir` to `source_path`.
 * `to_relative_path(path: Path, base_dir: Path) -> Path` & `to_relative_posix(path: Path, base_dir: Path) -> str`: Converts `path` relative to `base_dir`.
@@ -43,7 +47,7 @@
 
 ### [`file_inspect.py`](file_inspect.py) — Read-Only Filesystem Inspection & Hashing
 * `is_binary_file(file_path: Path) -> bool`: Detects NUL bytes in the first 8 KB.
-* `file_hash(file_path: Path) -> str`: Computes SHA-256 hex digest of a file.
+* `file_hash(file_path: Path) -> str`: Computes MD5 hex digest of a file for change tracking.
 * `normalize_newlines(content: bytes, line_ending: LineEnding = LineEnding.LF) -> bytes`: Normalizes CRLF/LF line endings.
 * `contents_differ(file1: Path, file2: Path, convert_line_endings: Optional[bool] = None) -> bool`: Compares file contents or symlink targets.
 * `permissions_differ(file1: Path, file2: Path) -> bool` & `is_mode_only_change(file1: Path, file2: Path, ...) -> bool`: Compares POSIX executable/mode bits (`0o777`).
@@ -68,18 +72,19 @@
 * `copy_tree(src: Path, dst: Path, sudo: bool = False) -> None` & `move_tree(src: Path, dst: Path, sudo: bool = False) -> None`: Copies or moves directory trees or files.
 
 ### [`env_utils.py`](env_utils.py) — 6-Tier Environment Resolution, Kahn's DAG & Scoping
-* `EnvConfig`: Immutable container for `default`, `override`, `fallback`, and `secrets` environment mappings.
+* `EnvConfig`: Immutable container for `default`, `override`, `fallback`, and `secrets` environment mappings (`parse_env_dict(data, context_name="") -> EnvConfig` aggregates all unknown `[env]` keys, non-table sub-sections, and non-scalar values into a single `ConfigError`).
 * `EnvImpact`: Compiled two-phase environment delta (`defaults`, `overrides`, `secret_keys`, `declared_keys`) exposing:
   * `.restricted_env(base_env=os.environ) -> Dict[str, str]`: Closed over `declared_keys` for deterministic Render DAG Merkle hashing.
   * `.full_env(base_env=os.environ) -> Dict[str, str]`: Full environment for TOML interpolation and subprocess execution.
   * `.scope(target_env=os.environ)`: Context manager applying defaults then overrides with automatic secret masking (`****`) in debug logs and guaranteed restoration on exit.
-* `EnvResolve`: Holds `current: EnvConfig`, `effective: EnvConfig`, and `impact: EnvImpact`.
-* `resolve_env_configs(current_raw, parent_effective=None, lower_secrets=None, all_facts=None, context_name="") -> EnvResolve`: Resolves the 6-tier environment hierarchy in-memory.
+* `build_env_impact(effective: EnvConfig, all_facts=None) -> EnvImpact` & `EnvResolve(current, effective, all_facts)`: Pure `@dataclass(frozen=True)` with `EnvResolve.create(current=None, effective=None, all_facts=None)` wrapping `all_facts` in `MappingProxyType` and `@cached_property .impact -> EnvImpact` derived lazily from `(effective, all_facts)`.
+* `resolve_env_configs(current_layer, lower_layer=None, package_facts=None) -> EnvResolve`: Resolves the 6-tier environment hierarchy in-memory.
 * `topological_sort(graph: Mapping[T, Set[T]], error_cls=ValueError) -> List[T]`: Generic Kahn's algorithm topological sort with cycle detection.
 * `topological_sort_env(raw_env: Mapping[str, str], error_cls=ConfigError) -> List[str]`: Sorts environment variable keys by `${VAR}` reference dependencies.
-* `interpolate_config_dict(data: Dict[str, Any], env: Mapping[str, str], skip_sections=...) -> Dict[str, Any]`: Recursively interpolates `${VAR}` across parsed config dictionaries.
-* `python_envsubst(text: str, env: Optional[Mapping[str, str]] = None) -> str`: Pure-Python `envsubst` supporting `$VAR`, `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`, and `\$` escaping.
-* `read_plain_secrets_file(file_path: Path, required: bool = False) -> Dict[str, str]`, `parse_env_text(content: str, strict: bool = False, source_desc: str = "env") -> Dict[str, str]`, `parse_secrets_env(drift_root: Path) -> Dict[str, str]`, `parse_env_file(file_path: Path) -> Dict[str, str]`, `env_scope(...)`.
+* `interpolate_config_dict(data: Dict[str, Any], env: Mapping[str, str], exclude_keys=None, error_cls=ConfigError) -> Dict[str, Any]`: Recursively interpolates `${VAR}` across parsed config dictionaries.
+* `python_envsubst(template_content: str, error_cls: Type[DriftError], env: Optional[Mapping[str, str]] = None) -> str`: Pure-Python `envsubst` supporting `$VAR`, `${VAR}`, and `\$` / `\${` escaping.
+* `get_env_path_value(env_map: Mapping[str, str]) -> str`: Extracts `"PATH"` (case-insensitively on Windows, returning `""` when absent so `shutil.which(..., path=...)` never silently falls back to host `os.environ["PATH"]`).
+* `read_plain_secrets_file(file_path: Path, required: bool = False) -> Dict[str, str]`, `parse_env_text(content: str, strict: bool = False, source_desc: str = "env") -> Dict[str, str]`, `parse_env_file(file_path: Path) -> Dict[str, str]`, `env_scope(...)`.
 
 ### [`toml_edit.py`](toml_edit.py) — Format-Preserving TOML Text Editing
 * `set_toml_table_bools(text, table_keys, updates: Mapping[str, bool], create_table_if_missing=False) -> TomlBoolEditResult`: Line-surgical boolean edits inside a `[table]` section. Rewrites only the value token of existing single-line keys (keeping indentation, key quoting, `=` spacing, trailing comments), inserts missing keys after the section's last assignment, keeps CRLF and a missing final newline as-is, and raises `ValueError` on multi-line values, dotted-key conflicts, or a missing table (unless `create_table_if_missing`).
@@ -88,19 +93,21 @@
 * `TomlEditAction` (`UPDATED` / `INSERTED` / `UNCHANGED`), `TomlLineKind`, `TomlLogicalLine`, `TomlTableSpan`, `TomlBoolEditResult`.
 
 ### [`config_utils.py`](config_utils.py) & [`toml_utils.py`](toml_utils.py) — Config Predicates & TOML Engine
-* `get_first_from(data: Mapping, keys: Sequence[str], default=None) -> Any`: Returns value for the first matching key alias.
 * `get_nested_from(data: dict, keys: Union[str, Sequence[str]], default=None, required=False, is_table=False, context="configuration") -> Any`: Traverses nested dict paths with type/presence validation.
+* `suggest_closest_key(unknown_key: Any, known_keys: Iterable[str]) -> Optional[str]` & `validate_known_keys(data: Mapping, known_keys: Iterable[str], context: str = "", message_prefix: Optional[str] = None, suffix: str = "") -> None`: Raises `ConfigError` on unknown keys with automatic `"Did you mean '...'?"` guidance.
+* `parse_string_or_list_field(raw_val: Any, field_name: str, *, context: str = "", suffix: str = "") -> Tuple[str, ...]` & `load_known_table_fields(data, field_parsers, *, known_keys=None, context="", message_prefix=None, suffix="") -> Dict[str, Any]`: Reusable scalar-or-list non-empty string parser and single-pass multi-error TOML table loader aggregating unknown-key and per-field `ConfigError`s.
 * `parse_bool_value(val: Any, default: bool = False, strict: bool = False, context: str = "") -> bool`: Coerces boolean values.
 * `parse_command_tokens(raw_cmd: Any, field_name: str = "command", context: str = "") -> List[str]`: Parses a command string (`shlex.split(..., posix=True)`) or sequence of non-empty strings into `List[str]`.
 * `parse_config_path(raw_val: Any, field_name: str = "path", default: Optional[Path] = None, expand: bool = False, context: str = "") -> Path`, `parse_optional_config_path(raw_val: Any, field_name: str = "path", expand: bool = False, dot_as_none: bool = True, base_dir: Optional[Path] = None, must_be_inside_base: bool = False, context: str = "") -> Optional[Path]`, & `resolve_path_within_base_dir(path: Path, base_dir: Path, field_name: str = "path", context: str = "") -> Path`: Coerces `(str, Path)` configuration fields into `Path` or `Optional[Path]` with optional `~` / `$VAR` expansion, `Path(".")` filtering, and strict `base_dir` containment validation.
-* `validate_known_keys(data: Mapping, known_keys: Iterable[str], context: str = "", message_prefix: Optional[str] = None) -> None`: Raises `ConfigError` on unknown keys.
-* `parse_toml(content: str) -> dict`, `dump_toml(data: dict) -> str`, `merge_toml(dict_a: dict, dict_b: dict) -> dict`: Zero-dependency TOML parser (`tomllib` on Python 3.11+ with custom fallback parser), serializer, and deep table merger.
+* `capture_config_error(fn: Callable[[], T]) -> Tuple[Optional[T], Optional[str]]` & `partition_config_outcomes(outcomes) -> Tuple[Tuple[T, ...], Tuple[str, ...]]`: Generic `ConfigError` outcome-tuple capture and single-pass `(values, errors)` partitioner for multi-error config parsers.
+* `check_bool_fields(obj, field_names, context="", prefix="") -> Tuple[str, ...]`, `check_field_types(obj, field_specs, context="", allow_none=False, prefix="") -> Tuple[str, ...]`, & `check_duplicate_keys(items, key_fn, format_err) -> Tuple[str, ...]`: Composable dataclass `validate()` primitives for strict booleans, typed fields (rejecting `bool` on `int`/`float`), and duplicate-key detection.
+* `parse_toml(content: str) -> dict`, `dump_toml(data: dict) -> str`, `merge_toml(dict_a: dict, dict_b: dict) -> dict`: Zero-dependency TOML parser (`tomllib` on Python 3.11+ with custom fallback parser), recursive serializer (supporting arbitrary-depth nested subtables and `[[array_of_tables]]`), and deep table merger.
 
 ### [`git_utils.py`](git_utils.py) — Sub-Repository Git Operations
 * `GitRename(old_path: Path, new_path: Path)` & `GitStatusChanges(added, modified, deleted, renamed)`: Structured porcelain status models.
 * `get_git_status_porcelain(repo_path: Path, subpath: Optional[Union[str, Path]] = None, find_renames: bool = False) -> Optional[str]`
 * `has_uncommitted_modifications(repo_path: Path, subpath: Optional[Union[str, Path]] = None) -> bool`
-* `parse_git_status_porcelain(porcelain_output: str, pkg_prefix: str = "") -> GitStatusChanges`
+* `parse_git_status_porcelain(repo_path: Path, pkg_name: Optional[str] = None) -> GitStatusChanges`
 * `commit_repo_changes(repo_path: Path, commit_message: str, target_pkgs: Sequence[str] = (), repo_name: str = "repo") -> bool`: Stages (`git add -A`) and commits changes (scoped to `target_pkgs` if provided).
 * `commit_staged_repo_changes(repo_path: Path, commit_message: str, repo_name: str = "repo") -> bool`: Commits only currently staged index changes.
 * `get_git_toplevel(dir_path: Path) -> Path`: Pure Git toplevel lookup (raises `RuntimeError` outside a work tree). **Never** use it to locate the drift workspace root.
@@ -113,16 +120,17 @@
 * `resolve_drift_workspace_root(start_dir: Path) -> Path`: Same, raising `WorkspaceNotFoundError` (`ConfigError`, exit `2`) with an actionable hint. Used by `DriftCLIContext.get_drift_root()`.
 
 ### [`process_utils.py`](process_utils.py), [`host_facts.py`](host_facts.py), [`editor_utils.py`](editor_utils.py) & [`python_hook_utils.py`](python_hook_utils.py)
-* `run_command(cmd, cwd=None, env=None, check=True, capture_output=True, text=True, timeout=None, encoding=None, ...)`: Unified subprocess runner with UTF-8/encoding handling and debug logging.
+* `decode_process_stream(val: Optional[Union[str, bytes]], encoding: str = "utf-8") -> str`: Normalizes optional `str` or `bytes` process output into a decoded string.
+* `run_command(cmd, cwd=None, env=None, check=True, capture_output=True, text=True, timeout=None, encoding=None, ...)`: Unified subprocess runner with UTF-8/encoding handling, debug logging, and Windows PATH shell resolution (`_resolve_windows_shell_executable` covering `bash`, `zsh`, `fish`, `nu`, `pwsh`, `powershell`).
 * `has_admin_privileges() -> bool` & `assert_can_escalate() -> None`: Checks root/Admin privileges or passwordless/cached `sudo` capability; raises `AdminPrivilegeError` on failure.
 * `SystemFacts`, `init_system_facts() -> Dict[str, str]`, `get_cached_system_facts() -> Dict[str, str]`: Probes and caches `drift_os`, `drift_arch`, `drift_distro`, `drift_hostname`, `drift_user`, and `drift_ip_addresses` without mutating `os.environ`.
-* `launch_single_file_editor(file_path: Path) -> None` & `launch_side_by_side_editor(file_pairs: Sequence[Tuple[Path, Path]]) -> None`: Launches `$VISUAL` / `$EDITOR` (`nvim -d`, `vim -d`, `code --wait --diff`, `emacs --eval '(ediff-files ...)'`).
+* `launch_single_file_editor(file_path: Path) -> None` & `launch_side_by_side_editor(file_pairs: Sequence[Tuple[Path, Path]]) -> None`: Launches `$VISUAL` / `$EDITOR` (`<editor> <left> -c "vert diffsplit <right>"` for Neovim/Vim, `code` / `codium` / `code-oss` / `code-insiders` `--wait --diff`, `emacs --eval '(ediff-files ...)'`).
 * `load_python_module(module_path: Path, module_name: str)` & `execute_python_hook(hook_path: Path, func_name: str, context: Any, ...)`: Dynamically imports and executes Python preprocessor hook functions.
 
 ---
 
 ## 4. Local Invariants & Modification Rules
-1. **3-State Path Discipline**: Always use `check_is_relative_path(p)` (`not p.anchor`) when requiring relative paths, and `check_is_partially_anchored_path(p)` (`p.anchor and not p.is_absolute()`) when validating hybrid paths before joining `base_dir / p`.
+1. **3-State Path Discipline**: Centralize all relative/partial/absolute path classification through `check_is_relative_path(p)` (**State 1**), `check_is_partially_anchored_path(p)` (**State 2**), and `check_is_absolute_path(p)` (**State 3**). Never treat `bool(p.anchor)` as "is absolute" — on hybrid paths, reject `check_is_partially_anchored_path(p)` first and branch on `check_is_absolute_path(p)`.
 2. **Host Directory Deletion Safety**: `remove_file_or_empty_dir` must never recursively delete non-empty directories (`rmdir` only); recursive `remove_tree` is restricted to internal workspace/sandbox directories or explicitly confirmed source deletions.
 3. **Zero Ambient `os.environ` Pollution**: `init_system_facts`, `resolve_env_configs`, and `execute_python_hook` must never mutate `os.environ` directly; only `EnvImpact.scope()` / `env_scope()` may temporarily scope environment variables.
 
@@ -133,9 +141,9 @@
 * **Targeted Unit Tests**:
   ```bash
   PYTHONPATH=src python3 -m unittest tests/test_utils.py
-  PYTHONPATH=src python3 -m unittest tests/test_path_utils.py
-  PYTHONPATH=src python3 -m unittest tests/test_env_utils.py
-  PYTHONPATH=src python3 -m unittest tests/test_toml_utils.py
+  PYTHONPATH=src python3 -m unittest tests/test_file_utils.py
+  PYTHONPATH=src python3 -m unittest tests/test_env.py
+  PYTHONPATH=src python3 -m unittest tests/test_toml_parser.py
   PYTHONPATH=src python3 -m unittest tests/test_toml_edit.py
   PYTHONPATH=src python3 -m unittest tests/test_host_facts.py
   ```

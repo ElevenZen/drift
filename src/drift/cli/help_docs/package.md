@@ -34,7 +34,7 @@ src/nvim/
 * **`drift_package.toml`**: Declarative settings defining destination target paths, install method (`symlink` vs. `copy`), requirements, dependencies, and environment defaults.
 * **`drift_package.local.toml`**: Local-only, uncommitted overrides merged over `drift_package.toml` for host-specific tuning.
 * **`drift_package.py`**: Dynamic Python preprocessor hook for programmatic settings and remote vault secret injection.
-* **`.drift_ignore`**: Perl-Compatible Regular Expressions (PCRE) to filter unwanted files before rendering or staging.
+* **`.drift_ignore`**: Perl-Compatible Regular Expressions (PCRE) to exclude files from host deployment, `reverse-sync` FCD discovery, and `drift add` imports.
 * **`drift_hooks/`**: Dedicated lifecycle shell scripts. Drift compiles them into `.drift/hooks/`, keeping them isolated so they are never deployed or symlinked to host destinations.
 * **Payload Files & Templates**: Plain configuration files (e.g. `init.lua`) or template files (e.g. `options.lua.envst`) that compile and deploy to the target directory.
 
@@ -59,10 +59,10 @@ Packages can declare explicit dependencies on other packages:
 *   **Reverse Topological Uninstallation**: During package uninstallation (`drift uninstall`), packages are dismantled in **reverse topological order**, ensuring dependent packages are cleanly detached before base dependencies.
 *   **Downstream Safety Guards**: Drift prevents accidental uninstallation of a package if other active packages still depend on it, unless bypassed with `--no-deps` or `--force`.
 
-### 3. 🛡️ Declarative Host Requirements & Platform Filtering (`[requirements]`)
-Packages can declare platform prerequisites evaluated **strictly before template rendering begins**:
-*   **Zero-Cost Skipping**: Evaluates host OS (`os`), CPU architecture (`arch`), Linux distribution (`distro`), required executables in `$PATH` (`binaries`), non-empty environment variables (`env`), and host LAN IP addresses / CIDR subnets (`ip`).
-*   **Graceful Skip**: If requirements are not satisfied on the current host, Drift skips the package immediately (`status = "SKIPPED"`). No template engines run, no intermediate files compile, and no sandbox files are written, allowing the rest of the workspace to deploy without error.
+### 3. 🛡️ Declarative Host Requirements & Platform Filtering (`[package.requirements]`)
+Packages can declare platform prerequisites evaluated **before payload template rendering begins**:
+*   **Pre-Payload Skipping**: Evaluates host OS (`os`), CPU architecture (`arch`), Linux distribution (`distro`), required executables in host startup `$PATH` (`binary`), non-empty host startup environment variables (`env`), and host non-loopback IPv4/IPv6 addresses or CIDR/wildcard patterns (`ip`).
+*   **Graceful Skip**: If requirements are not satisfied on the current host, Drift skips payload rendering immediately (`status = "SKIPPED"`), allowing the rest of the workspace to deploy without error.
 
 ### 4. 🧩 Unified 6-Tier Environment & In-TOML Variable Stitching (`[env]`)
 Packages participate in Drift's symmetrical, 6-tier precedence hierarchy:
@@ -74,13 +74,13 @@ Packages participate in Drift's symmetrical, 6-tier precedence hierarchy:
 ### 5. 🪝 Full-Spectrum Lifecycle Hooks (`[hooks]`)
 Automate workflows at every milestone of package lifecycle with 10 event triggers:
 *   `probe`: Dynamic pre-flight gatekeeper executed before rendering.
-*   `pre_source` & `post_render`: Triggers before and after sandbox template compilation.
+*   `prepare_source` & `post_render`: Triggers before and after sandbox template compilation.
 *   `pre_install` & `post_install`: Triggers before and after first-time host deployment.
 *   `pre_update` & `post_update`: Triggers before and after updating an already installed package.
 *   `pre_uninstall` & `post_uninstall`: Triggers before and after unlinking or removing files.
 *   `health`: Runtime health probe hook executed during `drift health`.
 *   **Dedicated `drift_hooks/` Isolation**: Hook scripts live in `src/<pkg>/drift_hooks/`, compile into `.drift/hooks/`, and are completely isolated from host target deployments.
-*   **Unified Working Directory**: Scripts execute with `cwd = hook_path.parent`, allowing relative sourcing of sibling helper scripts.
+*   **Working Directory (`cwd`)**: Internal scripts (`drift_hooks/*`) execute with `cwd = script_path.parent` (allowing relative sourcing of sibling helper scripts), while external scripts and `$PATH` binaries execute with `cwd = pkg_tier_dir`.
 *   **User Space Execution**: All hooks execute as the normal user without sudo, preserving all 6 tiers of environment variables.
 
 ### 6. 🐍 Dynamic Python Preprocessor Hook (`drift_package.py`)
@@ -101,9 +101,9 @@ Designate directories under `target_directory` (e.g. `plugins/`, `themes/`) that
 *   Developers can adopt them into source templates (`drift adopt`), ignore them (`.drift_ignore`), or discard them.
 
 ### 9. 🚫 PCRE Ignore Rules (`.drift_ignore`)
-Filter out unwanted files before compilation and staging:
+Filter out unwanted files at the host deployment boundary:
 *   Single `.drift_ignore` per package root using standard Perl-Compatible Regular Expressions (PCRE), derived from GNU Stow ignore rules.
-*   Patterns match repository paths before dot-prefix translation, preventing temporary files, caches, or private keys from leaking into the sandbox or host.
+*   Patterns match repository paths before dot-prefix translation during installation (`apply`/`deploy`), FCD `reverse-sync`, and `drift add` (while built-in machine-generated junk such as `__pycache__`, swap files, and `.DS_Store` is also skipped automatically at render time).
 
 ### 10. 🩺 Runtime Health Probes (`drift health`)
 Verify runtime integrity on active hosts:
@@ -119,8 +119,8 @@ A package traverses four decoupled architectural layers:
 ```
 [1. Declarative Source]      src/<pkg>/ (templates, static files, hooks, config)
   │
-  ▼  Pre-Flight Evaluation: [requirements] + probe hook
-  │  (If unmet: status = "SKIPPED", halts early with zero disk writes)
+  ▼  Pre-Flight Evaluation: [package.requirements] + probe hook
+  │  (If unmet: status = "SKIPPED", skips payload compilation)
   │
   ▼  Primitive 2: Render (templates -> static compiled files)
 [2. Sandbox Render Zone]     render/<pkg>/ (isolated Git database)
@@ -134,7 +134,7 @@ A package traverses four decoupled architectural layers:
 ```
 
 1.  **Authoring**: You place static files, templates (`*.envst`), ignore rules, and `drift_package.toml` in `src/<pkg>/`.
-2.  **Pre-Flight Verification**: Drift evaluates `[requirements]` and `probe` hook before rendering. Unmet packages are skipped gracefully.
+2.  **Pre-Flight Verification**: Drift evaluates `[package.requirements]` and `probe` hook before payload rendering. Unmet packages are skipped gracefully.
 3.  **Rendering (Sandbox)**: Templates compile into `render/<pkg>/` under active environment scope without touching host files.
 4.  **Staging (State DB)**: File changes are staged into `install/<pkg>/` and ordered by topological dependency.
 5.  **Deployment (Host)**: Files are symlinked (`symlink`) or copied (`copy`) to the target host directory with collision detection.

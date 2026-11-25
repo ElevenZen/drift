@@ -10,41 +10,40 @@ This document introduces both the **Render Verb (`drift render`)** and the **Ren
 The `render` verb transforms raw templates, static configuration files, and lifecycle hooks from **Zone 1 (`src/`)** into concrete, deployment-ready files in the **Zone 2 sandbox (`render/`)**. It executes with strict **zero-impact safety**: no changes touch active host destinations during rendering.
 
 ### 1. Pre-Flight Requirement Verification (`[package.requirements]`)
-Before executing any template engine or allocating disk resources, Drift evaluates declarative platform requirements:
-* **Host Facts Auditing**: Evaluates operating system (`os`), CPU architecture (`arch`), Linux distribution (`distribution`), required executables in `$PATH` (`binaries`), and required environment variables (`env`).
+Before executing payload template engines, Drift evaluates declarative platform requirements:
+* **Host Facts Auditing**: Evaluates operating system (`os`), CPU architecture (`arch`), Linux distribution (`distro`), required executables in host startup `$PATH` (`binary`), required host startup environment variables (`env`), and LAN IPv4/IPv6 addresses or CIDR/wildcard patterns (`ip`).
 * **Dynamic Probe Hook**: Optionally executes `drift_hooks/probe` to run custom environment detection (e.g. verifying GPU drivers or GUI session types).
-* **Zero-Cost Skipping**: If requirements are unmet, the package is cleanly skipped with an informative log message without running template compilers.
+* **Payload Skipping**: If requirements are unmet, payload rendering is cleanly skipped (`status = "SKIPPED"`) with an informative log message.
 
 ### 2. Template Engine Settings & Configuration
 Drift supports both global and package-level engine definitions:
 * **Workspace Engine Settings (`drift_workspace.toml`)**:
   * Registered under `[render.<engine_name>]` (e.g. `[render.envsubst]`, `[render.mustache]`, `[render.jinja2]`).
-  * `suffix`: File extension pattern triggering the engine (e.g. `".drift.envst"`, `".drift.j2"`).
-  * `render_command`: Execution command string supporting dynamic placeholders (`%s` template source, `%o` rendered destination, `%i` input file).
-  * `input_file`: Optional external dependency file providing structured input data (e.g. `"config/theme.json"`).
+  * `suffix`: Bare alphanumeric file suffix token triggering the engine (e.g. `"envst"`, `"j2"`, without dots).
+  * `render_command`: Execution command string supporting dynamic placeholders (`%s` template source, `%i` input file), or `"internal"` for built-in variable substitution.
+  * `input_file`: Optional dependency file inside `config/` providing structured input data (e.g. `"mustache.envst.json"`).
 * **Package-Level Engine Configuration (`drift_package.toml`)**:
   * Defined under `[render.<engine_name>]` within individual packages.
   * **Field-Level Inheritance**: Overlays onto workspace engines, inheriting unspecified `suffix` or `render_command` while allowing package-specific customizations.
-  * **Scoped Input Files**: Resolves `input_file` relative to `src/<pkg>/` (or the workspace root), allowing packages to provide localized data sources.
+  * **Scoped Input Files**: Resolves `input_file` strictly inside `src/<pkg>/` (paths outside the package directory are forbidden), allowing packages to provide localized data sources.
   * **Exclusive Package Scope**: Package-level engines apply strictly to that package's source templates and hooks.
 * **Selective Render Bypassing**:
-  * Setting `[package] enable_render = false` completely bypasses template compilation for packages containing purely static dotfiles.
+  * Setting `[package] enable_render = false` bypasses template engine compilation and copies payload files verbatim.
 
-### 3. Multi-Engine Pipeline & 2-Phase Compilation
-Drift executes template compilation through an orchestrated two-phase pipeline:
+### 3. Multi-Engine Pipeline & 3-Phase Merkle DAG Compilation
+Drift executes template compilation through an orchestrated three-phase Merkle DAG pipeline:
 * **Built-in vs. External Engines**:
-  * **Built-in `python_envsubst`**: Native environment variable substitution requiring zero external subprocesses or external dependencies.
-  * **External Engines**: Executes third-party CLI tools (`envsubst`, `mustache`, `jinja2`, `tera-cli`) with automatic fallback to built-in `python_envsubst` if external `envsubst` command encounters issues.
-* **Phase 1: Workspace Global Compilation Pipeline**:
-  * Compiles templated package configuration files (`drift_package.*.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml` $\rightarrow$ final evaluated `render/<pkg>/.drift/drift_package.toml`). Only global workspace engines can compile package configs.
-* **Phase 2: Package-Scoped Compilation Pipeline**:
-  * Loads the compiled package configuration from `render/<pkg>/.drift/drift_package.toml`.
-  * Evaluates package requirements and overlays package-level render engines.
-  * Compiles engine input dependencies into `render/<pkg>/.drift/render/workspace/` (for workspace inputs) and `render/<pkg>/.drift/render/package/` (for package inputs).
-  * Triggers the `pre_source` lifecycle hook.
-  * Copies `.drift_ignore` into `render/<pkg>/.drift/.drift_ignore`.
-  * **Pass 1 (Payload Pass)**: Compiles deployable dotfiles from `src/<pkg>/` into `render/<pkg>/`, stripping engine suffixes (e.g. `dot-zshrc.drift.envst` $\rightarrow$ `dot-zshrc`). Skips hidden files not using the required `dot-` prefix and excludes `drift_hooks/`.
-  * **Pass 2 (Control Plane Hooks Pass)**: Compiles lifecycle hook scripts from `src/<pkg>/drift_hooks/` into `render/<pkg>/.drift/hooks/` (with full template compilation support) and ensures POSIX executable permissions (`chmod 0o755`).
+  * **Built-in `internal` (`python_envsubst`)**: Native environment variable substitution selected explicitly via `render_command = "internal"` (the default for `[render.envsubst]`), requiring zero external subprocesses or external dependencies.
+  * **External Engines**: Executes third-party CLI tools (`envsubst`, `mustache`, `jinja2`, `tera-cli`) explicitly configured via `render_command`, raising `RenderError` if the external command is missing or fails.
+* **Phase 1: Package Config & Environment DAG**:
+  * Compiles templated package configuration files (`drift_package.*.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), runs `drift_package.py` (`configure_package(context)`) with untouched `os.environ`, stitches 6-tier `[env.*]` variables, and writes `render/<pkg>/.drift/drift_package.toml`. Only global workspace engines can compile package configs.
+* **Phase 2: Control-Plane Hooks, Requirements & `prepare_source`**:
+  * Overlays package-level render engines onto workspace engines and compiles `src/<pkg>/drift_hooks/` into `render/<pkg>/.drift/hooks/` (enforcing `0o755` executable permissions).
+  * Evaluates `[package.requirements]` and the `probe` hook (skipping Phase 3 payload compilation if unmet).
+  * Triggers the `prepare_source` lifecycle hook (and re-runs Phase 1/2 if `src/<pkg>/` config or hooks changed dynamically).
+* **Phase 3: Payload Compilation & `post_render`**:
+  * Compiles engine input dependencies into `render/<pkg>/.drift/render/workspace/` and `render/<pkg>/.drift/render/package/`.
+  * Copies static `.drift_ignore` into `render/<pkg>/.drift/.drift_ignore`, compiles deployable dotfiles from `src/<pkg>/` into `render/<pkg>/` (stripping engine suffixes like `dot-zshrc.envst` / `auth.envst.json` $\rightarrow$ `dot-zshrc` / `auth.json`, skipping hidden leading-dot files and `drift_hooks/`), and prunes obsolete rendered artifacts while recording SHA-256 proofs in `render/<pkg>/.drift/render_lock.json`.
   * Triggers the `post_render` lifecycle hook.
 
 ### 4. Variable Stitching & Environment Resolution
@@ -55,7 +54,7 @@ Template engines receive a rich, cohesive variable context stitched together acr
   2. Authoritative Package Facts (`drift_package_*`) & System Facts (`drift_*`)
   3. Ambient Process Environment & CLI Variables (`os.environ`)
   4. Secret Vaults (`[env.secrets]`, `config/secrets.env`)
-  5. Package & Workspace Defaults (`[env.default]` / `[env]`)
+  5. Package & Workspace Defaults (`[env.default]`)
   6. Package & Workspace Fallbacks (`[env.fallback]`)
 * **Secret Vault Isolation (`config/secrets.env`)**:
   * Loads sensitive credentials into environment scope using transient clean-room isolation.
@@ -65,7 +64,7 @@ Template engines receive a rich, cohesive variable context stitched together acr
 * **Native Variable Self-Referencing**:
   * Resolves inter-variable references (`$VAR`, `${VAR}`) across all TOML tables using Kahn's topological sort algorithm with cycle detection.
 * **Execution Scoping**:
-  * Pre-resolved environment variables are automatically injected into `os.environ` during compilation via `with pkg_config.package_envs():`.
+  * Pre-resolved environment variables are scoped strictly around template compilation (`DigestionContext.template_env_scope()` / `pkg_config.package_envs()`), keeping `drift_package.py` free of `os.environ` mutations.
 
 ### 5. Render Collision Guard & Safety Checks
 * **Render Collision Guard**: Detects when two different source templates would compile into the identical destination path (e.g. `config.j2` and `config.envst` both producing `config`) and halts with `RenderCollisionError` before writing.
@@ -101,5 +100,5 @@ render/
 ### 2. Render Sandbox Functionality
 * **Dedicated Git Repository**: The `render/` zone is initialized as an independent Git repository, recording every compilation pass in version control.
 * **Pure Sandbox Isolation**: Compilation occurs entirely within `render/`. If a template fails to compile, an engine encounters an error, or a dependency is missing, **compilation halts immediately with zero side effects on your live system**.
-* **Inspectability & Diffing**: Users can inspect compiled files directly or diff changes between compilation runs (`drift diff --zone render`) before staging them to the state database.
+* **Inspectability & Diffing**: Users can inspect compiled files directly or diff template vs. sandbox changes (`drift diff -t`) and sandbox vs. staged changes (`drift diff`) before deploying to the host.
 * **Sandbox Commit Checkpointing (`drift render-commit`)**: Commits all compiled outputs into the `render/` Git repository history (automatically executed as step 2 of `drift deploy`).

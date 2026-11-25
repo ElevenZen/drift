@@ -33,7 +33,7 @@ drift deploy -r nvim
 drift deploy --clean
 drift deploy --no-cache
 
-# Bypass lifecycle hook scripts (probe, pre_source, post_render, pre/post_install, pre/post_update)
+# Bypass lifecycle hook scripts (probe, prepare_source, post_render, pre/post_install, pre/post_update)
 drift deploy --no-hooks
 
 # Bypass missing required inter-package dependency errors
@@ -78,8 +78,8 @@ When you run `drift deploy [pkgs]`, Drift executes the following sequence:
 
 ### Step 1: Sandbox Template Compilation (`Primitive 2: render`)
 * Evaluates `[package.requirements]` (OS, CPU arch, Linux distro, required binaries in `$PATH`, environment variables, LAN IP/subnet, and `probe` hooks). Unmet packages are gracefully skipped before compilation.
-* Runs `pre_source` hooks and `drift_package.py` dynamic preprocessors.
-* Stitches the 6-tier environment variable DAG and compiles templates in topological engine order into the isolated `render/<pkg>/` sandbox (skipping unchanged files via `render_lock.json` unless `--clean` is passed).
+* Runs `prepare_source` hooks and `drift_package.py` dynamic preprocessors.
+* Stitches the 6-tier environment variable DAG and compiles templates in topological engine order into the isolated `render/<pkg>/` sandbox (skipping unchanged files via `render_lock.json` unless `--clean` / `--no-cache` is passed).
 * Runs `post_render` hooks.
 
 ### Step 2: Sandbox History Commit (`Primitive 3: render-commit`)
@@ -89,7 +89,7 @@ When you run `drift deploy [pkgs]`, Drift executes the following sequence:
 Immediately after `render/` is up to date—and **before** `install/` or your host filesystem is modified—Drift runs a silent reverse-sync audit (`Primitive 1: reverse-sync`):
 * **Convergent Drift Auto-Resolution**: If you made an edit on the host that already matches the freshly rendered output in `render/<pkg>/`, Drift automatically resolves and commits the convergence without interrupting deployment.
 * **Divergent Drift Protection**: If any targeted package has uncommitted host edits that differ from `render/<pkg>/`:
-  * **Default (Safe Stop)**: `drift deploy` aborts immediately (`ExitCode 10`) before overwriting your work, prompting you to inspect (`drift diff -s <pkg>`), backport (`drift adopt <pkg>`), or force-overwrite (`drift deploy <pkg> --force`).
+  * **Default (Safe Stop)**: `drift deploy` aborts immediately (`ExitCode 3: DRIFT_DETECTED`) before overwriting your work, prompting you to inspect (`drift diff -s <pkg>`), backport (`drift adopt <pkg>`), or force-overwrite (`drift deploy <pkg> --force`).
   * **With `--force` (Snapshot & Overwrite)**: Drift first commits a `"Drift Snapshot"` of your live host edits into the `install/.git` history (and backs up overwritten files during delivery) so your discarded host edits remain recoverable in Git history, then proceeds with deployment.
 
 ### Step 3: Delta Staging (`Primitive 4: stage`)
@@ -110,7 +110,7 @@ Immediately after `render/` is up to date—and **before** `install/` or your ho
 * Commits the updated `install/<pkg>/` files and `install/state.toml` into `install/.git` and clears completed `backup/<pkg>/wal/` logs.
 
 ### Optional Post-Step: Garbage Collection (`--gc`)
-* If `--gc` is passed, Drift runs `Primitive 9: gc` to automatically uninstall any previously installed packages that are now disabled in `drift_workspace.toml` or deleted from `src/`.
+* If `--gc` is passed, Drift runs `Primitive 9: gc` to automatically uninstall any previously installed packages that are now disabled in `drift_workspace.toml`, deleted from `src/`, or configured with `enable_install = false`.
 * If `--gc` is omitted and disabled packages are still installed on the host, Drift prints a non-destructive reminder hint at the end of deployment.
 
 ---

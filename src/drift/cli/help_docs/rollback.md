@@ -80,14 +80,13 @@ auto_rollback = true
 pre_update = "drift_hooks/stop_service.sh"
 post_update = "drift_hooks/start_service.sh"
 
-# Control which installation hooks count as fatal failures (default: true).
-# Can be a boolean (true / false) or a list of hook names:
-# ["pre_install", "post_install", "pre_update", "post_update"]
+# Control whether installation hook failure is fatal by default (default: true).
+# Individual installation hooks can override this via [hooks.<name>] failure_is_fatal = false.
 failure_is_fatal = true
 ```
 
 > [!NOTE]
-> **Interaction with `[hooks] failure_is_fatal`**: Automatic rollback is only triggered by **fatal** installation failures (physical file delivery errors or hooks matched by `failure_is_fatal`). If `failure_is_fatal = false` (or a failing hook is omitted from the `failure_is_fatal` list), the hook failure is logged as a non-fatal warning and does not abort or roll back the deployment.
+> **Interaction with `failure_is_fatal`**: Automatic rollback is only triggered by **fatal** installation failures (physical file delivery errors or installation hooks whose effective `failure_is_fatal` is `true`). If `[hooks] failure_is_fatal = false` (or `[hooks.<name>] failure_is_fatal = false` on that installation hook), the hook failure is logged as a non-fatal warning and does not abort or roll back the deployment.
 
 ### 3. Configuring Workspace-Wide `rollback` (Tier 2)
 In `config/drift_workspace.toml` (or `config/drift_workspace.local.toml`), configure `[settings] rollback` to set the default policy across all packages in the workspace:
@@ -123,8 +122,8 @@ drift apply --rollback auto
 When rollback runs (either automatically or via `drift rollback`), Drift sequences all targeted packages in **reverse topological dependency order** (dependents are rolled back before their prerequisites) and executes a 3-step recovery pipeline per package:
 
 ### 1. Write-Ahead Log (`backup/<pkg>/wal/`) & Pre-Overwrite Stashing
-During `drift apply` / `drift deploy`, before any host file is mutated:
-* Every physical action (`CREATE_SYMLINK`, `CREATE_COPY`, `UPDATE_COPY`, `UPDATE_PERMISSION`, `ENSURE_DIR`, `CREATE_DIR`, `BACKUP_OVERWRITE`, `BACKUP_PRUNE`) is recorded to `backup/<pkg>/wal/actions.json`.
+During `drift apply` / `drift deploy`, before host files are created, displaced, or pruned:
+* Newly created symlinks/copies/directories (`CREATE_SYMLINK`, `CREATE_COPY`, `ENSURE_DIR`) and displaced host backups (`BACKUP_OVERWRITE`, `BACKUP_PRUNE`) are recorded to `backup/<pkg>/wal/actions.json` (while in-place `UPDATE_COPY` and `UPDATE_PERMISSION` updates on already-tracked files are converged back to `HEAD` during Step 2 + Step 3).
 * If backing up a displaced host file into `backup/<pkg>/overwritten/` or `backup/<pkg>/deleted/` would overwrite an older backup from a previous deployment, the older backup is first stashed into `backup/<pkg>/wal/stash/`.
 
 ### 2. Committed Package Recovery (Failed Update)

@@ -21,7 +21,7 @@ Industrial configuration management is divided into two distinct responsibilitie
 * **Auxiliary Mechanism Notes**:
   * **Dynamic Config Centers**: Apollo uses HTTP long-polling (`60s` hold), whereas Nacos 2.x and Etcd v3 use persistent gRPC bi-directional push streams.
   * **Node Agents & Sidecars**: Decouple native system daemons from remote KV stores and secret vaults (e.g., HashiCorp Vault ephemeral secret rotation), gating file replacement behind a mandatory pre-flight syntax check (`nginx -t`).
-  * **Host Package Managers (Drift)**: Compile multi-engine templates inside an isolated `render/` sandbox before staging to `install/`, deploying to the host, and executing phased lifecycle hooks (`pre_source`, `post_render`, `post_install`/`post_update`).
+  * **Host Package Managers (Drift)**: Compile multi-engine templates inside an isolated `render/` sandbox before staging to `install/`, deploying to the host, and executing phased lifecycle hooks (`prepare_source`, `post_render`, `post_install`/`post_update`).
 
 ---
 
@@ -164,6 +164,6 @@ Every enterprise configuration agent implements this sequential safety pattern:
 **Drift** adapts these cloud-grade patterns for host systems, dotfiles, and fleet configuration management:
 
 1. **Decoupled 4-Tier Storage Topology**: Drift divides deployment into `src/` (declarative templates) $\rightarrow$ `render/` (isolated sandbox compilation) $\rightarrow$ `install/` (atomic staging database) $\rightarrow$ `Target` (active host filesystem).
-2. **Lifecycle Hooks**: Provides `pre_source`, `post_render`, `pre_install`/`post_install`, `pre_update`/`post_update`, and `health` hooks equivalent to industrial agent `check_cmd` and `reload_cmd`.
+2. **Lifecycle Hooks**: Provides `prepare_source`, `post_render`, `pre_install`/`post_install`, `pre_update`/`post_update`, and `health` hooks equivalent to industrial agent `check_cmd` and `reload_cmd`.
 3. **Encoding & Permission Protection**: Implements `LineEnding` normalization (LF $\leftrightarrow$ CRLF) and Windows Read-Only unlocking (`unlock_file_or_dir_if_windows()`) to guarantee safe cross-platform operations.
 4. **Bidirectional Drift Adoption**: Unlike standard cloud agents that blindly overwrite manual host edits, Drift detects uncommitted local changes and provides an interactive reconciliation engine (`drift adopt`) to safely merge host modifications back into the declarative source.

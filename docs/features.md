@@ -52,24 +52,24 @@ A **single, unified dotfiles repository** can effortlessly power everything from
     desktop_hyprland = false# Disabled on headless servers, enabled on laptops
     ```
 
-*   **Declarative Host Requirements & Platform Filtering (`[requirements]`)**:
-    Instead of writing defensive shell scripts to check operating systems or installed binaries, packages can declaratively define host platform prerequisites in `drift_package.toml` via `[requirements]` (or `[package.requirements]`):
+*   **Declarative Host Requirements & Platform Filtering (`[package.requirements]`)**:
+    Instead of writing defensive shell scripts to check operating systems or installed binaries, packages can declaratively define host platform prerequisites in `drift_package.toml` via `[package.requirements]`:
     ```toml
     # src/sway/drift_package.toml
     [package]
     name = "sway"
     install_method = "symlink"
 
-    [requirements]
+    [package.requirements]
     os = ["linux"]                     # Target OS: "linux", "darwin", "windows"
     arch = ["x86_64", "aarch64"]        # CPU architectures
     distro = ["arch", "fedora"]         # Linux distributions
-    binaries = ["sway", "waybar"]       # Executables required in host $PATH
-    env = ["WAYLAND_DISPLAY"]           # Required non-empty environment variables
+    binary = ["sway", "waybar"]         # Executables required in host startup $PATH
+    env = ["WAYLAND_DISPLAY"]           # Required non-empty host startup environment variables
     ip = ["192.168.1.*", "10.0.0.0/8"]  # LAN IP match (exact, wildcard, or CIDR)
     ```
-    *   **Executed Before Rendering (Zero-Cost Pre-Flight Skip)**: Requirement evaluation happens strictly **before template rendering begins** in Primitive 2. If any condition is not met, Drift **gracefully skips the package** (`status="SKIPPED"`) with an informative log message without executing template engines, compiling intermediate input files, writing to the `render/<pkg>/` sandbox, or interrupting the deployment of remaining packages.
-    *   **Dynamic Complement with `probe` Hook**: For custom requirements that cannot be expressed declaratively (e.g. checking GPU vendor or hardware features), pair `[requirements]` with a dynamic `probe` lifecycle hook (`[hooks] probe = "drift_hooks/check_gpu.sh"`).
+    *   **Executed Before Payload Rendering**: Requirement evaluation happens in Phase 2 **before payload template rendering begins** in Primitive 2 (after `.drift/` control-plane metadata compiles). If any condition is not met, Drift **gracefully skips payload rendering** (`status="SKIPPED"`) with an informative log message without executing payload template engines, writing payload files to `render/<pkg>/`, or interrupting the deployment of remaining packages.
+    *   **Dynamic Complement with `probe` Hook**: For custom requirements that cannot be expressed declaratively (e.g. checking GPU vendor or hardware features), pair `[package.requirements]` with a dynamic `probe` lifecycle hook (`[hooks] probe = "drift_hooks/check_gpu.sh"`).
 
 *   **Dynamic Python Workspace Hook (`config/drift_workspace.py`)**:
     For complete programmatic control, you can author a native Python hook (`config/drift_workspace.py` or configured via `[workspace] hook_file = "..."` relative to `config/`). Automatically scaffolded during `drift init`, this hook executes dynamically during configuration pre-processing without requiring external wrapper scripts, providing direct access to detected system facts (`drift_os`, `drift_hostname`, `drift_distro`, `drift_arch`, `drift_user`), hardware attributes, and discovered packages:
@@ -212,7 +212,7 @@ default_target_directory = "${DRIFT_BASE_CONFIG}/drift"
 
 [env.secrets]
 # Tier 4: Private credentials (log-masked and transient)
-VAULT_API_TOKEN = "${SECRETS_FILE_TOKEN:-token_123}"
+VAULT_API_TOKEN = "${SECRETS_FILE_TOKEN}"
 
 [env.default]
 # Tier 5: Standard topological variable stitching
@@ -250,7 +250,7 @@ DAEMON_LOG_LEVEL = "info"
 
 *   **Derived Variables**: Define inter-connected variables (e.g. `DRIFT_API_URL = "http://${DRIFT_HOST}:${DRIFT_PORT}/api"`) with automatic cycle detection.
 *   **Cross-Section References**: Non-env sections (`target_directory`, `hooks`, etc.) dynamically reference any resolved variable without circular dependencies.
-*   **Values-Only Scope**: Variable stitching operates **strictly within configuration field values** (strings, arrays, and numbers), never in TOML keys, table names, or section headers. (For dynamic keys or sections, use Python workspace hooks or `.envst.toml` templates).
+*   **Values-Only Scope**: Variable stitching operates **strictly within string configuration field values** (strings and string elements inside arrays/tables), never in TOML keys, table names, or section headers. (For dynamic keys or sections, use Python workspace hooks or `.envst.toml` templates).
 *   **Package Fact Injections**: Automatically reference dynamic package and host facts (`${drift_package_name}`, `${drift_package_source_dir}`, `${drift_os}`, `${drift_arch}`) directly in your package configuration.
 *   **Literal Escaping**: Use `\$VAR` or `\${VAR}` to preserve literal text when needed.
 *   **Dynamic Programmatic Generation via Python Hooks (Preprocessor Stage)**: If in-TOML variable stitching doesn't cover your dynamic generation needs and you want to calculate configurations programmatically (e.g., executing Python logic, querying host hardware/APIs, or generating dynamic section tables), you can use native **Python workspace hooks** (`config/drift_workspace.py`) and **Python package hooks** (`src/<pkg>/drift_package.py`).
@@ -265,17 +265,16 @@ DAEMON_LOG_LEVEL = "info"
 Drift lets you declare custom render engines in `drift_workspace.toml` to compile any template format (e.g. `envsubst`, `mustache`, `jinja2`) into your `render/` sandbox:
 
 #### A. Defining a Custom Render Engine
-Register an engine by specifying its target file suffix, optional input variables file, and execution shell command:
+Register an engine by specifying its target file suffix, optional input variables file, and execution command:
 ```toml
 # config/drift_workspace.toml
 [render.envsubst]
 suffix = "envst"                                         # Compiles any file ending with .envst
-input_file = "envsubst.bash"                              # Injected environment script from config/
-render_command = "bash -c 'source %i && envsubst < %s'"  # %i=input_file, %s=template
+render_command = "internal"                              # Built-in zero-dependency variable replacement engine
 ```
-*   `%s`: Automatically replaced by the path to the template file being compiled.
+*   `%s`: Automatically replaced by the path to the template file being compiled (in external `render_command` pipelines).
 *   `%i`: Automatically replaced by the resolved path to `input_file`.
-*   `render_command = "internal"`: Built-in zero-dependency variable replacement engine (`[render.var]`).
+*   `render_command = "internal"`: Built-in zero-dependency variable replacement engine (used by default `[render.envsubst]`).
 
 #### B. Piping Engines Together (DAG Dependency Pipelines)
 When an engine's `input_file` is itself a template (e.g. `mustache` needing a JSON configuration generated from environment variables), Drift automatically builds a dependency graph and pipes them in order:
@@ -338,8 +337,8 @@ Instead of relying on slow, procedural loops that blindly re-render templates an
     *   **Phase 3: Payload Dotfiles AST**: Resolves engine dependencies, compiles templates, copies static assets, and automatically prunes obsolete rendered files while strictly protecting internal control plane metadata (`.drift/`).
 *   **Lockfile Persistence (`render_lock.json`)**: Drift tracks digested cryptographic hashes in `render/<pkg>/.drift/render_lock.json`. Even across terminal sessions, repeated runs verify lockfile hashes for lightning-fast incremental synchronization. Force a clean re-compilation anytime with `-c / --clean / --no-cache`.
 *   **Inspectable Dry-Run & Simulation (`--dry-run` & `--with-hooks`)**:
-    *   **Pure Simulation (`drift render --dry-run`)**: Traverses the Merkle DAG and produces a complete execution plan of strongly typed `FileAction`s (`RENDER_ITEM`, `CREATE_COPY`, `UPDATE_COPY`, `SKIP_IDENTICAL`, `ENSURE_DIR`, `DELETE_FILE`, `PRUNE_DIR`) without modifying the filesystem or Git state.
-    *   **Accurate Planning with Pre-Flight Hooks (`--with-hooks`)**: In pure dry-run, lifecycle hooks are bypassed by default for zero-mutation safety. Pass `--with-hooks` (`drift render --dry-run --with-hooks`) to execute pre-flight requirement probes (`probe`) and dynamic source generators (`pre_source`) inside isolated temporary sandboxes, giving you a 100% accurate deployment plan while keeping `render/` 100% clean and untouched.
+    *   **Pure Simulation (`drift render --dry-run`)**: Traverses the Merkle DAG and produces a complete execution plan of strongly typed `FileAction`s (`RENDER_ITEM`, `WRITE_CONFIG`, `WRITE_CACHE`, `CREATE_COPY`, `UPDATE_COPY`, `SKIP_IDENTICAL`, `ENSURE_DIR`, `DELETE_ITEM`) without modifying the filesystem or Git state.
+    *   **Accurate Planning with Pre-Flight Hooks (`--with-hooks`)**: In pure dry-run, lifecycle hooks are bypassed by default for zero-mutation safety. Pass `--with-hooks` (`drift render --dry-run --with-hooks`) to execute pre-flight requirement probes (`probe`) and dynamic source generators (`prepare_source`) inside isolated temporary sandboxes, giving you a 100% accurate deployment plan while keeping `render/` 100% clean and untouched.
 
 ### 🕵️ PCRE-Based Ignorance Rules
 Drift uses standard Perl-Compatible Regular Expressions (PCRE) for its package ignore files (`.drift_ignore`). Its pattern matching syntax is derived from GNU Stow's ignore file specification (matching both relative path prefixes and basenames), with the sole architectural exception that Drift's internal control plane (`.drift/`) is always automatically ignored and never deployed to the host.
@@ -362,7 +361,7 @@ Drift eliminates blind deployments through an end-to-end, multi-stage dry-run en
 *   **Symlink Path Masking**: Bridges the path divergence between ephemeral sandbox paths and canonical `install/` locations, ensuring existing host symlinks evaluate as `SKIP_IDENTICAL` rather than triggering false overwrite warnings.
 *   **Fault Isolation & Downstream Blocking**: Traps errors per-package across render, stage, and install phases. A single broken package never obscures healthy sibling packages, while downstream dependents are cleanly marked as blocked.
 *   **Pre-Flight Batch Conflict Audit & Failure Guidance**: Detects intra-batch collisions upfront (two packages targeting the same host destination) and displays prominent failure warnings if a real deployment would fail.
-*   **Safe Hook Execution (`--with-hooks`)**: In pure dry-run, lifecycle hooks are bypassed by default for zero-mutation safety. Pass `--with-hooks` (`drift plan --with-hooks`) to execute pre-flight requirement probes (`probe`) and dynamic source generators (`pre_source`) in isolated scratch directories for 100% accurate dynamic template planning.
+*   **Safe Hook Execution (`--with-hooks`)**: In pure dry-run, lifecycle hooks are bypassed by default for zero-mutation safety. Pass `--with-hooks` (`drift plan --with-hooks`) to execute pre-flight requirement probes (`probe`) and dynamic source generators (`prepare_source`) in isolated scratch directories for 100% accurate dynamic template planning.
 *   **Automated Tooling (`--json`)**: Serializes typed `WorkspaceDeployPreview` models containing global errors, per-package plans, and drift flags for CI/CD pipelines.
 
 For full mathematical proofs, path mask algebra, and call chain specifications, consult the [Dry-Run Architecture Specification](internals/plan_engine.md).
@@ -410,9 +409,9 @@ name = "zsh"
 dependencies = ["git", "starship", "fzf"]
 ```
 *   **Automatic Topological Staging & Deployment**: Drift constructs a directed acyclic graph (DAG) across all enabled packages and sorts them topologically using Kahn's algorithm. Base dependencies are guaranteed to be compiled, staged, and deployed *before* dependent configurations.
-*   **Cycle Detection & Missing Safeguards**: Circular dependencies (`CyclicDependencyError`) and missing prerequisite packages are caught upfront before any filesystem state is altered. When deploying, staging, or applying packages with missing dependencies, pass `--ignore-missing-dependencies` (or `--allow-missing-dependencies`) to bypass the check.
+*   **Cycle Detection & Missing Safeguards**: Circular dependencies (`CyclicDependencyError`) and missing prerequisite packages are caught upfront before any filesystem state is altered. When deploying, staging, planning, or applying packages with missing dependencies, pass `--no-deps` (or `--force`) to bypass the check.
 *   **Reverse Topological Uninstallation**: During package uninstallation (`drift uninstall`), packages are safely decoupled and removed in **reverse topological order**, ensuring dependent packages are dismantled before their underlying requirements.
-*   **Downstream Protection**: Drift verifies that uninstalling a package will not break other installed packages that still depend on it, halting with an actionable error unless `--force` or `--ignore-missing-dependencies` is explicitly provided.
+*   **Downstream Protection**: Drift verifies that uninstalling a package will not break other installed packages that still depend on it, halting with an actionable error unless `--force` or `--no-deps` is explicitly provided.
 
 ### 🪝 Robust Lifecycle Hook Integration
 Packages can declare automated hook scripts inside `drift_package.toml` to integrate with external packages:
@@ -420,13 +419,13 @@ Packages can declare automated hook scripts inside `drift_package.toml` to integ
 [package]
 install_method = "symlink"
 
-[requirements]
+[package.requirements]
 os = ["linux", "darwin"]
-binaries = ["curl", "systemctl"]
+binary = ["curl", "systemctl"]
 
 [hooks]
 probe = "drift_hooks/check_gpu.sh"
-pre_source = "drift_hooks/generate_dynamic_templates.sh"
+prepare_source = "drift_hooks/generate_dynamic_templates.sh"
 pre_install = "drift_hooks/bootstrap.sh"
 post_update = "drift_hooks/reload_plugins.sh"
 pre_uninstall = "drift_hooks/stop_daemon.sh"
@@ -434,23 +433,23 @@ health = "drift_hooks/health_check.sh"
 timeout = 60
 ```
 
-#### 🛡️ Pre-Flight Gatekeeper: Declarative Requirements & Dynamic Probe (Evaluated Before Rendering)
-Requirement validation is performed strictly **before template rendering begins** (in Primitive 2). Drift evaluates a two-tier pre-flight gatekeeper:
-1. **Declarative Host Requirements (`[requirements]`)**: Validates host criteria (`os`, `arch`, `distro`, `binaries`, `env`, `ip`) against automatically probed system facts without spawning subprocesses.
+#### 🛡️ Pre-Flight Gatekeeper: Declarative Requirements & Dynamic Probe (Evaluated Before Payload Rendering)
+Requirement validation is performed in Phase 2 **before payload template rendering begins** (in Primitive 2). Drift evaluates a two-tier pre-flight gatekeeper:
+1. **Declarative Host Requirements (`[package.requirements]`)**: Validates host criteria (`os`, `arch`, `distro`, `binary`, `env`, `ip`) against genuine probed system facts and host startup `os.environ` without spawning subprocesses.
 2. **Dynamic Probe Hook (`probe`)**: If declarative checks pass, executes the custom script defined in `probe = "drift_hooks/check_gpu.sh"`.
 
-Because this evaluation occurs **prior to template compilation**:
-* **Zero Unnecessary Rendering**: Template engines are never invoked, intermediate input files are not compiled, and no files are written to the `render/<pkg>/` sandbox for skipped packages.
+Because this evaluation occurs **prior to payload template compilation**:
+* **Zero Unnecessary Payload Rendering**: Payload template engines are never invoked and no payload files are written to the `render/<pkg>/` sandbox for skipped packages.
 * **Graceful Skipping**: If either check fails, Drift **gracefully skips the package** (`status="SKIPPED"`) with an informative reason in logs and summary outputs.
 * **Uninterrupted Workflow**: Remaining active packages continue to compile, stage, and deploy without failure.
 
-#### Hook Reference & Unified Working Directory (`cwd`)
-Drift executes all lifecycle hooks with **unified working directories** (`cwd = hook_path.parent`, the directory containing the executed script) and automatic 6-tier environment variable injection (including host facts and package configs). The host target directory is accessible via `$drift_package_target_dir`.
+#### Hook Reference & Working Directory (`cwd`) Rules
+Drift executes package-internal scripts (`drift_hooks/*`, `INTERNAL_SCRIPT`) with `cwd = script_path.parent` (the directory containing the executed script) and external scripts or system `$PATH` commands (`EXTERNAL_SCRIPT` / `SYSTEM_BINARY`) with `cwd = pkg_tier_dir`, injecting all 6-tier environment variables (including host facts and package configs). The host target directory is accessible via `$drift_package_target_dir`.
 
 | Hook | Trigger Timing | Commands |
 | :--- | :--- | :--- |
 | `probe` | Pre-flight requirement check | `deploy`, `render`, `status` |
-| `pre_source` | Before reading or writing templates | `deploy`, `render`, `adopt`, `add` |
+| `prepare_source` | Before reading or writing templates | `deploy`, `render`, `adopt`, `add` |
 | `post_render` | After sandbox compilation | `deploy`, `render` |
 | `pre_install` | Before initial package installation | `deploy`, `apply`, `rollback` |
 | `post_install` | After initial package installation | `deploy`, `apply`, `rollback` |
@@ -461,7 +460,7 @@ Drift executes all lifecycle hooks with **unified working directories** (`cwd = 
 | `health` | Runtime service health verification | `health` |
 
 > [!IMPORTANT]
-> **Unified Hook Working Directory (`cwd`)**: Across all lifecycle hooks, the execution working directory defaults to `hook_path.parent` (the directory containing the executed script). This allows sibling helper scripts (e.g., `. ./helper.sh` or `. ./lib/utils.sh`) to be sourced naturally relative to the script regardless of execution stage. The destination target directory is accessible via `$drift_package_target_dir`.
+> **Hook Working Directory (`cwd`)**: Package-internal scripts (`drift_hooks/*`) execute with `cwd = script_path.parent`, allowing sibling helper scripts (e.g., `. ./helper.sh` or `. ./lib/utils.sh`) to be sourced naturally relative to the script regardless of execution stage (`src/`, `render/`, or `install/`). External script paths and `$PATH` binary commands execute with `cwd = pkg_tier_dir`. The destination target directory is accessible via `$drift_package_target_dir`.
 
 > [!TIP]
 > **Strict `drift_hooks/` Placement, Dependencies & Symlinks**:
@@ -472,15 +471,15 @@ Drift executes all lifecycle hooks with **unified working directories** (`cwd = 
 > [!NOTE]
 > **Privilege & Environment Model**: All lifecycle hooks execute **in user space without `sudo`**, preserving all 6 tiers of environment variables (`$drift_package_*`, `$drift_*`, `[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`). If elevated root privileges are required for a specific command (e.g., restarting a system daemon), write `sudo` explicitly within the hook script. Note: `$drift_package_src_dir` is an alias for `$drift_package_source_dir`.
 
-*   **Bypassing Hooks**: Pass `--no-hooks` (or `--no-hook`) to skip lifecycle hooks on any deployment command (`deploy`, `apply`, `render`, `adopt`, `add`, `uninstall`, `rollback`, `gc`).
-*   **Dry-Run Hook Execution (`--with-hooks`)**: In simulation mode (`drift render --dry-run`), lifecycle hooks default to disabled (`--no-hooks` is active). Passing `--with-hooks` authorizes execution of pre-flight preparation hooks (`probe` and `pre_source`) in isolated temporary sandboxes without mutating `render/`, resolving requirements and dynamic templates for an accurate render plan.
-*   **Direct Hook Execution**: Trigger any hook in isolation via `drift hook <pkg> <hook> [--from source|install]` (where stage is `source` or `install`).
+*   **Bypassing Hooks**: Pass `--no-hooks` (or `--no-hook`) to skip lifecycle hooks on any deployment or staging command (`deploy`, `stage`, `apply`, `render`, `plan`, `adopt`, `add`, `uninstall`, `rollback`, `gc`).
+*   **Dry-Run Hook Execution (`--with-hooks`)**: In simulation mode (`drift render --dry-run` / `drift plan`), lifecycle hooks default to disabled (`--no-hooks` is active). Passing `--with-hooks` authorizes execution of pre-flight preparation hooks (`probe` and `prepare_source`) in isolated temporary sandboxes without mutating `render/`, resolving requirements and dynamic templates for an accurate plan.
+*   **Direct Hook Execution**: Trigger any lifecycle or custom hook in isolation via `drift hook <pkg> <hook> [--from source|render|install]`.
 
-### 🧹 Autonomous Garbage Collection (Self-Cleaning)  
-Garbage collection is triggered automatically at the end of a bulk `drift deploy` (when deploying all packages across the workspace) or executed on demand using the explicit `drift gc` command (with optional `--dry-run` inspection).
+### 🧹 Garbage Collection (`drift gc` & `drift deploy --gc`)
+Garbage collection can be triggered at the end of deployment via `drift deploy --gc` or executed on demand using the explicit `drift gc` command (with optional `--dry-run` inspection). Without `--gc`, `drift deploy` leaves previously installed disabled packages untouched on the host and emits a non-destructive reminder hint.
 
-When you toggle packages to `false` in `drift_workspace.toml` or delete package source folders, Drift's **Garbage Collection** automatically uninstalls the orphaned host files, purges untracked "zombie" folders inside `render/` and `install/`, and **commits the purges inside the database Git repositories**. 
-*   **Automatic Trigger on Global Deploy**: Running `drift deploy` without package arguments automatically sweeps and purges stale database packages at the end of the deployment cycle.
+When you toggle packages to `false` in `drift_workspace.toml`, set `enable_install = false`, or delete package source folders from `src/`, Drift's **Garbage Collection** uninstalls the orphaned host files, purges ghost `state.toml` entries, untracked "zombie" folders inside `render/` and `install/`, and stale WAL directories in `backup/<pkg>/wal/`, and **commits the purges inside the database Git repositories**.
+*   **Opt-In Trigger on Deploy (`--gc`)**: Running `drift deploy --gc` sweeps and purges orphaned packages automatically at the end of the deployment cycle.
 *   **Manual Trigger**: Run `drift gc` anytime to clean orphaned state or `drift gc --dry-run` to preview purges safely.
 *   **Isolated Commit Scoping**: The GC process only commits the specific directories it purges, ensuring unrelated system modifications are left untouched and auditable.
 

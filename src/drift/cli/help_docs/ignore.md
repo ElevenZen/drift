@@ -3,10 +3,9 @@
 Drift includes a robust, Perl-Compatible Regular Expression (PCRE) file ignore engine whose syntax is derived from GNU Stow's ignore file specification (matching both relative path prefixes and basenames), with the sole architectural exception that Drift's internal control plane (`.drift/`) is always automatically ignored and never deployed to the host. It prevents transient files, backup dumps, system caches, build artifacts, and non-dotfile repository assets from being deployed to host targets.
 
 > [!IMPORTANT]
-> **Stage-Specific Ignore Invariant: Installation Only, Not Rendering**:
-> In Drift's pipeline, **rendering is NOT skipped for ignored files**. All source files and templates under `src/<pkg>/` are fully compiled and rendered into `render/<pkg>/` and staged into `install/<pkg>/`.
-> 
-> File ignore evaluation happens **strictly at the installation stage** (when projecting or copying files from `install/<pkg>/` to the host target directory). Ignored files exist in the local state database but are **never symlinked or copied to your host system**.
+> **Stage-Specific Ignore Invariant: User `.drift_ignore` Applies at Installation, Not Rendering**:
+> User-defined `.drift_ignore` patterns (as well as deploy-policy defaults such as `^/README.*` and `^/LICENSE.*`) **do NOT skip rendering**: matching source files and templates under `src/<pkg>/` are still compiled into `render/<pkg>/` and staged into `install/<pkg>/`, and are filtered strictly at the **installation / FCD `reverse-sync` / `drift add`** boundaries so they never reach the host system.
+> *(Exception: Built-in machine-generated junk in `DEFAULT_DRIFT_IGNORE_JUNK_CONTENT`—such as `__pycache__`, `*.pyc`, VCS metadata, editor swap files, and `.DS_Store`—is filtered early during rendering via `ignore_junk_files=True` so ephemeral noise never enters `render/` or `install/`).*
 
 ---
 
@@ -164,7 +163,7 @@ Drift strictly enforces that **only one `.drift_ignore` file** exists per packag
 ### 📦 Stage Separation: Render vs. Install
 
 #### 1. Rendering Stage (`src/` ➔ `render/`)
-* **Rendering is NOT skipped**: All source files and templates in `src/<pkg>/` are compiled and written into `render/<pkg>/`, even if they match ignore patterns.
+* **User `.drift_ignore` is NOT evaluated at render time**: Source files and templates in `src/<pkg>/` matching `.drift_ignore` (such as `README.md`, `LICENSE`, or custom patterns) are still compiled and written into `render/<pkg>/` (only built-in machine-generated junk like `__pycache__`, swap files, and `.DS_Store` is excluded at render time).
 * This guarantees that documentation, licenses, build helper templates, and internal artifacts are rendered and staged consistently in the sandbox repository.
 
 #### 2. Installation Stage (`install/` ➔ Host Target)

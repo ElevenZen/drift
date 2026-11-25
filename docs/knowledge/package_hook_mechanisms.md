@@ -32,7 +32,7 @@ Each packaging ecosystem developed a distinct paradigm to address these needs:
   * **DEB**: Combines per-package maintainer scripts with explicit `interest`/`activate` triggers processed across intermediate `dpkg` cycles.
   * **RPM**: Supports package-to-package reactive hooks (`%triggerin`), path-glob triggers (`%transfiletriggerin` ordered by `-P` priority), and zero-fork embedded Lua (`-p <lua>`).
   * **ALPM**: Consolidates matched path/package targets across the entire transaction and streams them once via `stdin` (`NeedsTargets`) at `PostTransaction`.
-  * **Drift**: Compiles hook templates inside `drift_hooks/` into `.drift/hooks/`, injecting host/package facts and enforcing per-hook timeouts across phased lifecycle gates (`probe`, `pre_source`, `post_render`, `pre/post_install`, `health`).
+  * **Drift**: Compiles hook templates inside `drift_hooks/` into `.drift/hooks/`, injecting host/package facts and enforcing per-hook timeouts across phased lifecycle gates (`probe`, `prepare_source`, `post_render`, `pre/post_install`, `health`).
 
 ---
 
@@ -60,7 +60,7 @@ Each packaging ecosystem developed a distinct paradigm to address these needs:
 
 ### 4. Drift Lifecycle Pipeline
 * Evaluate `[requirements]` & `probe` hook
-* $\rightarrow$ Trigger `pre_source` (optional dynamic compilation)
+* $\rightarrow$ Trigger `prepare_source` (optional dynamic compilation)
 * $\rightarrow$ Render templates to `render/` (`render_package`)
 * $\rightarrow$ Trigger `post_render` hook
 * $\rightarrow$ Stage to `install/` (Git commit snapshot)
@@ -703,12 +703,12 @@ Hooks across both directories are executed in **alphanumeric sorting order** bas
 
 While distribution package managers operate on binary archives and system root directories, **Drift** operates on a **declarative, host-adaptive configuration lifecycle**.
 
-Hooks in Drift reside strictly within [`drift_hooks/`](../internals/configuration_and_hooks.md) and participate across the entire compilation, staging, and deployment pipeline.
+Hooks in Drift support three command forms—package-internal scripts under [`drift_hooks/`](../internals/configuration_and_hooks.md) (`INTERNAL_SCRIPT`), host/package paths (`EXTERNAL_SCRIPT`), and `$PATH` binaries (`SYSTEM_BINARY`)—alongside per-hook `[hooks.<name>]` policy sub-tables, `[hooks.windows]` platform overlays, and on-demand `[hooks.custom]` commands (`drift hook <pkg> <name>`).
 
 ### A. Taxonomy & Hook Classification
 
 1. **Category 1: Build & Compilation Lifecycle**
-   * **`pre_source`**: Dynamic build hook executed before reading package source files (enables just-in-time compilation via `cargo build` or remote asset downloads).
+   * **`prepare_source`**: Dynamic build hook executed before reading package source files (enables just-in-time compilation via `cargo build` or remote asset downloads).
    * **`post_render`**: Validation and transformation hook executed in `render/<pkg>/` after template compilation, prior to touching host targets.
 
 2. **Category 2: Deployment & Upgrade Lifecycle**
@@ -729,12 +729,12 @@ install_method = "copy"
 
 [package.requirements]
 os = ["linux", "darwin"]
-binaries = ["curl", "systemctl"]
+binary = ["curl", "systemctl"]
 
 [hooks]
-probe        = "drift_hooks/check_gpu.sh"
-pre_source   = "drift_hooks/build_binary.sh"
-post_render  = "drift_hooks/validate_syntax.sh"
+probe          = "drift_hooks/check_gpu.sh"
+prepare_source = "drift_hooks/build_binary.sh"
+post_render    = "drift_hooks/validate_syntax.sh"
 # Configure the post-render target path; Drift automatically compiles start_service.envst.sh -> .drift/hooks/start_service.sh
 post_install = "drift_hooks/start_service.sh"
 health       = "drift_hooks/health_check.sh"
@@ -755,11 +755,12 @@ Every Drift hook executes with typed domain facts and 6-tier scoped environment 
 * `$drift_package_target_dir`: The destination host root path.
 * `$drift_package_install_method`: `symlink` or `copy`.
 * `$drift_os`, `$drift_arch`, `$drift_distro`, `$drift_hostname`, `$drift_user`, `$drift_ip_addresses`: Standardized host facts.
+* `$drift_hook`, `$drift_hook_name`, `$drift_hook_tier`, `$drift_non_interactive`: Runtime hook execution metadata.
 * `[env.override]`, `[env.secrets]`, `[env.default]`, and `[env.fallback]`: Scoped package environment tables.
 
 ### D. Advantages
 1. **Dynamic Multi-Engine Hook Templating**: Hook scripts (`drift_hooks/*.[suffix].sh`) are first-class compilation targets, rendered dynamically into `.drift/hooks/` with host facts (`$drift_os`, `$drift_arch`, `$drift_user`) and local secrets.
-2. **Rich Lifecycle Phasing (`pre_source`, `post_render`, `probe`, `health`)**: Supports compilation before source read, syntax validation before deployment, and continuous runtime health diagnostics.
+2. **Rich Lifecycle Phasing (`prepare_source`, `post_render`, `probe`, `health`)**: Supports compilation before source read, syntax validation before deployment, and continuous runtime health diagnostics.
 3. **Structured Safety & Isolation**: Strict `drift_hooks/` containment, per-hook timeouts, configurable `failure_is_fatal` guards, and non-destructive `--dry-run` inspection.
 
 ### E. Limitations & Disadvantages

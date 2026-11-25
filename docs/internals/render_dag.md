@@ -67,9 +67,9 @@ To preserve change invariance while still enabling dotfile templates and lifecyc
 
 ```toml
 [env.fallback]
-# Declare ambient host variables needed by templates
-HOST_EDITOR = "${EDITOR:-vim}"
-HOST_THEME  = "${THEME:-dark}"
+# Declare ambient host variables needed by templates (host value wins if set; fallback applies when unset)
+EDITOR = "vim"
+THEME  = "dark"
 ```
 
 During configuration ingestion, Drift evaluates `[env.fallback]` against the ambient process environment (`os.environ` / Tier 3). If the host environment defines `EDITOR`, its value is resolved into `restricted_env` and tracked deterministically in $V$ (`env_node`).
@@ -144,7 +144,7 @@ The AST is implemented in [`src/drift/render/render_dag.py`](../../src/drift/ren
   * **Destination (`dst_path`)**: Target path in `render/<pkg>/...`
   * **Source (`src_path`)**: Source asset in `src/<pkg>/...`
   * **Prerequisites (`depends_on`)**: `[IndependentFileNode(src_path)]`
-  * **Digestion Semantics**: Verifies cache match; copies static file 1:1 to destination; emits `CREATE_COPY` (if new) or `UPDATE_COPY` (if existing); computes Merkle hash and updates lockfile state.
+  * **Digestion Semantics**: Verifies cache match (and executable mode when `dst_path` is in `context.executable_dst_paths`); copies static file 1:1 to destination (applying POSIX `0o755` before hashing if `dst_path` is a configured hook); emits `CREATE_COPY` (if new) or `UPDATE_COPY` (if existing); computes Merkle hash and updates lockfile + `RenderCache` state.
 
 * **`DirectoryNode`**
   * **Destination (`dst_path`)**: Target directory path in `render/<pkg>/dir`
@@ -156,13 +156,13 @@ The AST is implemented in [`src/drift/render/render_dag.py`](../../src/drift/ren
   * **Destination (`dst_path`)**: Stripped output path in `render/<pkg>/file`
   * **Source (`src_path`)**: Template source path in `src/<pkg>/file.<suffix>`
   * **Prerequisites (`depends_on`)**: `[I, T, V, E]` (optional input file node `I`, template node `T`, environment `JsonNode` `V`, engine `JsonNode` `E`)
-  * **Digestion Semantics**: Verifies cache match; compiles template via designated render engine (`render_template_to_file`); emits `RENDER_ITEM`.
+  * **Digestion Semantics**: Verifies cache match (and executable mode when `dst_path` is in `context.executable_dst_paths`); compiles template via `render_template_to_file` (preserving template mode bits, then applying `0o755` before hashing if `dst_path` is a configured hook); records child `input_node` active hashes in `NodeHashes.subtree_hashes`; emits `RENDER_ITEM`.
 
 * **`PackageConfigNode`**
   * **Destination (`dst_path`)**: `render/<pkg>/.drift/drift_package.toml`
-  * **Source (`src_path`)**: `src/<pkg>/drift_package.toml` (if present)
+  * **Source (`src_path`)**: `src/<pkg>/drift_package.toml` (or first template source if static config is absent)
   * **Prerequisites (`depends_on`)**: `[UnknownPathNode(sources)..., JsonNode(env)]`
-  * **Digestion Semantics**: Merges candidate TOMLs; executes dynamic Python package hook (`apply_package_hook`); resolves and stitches package variables; writes final `drift_package.toml`; prunes obsolete config files; emits `WRITE_CONFIG`.
+  * **Digestion Semantics**: Merges candidate TOMLs; executes dynamic Python package hook (`apply_package_hook`); resolves and stitches package variables; compares stitched TOML against existing `.drift/drift_package.toml` to emit `SKIP_IDENTICAL` when unchanged or `WRITE_CONFIG` when created/modified; prunes obsolete config files (`DELETE_ITEM`); updates `config_hashes` bucket in `.drift/render_lock.json`.
 
 * **`PackageHooksNode`**
   * **Destination (`dst_path`)**: `None` (Merkle container root)
@@ -180,7 +180,7 @@ The AST is implemented in [`src/drift/render/render_dag.py`](../../src/drift/ren
   * **Destination (`dst_path`)**: Existing compiled path
   * **Source (`src_path`)**: Underlying source path
   * **Prerequisites (`depends_on`)**: `[]`
-  * **Digestion Semantics**: Reuses valid in-memory session cache result; marks destination as skipped; emits `SKIP_IDENTICAL`.
+  * **Digestion Semantics**: Reuses valid in-memory `RenderCache` entry; propagates both `self.merkle_hash` and any nested `self.hashes.subtree_hashes` (from compiled engine input files) into `context.active_hashes`; marks destination (and `.drift_keep` if present) as skipped; emits `SKIP_IDENTICAL`.
 
 ---
 
@@ -192,14 +192,16 @@ AST expansion is implemented in [`src/drift/render/render_expansion.py`](../../s
 The expansion pipeline relies on `ExpansionContext` to manage traversal state:
 * `drift_root`: Absolute workspace anchor.
 * `package_name`: Target package name.
+* `package_render_dir` & `package_src_dir`: Canonical render and source directory paths for the package.
 * `enable_render`: Boolean flag from package config (if `False`, all files are treated as static files).
 * `env_node`: Deterministic `JsonNode` of the effective environment variables (`JsonNode(pkg_config.env_resolve.impact.restricted_env())`, see §2.3).
 * `render_engines`: Active `RenderEngineRegistry`.
 * `cache`: Process-level `RenderCache`.
 * `path_translation`: Dictionary mapping source path prefixes to destination path prefixes.
-* `node_refs`: Dictionary mapping canonical string keys (`to_node_key(path)`) to existing AST node instances, ensuring reference deduplication.
+* `executable_src_paths` & `executable_dst_paths`: `FrozenSet[Path]` sets of configured internal hook source paths (when `ensure_hooks_executable_in_src=True`) and destination paths in `render/<pkg>/.drift/hooks/`. During `create_node_for_file`, if either `check_missing_executable_mode(dst_path, ctx.executable_dst_paths)` or `check_missing_executable_mode(file_path, ctx.executable_src_paths)` is `True` on POSIX, `RenderCache` lookup is bypassed so a concrete `StaticFileNode` / `EngineOutputFileNode` re-digests and applies `0o755` instead of returning a stale `CachedNode`.
+* `node_refs`: Dictionary mapping translation-aware keys (`f"{to_node_key(src)}::{to_node_key(dst)}"`) to existing AST node instances, ensuring diamond deduplication without colliding across engine-input vs. payload path translations.
 * `collision_map`: Dictionary mapping `dst_path -> src_path` to detect output collisions.
-* `visiting_paths` & `visiting_engines`: Sets tracking active recursion chains for cycle detection.
+* `visiting_paths` (`Set[str]`) & `visiting_engines` (`List[str]`): Active recursion chains for cycle detection.
 
 ### 4.2 Prefix-Based Path Translation
 Paths are translated from declarative source locations to compilation destinations using the longest matching prefix rule:
@@ -242,11 +244,12 @@ If two distinct source files evaluate to the same stripped output path (e.g., `a
 ### 4.4 Template Target Protection
 Templates are strictly prohibited from dynamically targeting control plane files such as `.drift_ignore`:
 ```python
-def assert_not_driftignore_template_target(dst_path: Path, file_path: Path, package_name: str, drift_root: Path) -> None:
+def assert_not_driftignore_template_target(dst_path: Path, file_path: Path, package_name: str, package_render_dir: Path) -> None:
     target_name = encode_dot_prefix(Path(dst_path.name)).name
     if target_name in DRIFT_IGNORE_FILE_NAME_LIST:
+        target_rel = to_relative_posix(dst_path, package_render_dir)
         raise ConfigError(
-            f"Package '{package_name}' cannot render template '{file_path.name}' to '{target_name}'. "
+            f"Package '{package_name}' cannot render template '{file_path.name}' to '{target_rel}'. "
             f"'{DRIFT_IGNORE_FILE_NAME}' is a static configuration file and must be placed directly at the package root."
         )
 ```
@@ -257,59 +260,49 @@ def assert_not_driftignore_template_target(dst_path: Path, file_path: Path, pack
 
 Package rendering is decomposed into three discrete, non-overlapping phases: **Config $\to$ Hooks $\to$ Payload**.
 
-```
-┌────────────────────────────────────────────────────────┐
-│ Phase 1: Package Configuration Compilation             │
-│ (Workspace Env Scope -> Intermediate Staging -> TOML)  │
-└──────────────────────────┬─────────────────────────────┘
-                           │
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ Phase 2: Lifecycle Hooks Compilation & Permissions     │
-│ (Package Env Scope -> .drift/hooks/ -> probe Hook)     │
-└──────────────────────────┬─────────────────────────────┘
-                           │
-                           ▼
-┌────────────────────────────────────────────────────────┐
-│ Phase 3: Dotfile Payload Compilation & Scoped Pruning  │
-│ (pre_source Hook -> Digestion -> post_render Hook)     │
-└────────────────────────────────────────────────────────┘
-```
+1. **Phase 1 — Package Configuration Compilation**: Compiles `drift_package.toml` / `.local.toml` / templates under workspace environment scope, executes `drift_package.py`, and writes stitched `.drift/drift_package.toml` (`WRITE_CONFIG` or `SKIP_IDENTICAL`).
+2. **Phase 2 — Lifecycle & Custom Hooks Compilation**: Normalizes configured source hook modes (if enabled), compiles `src/<pkg>/drift_hooks/` into `.drift/hooks/` under package environment scope with in-DAG `0o755` enforcement, and evaluates `[requirements]` + `probe` hook.
+3. **Phase 3 — Pre-Flight `prepare_source`, Control-Plane Sync & Payload Compilation**: Triggers `prepare_source` (re-running Phase 1 + Phase 2 if `prepare_source` succeeds), synchronizes `.drift/.drift_ignore`, digests payload templates & static files while shielding `.drift/`, triggers `post_render`, evaluates `.drift/render_lock.json` (`WRITE_CACHE` or `SKIP_IDENTICAL`), and folds all phase actions into a unified 1:1 stream.
 
 ### 5.1 The Bootstrapping Challenge
 A single monolithic compilation pass cannot render a package because of strict chicken-and-egg dependency constraints:
 1. **Dynamic Configuration**: Package configuration (`drift_package.toml`) may itself be a template compiled with workspace variables, or transformed via a dynamic Python hook (`drift_package.py`). We cannot inspect package settings (e.g. `enable_render`, custom engines, requirements) until this configuration is compiled.
-2. **Hook Execution Requirements**: The pre-flight `probe` hook and pre-processing `pre_source` hook must execute before dotfile payload files are scanned.
-3. **Dynamic Source Generation**: The `pre_source` hook frequently downloads, generates, or decrypts source files into `src/<pkg>/`. Discovering payload candidates before `pre_source` runs would miss dynamically generated files.
+2. **Hook Execution Requirements**: The pre-flight `probe` hook and pre-processing `prepare_source` hook must execute before dotfile payload files are scanned.
+3. **Dynamic Source Generation**: The `prepare_source` hook frequently downloads, generates, or decrypts source files, `.local.toml` overrides, or hook scripts into `src/<pkg>/`. Discovering payload candidates (or freezing Phase 1/2 outputs) before `prepare_source` runs would miss dynamically generated artifacts.
 
 ### 5.2 Phase 1: Package Configuration (`PackageConfigNode`)
-* **Scope**: Executed under global workspace environment scope.
-* **Staging Isolation**: Source candidates (`drift_package.toml`, `drift_package.local.toml`) compile into an intermediate staging directory (`render/<pkg>/.drift/render/package/`), avoiding collisions with the final config.
+* **Scope**: Executed under global workspace environment scope via [`compile_package_config_from_source_dir()`](../../src/drift/config/package_loader.py).
+* **Staging Isolation**: Source candidates (`drift_package.toml`, `drift_package.local.toml`, or their templates) compile into `render/<pkg>/.drift/render/package/`, avoiding collisions with the stitched output `.drift/drift_package.toml`.
+* **Dry-Run Ephemeral Baseline Isolation**: Because Phase 1 must materialize and parse intermediate TOML templates to construct the `PackageConfig` object needed by Phases 2 and 3, `compile_package_config_from_source_dir(..., dry_run=True)` copies any existing `render/<pkg>/.drift/` directory into a temporary directory, digests the Phase 1 DAG against that baseline (preserving accurate `SKIP_IDENTICAL` vs `WRITE_CONFIG` / `RENDER_ITEM` / `UPDATE_COPY` detection without mutating `render/`), and rebases all emitted `FileAction` and `rendered_paths` / `pruned_paths` entries back onto canonical `render/<pkg>/`.
 * **Digestion Sequence**:
-  1. Digested template dependencies are parsed as TOML and merged using `merge_toml()`.
+  1. Digested template/static dependencies are parsed as TOML and merged using `merge_toml()`.
   2. Dynamic Python hook (`drift_package.py`) is invoked via `apply_package_hook()`.
   3. Package variables are resolved and interpolated via `resolve_and_interpolate_package_config()`.
-  4. The final stitched configuration is written to `render/<pkg>/.drift/drift_package.toml`.
-  5. Obsolete config files in `.drift/` are pruned.
-  6. The `config_hashes` bucket in `.drift/render.lock` is updated.
+  4. The stitched TOML is compared against `render/<pkg>/.drift/drift_package.toml`, emitting `SKIP_IDENTICAL` if identical or writing the file and emitting `WRITE_CONFIG` otherwise.
+  5. Obsolete config files in `.drift/` and `.drift/render/` are pruned (`DELETE_ITEM`).
+  6. The `config_hashes` bucket in `.drift/render_lock.json` is updated (`context.save_lockfile()`).
   7. The validated `PackageConfig` model is instantiated.
 
-### 5.3 Phase 2: Lifecycle Hooks (`PackageHooksNode`)
-* **Scope**: Scoped strictly under `with pkg_config.package_envs():`.
-* **Compilation**: Translates scripts from `src/<pkg>/drift_hooks/` to `render/<pkg>/.drift/hooks/`.
-* **Permission Enforcement**: Configured lifecycle hooks are guaranteed POSIX `0o755` permissions across both `src/` and `render/` via [`ensure_configured_hook_permissions()`](../../src/drift/render/render_hooks.py).
-* **Pruning**: Obsolete hook scripts in `render/<pkg>/.drift/hooks/` are pruned.
-* **Lockfile**: Updates `hook_hashes` bucket in `.drift/render.lock`.
-* **Execution Gates**:
-  1. **Pre-flight Requirements**: Evaluates declarative host facts and runs the dynamic `probe` hook. If requirements fail, the package halts early and returns `SKIPPED`.
-  2. **`pre_source` Hook**: Executes to prepare or generate local source dotfiles.
+### 5.3 Phase 2: Lifecycle & Custom Hooks (`PackageHooksNode`) & In-DAG Permission Architecture
+* **Scope**: Scoped strictly under `with pkg_config.package_envs():` via [`render_hooks()`](../../src/drift/render/render_hooks.py).
+* **Compilation**: Translates scripts and templates from `src/<pkg>/drift_hooks/` (excluding `DEFAULT_JUNK_IGNORE_PATTERNS` junk) into `render/<pkg>/.drift/hooks/`.
+* **In-DAG Executable Permission Enforcement (`0o755` on POSIX)**:
+  Because [`own_hash`](#1-low-level-disk-hash-own_hash) hashes `st_mode & 0o777`, mutating hook permissions *after* DAG digestion would desynchronize disk modes from `RenderCache` and `render_lock.json` (causing false `SKIP_IDENTICAL` dry-runs and spurious cache misses on the next run). Drift instead enforces both source and destination permissions uniformly inside `Node.digest()` **immediately before `compute_merkle_node_hash()`**:
+  1. **Leaf Source Normalization (`executable_src_paths` on `IndependentFileNode.digest`)**: When `settings.ensure_hooks_executable_in_src` is `True`, `render_hooks()` populates `executable_src_paths` with resolved source hook/template paths (`cmd.resolve_source_match().path`). During post-order digestion (when `context.dry_run` is `False`), leaf `IndependentFileNode.digest()` applies `0o755` (`ensure_executable_mode`) right before hashing the source file on disk (`create_node_for_file` also bypasses `RenderCache` if a configured source hook lost `+x`). When `ensure_hooks_executable_in_src` is `False`, `executable_src_paths` is empty and `src/` files remain untouched.
+  2. **Output Destination Enforcement (`executable_dst_paths` on `StaticFileNode` / `EngineOutputFileNode.digest`)**: `render_hooks()` passes `executable_dsts = frozenset(cmd.render_path for cmd in hooks.internal_commands)` into both `build_phase2_hooks_dag()` (`ExpansionContext.executable_dst_paths`) and `DigestionContext.executable_dst_paths`:
+     * During `StaticFileNode.digest()` and `EngineOutputFileNode.digest()`, `_apply_executable_mode_if_configured()` sets `0o755` on configured destination hooks **immediately after writing/copying and before `compute_merkle_node_hash()`**, while unconfigured helper files in `drift_hooks/` preserve their original modes.
+     * During cache lookup (`create_node_for_file` for `RenderCache` and `check_and_apply_cache` for `RenderLockfile`), `check_missing_executable_mode()` checks whether a configured hook on disk lacks executable bits (`not (st_mode & 0o111)`). If missing (for example, when an existing `0o644` helper in `drift_hooks/` is newly added to `[hooks]`), caches force a miss so the node re-digests, plans `UPDATE_COPY` / `RENDER_ITEM` accurately in `--dry-run`, applies `0o755` in live mode, and persists the `0o755` Merkle hash.
+* **Pruning & Lockfile**: Obsolete hook scripts in `render/<pkg>/.drift/hooks/` are pruned (`DELETE_ITEM`), and `hook_hashes` in `.drift/render_lock.json` is updated.
+* **Execution Gates & Dynamic Refresh**:
+  1. **Pre-flight Requirements**: Evaluates declarative `[requirements]` and runs the `probe` hook. If unmet, `render_package()` halts early with `status="SKIPPED"`.
+  2. **`prepare_source` Hook & Phase 1/2 Re-Compilation**: Executes `prepare_source`. Whenever `prepare_source` runs (`status == "SUCCESS"`), `render_package()` invalidates `render_cache` under `render/<pkg>/`, re-runs Phase 1 (`compile_package_config_from_source_dir`) and Phase 2 (`render_hooks`), and folds their action streams via `merge_render_actions()` so newly generated configs or hooks take effect before Phase 3.
 
-### 5.4 Phase 3: Dotfile Payload (`PackagePayloadNode`)
-* **Candidate Discovery**: Discovers files and empty directories in `src/<pkg>/` post-`pre_source`, filtering out internal control plane files (`.drift/`, `drift_hooks/`, config files, and hidden dotfile files not using the canonical `dot-` prefix).
-* **Control Plane Ignore**: Copies root `.drift_ignore` into `render/<pkg>/.drift/.drift_ignore`.
-* **AST Expansion & Digestion**: Templates are compiled, static files are copied, and `.drift_keep` placeholders are touched in empty folders.
-* **Scoped Pruning**: Obsolete payload files are deleted via set subtraction (`existing_payload - active_payload`), **strictly shielding** the entire `.drift/` control plane.
-* **Post-Render Hook**: Fires `post_render` hook upon successful completion.
+### 5.4 Phase 3: Control-Plane `.drift_ignore` & Dotfile Payload (`PackagePayloadNode`)
+* **Control-Plane `.drift_ignore` Synchronization**: [`handle_driftignore_file()`](../../src/drift/render/render_package.py) synchronizes root `.drift_ignore` into `render/<pkg>/.drift/.drift_ignore`, comparing both content and POSIX permissions (`contents_differ` / `permissions_differ`) to emit `CREATE_COPY`, `UPDATE_COPY`, `DELETE_ITEM` (when removed from `src/`), or `SKIP_IDENTICAL`.
+* **Candidate Discovery**: Discovers files and empty directories in `src/<pkg>/` (or `source_directory` subfolder) with `ignore_junk_files=True`, filtering out control-plane items (`.drift/`, `drift_hooks/`, package config files/templates, `.drift_ignore`, and raw hidden files not using the `dot-` prefix).
+* **AST Expansion & Digestion**: Templates are compiled (`RENDER_ITEM`), static files are copied (`CREATE_COPY` / `UPDATE_COPY`), and `.drift_keep` placeholders are touched in empty folders (`ENSURE_DIR`).
+* **Scoped Pruning**: Obsolete payload files are deleted (`DELETE_ITEM`) while **strictly shielding** the entire `.drift/` control plane (`is_drift_internal_path`).
+* **Lockfile & Post-Render Hook**: Updates `payload_hashes` in `.drift/render_lock.json`, then triggers `post_render`.
 
 ---
 
@@ -327,7 +320,7 @@ def topological_sort_nodes(root_node: Node) -> List[Node]:
     def dfs(n: Node) -> None:
         nid = id(n)
         if visited.get(nid, 0) == 1:
-            raise ValueError(f"Cyclic dependency detected in render graph involving node: '{n.value}'")
+            raise CyclicDependencyError(f"Cyclic dependency detected in render graph involving node: '{n.value}'")
         if visited.get(nid, 0) == 2:
             return
         visited[nid] = 1
@@ -343,14 +336,14 @@ This guarantees that all input nodes, templates, environment JSON nodes, and eng
 
 ### 6.2 Digestion Flow & Cache Verification
 During `node.digest(context)`:
-1. **Cache Verification (`check_and_apply_cache`)**:
-   * If `context.force` is False, the lockfile checks whether the destination file exists on disk and whether its candidate Merkle hash matches the recorded bucket hash.
-   * If matched: disk I/O is skipped, the destination path is appended to `skipped_paths`, `SKIP_IDENTICAL` action is emitted, and the hash is added to `active_hashes`.
+1. **Cache & Executable Mode Verification (`check_and_apply_cache`)**:
+   * Returns `False` immediately if `context.force` is `True` or if `check_missing_executable_mode(target_path, context.executable_dst_paths)` detects a configured hook script missing POSIX executable bits (`0o111`).
+   * Otherwise checks `context.lockfile.check_lockfile_matches(...)` to verify the destination exists on disk and its candidate Merkle hash matches the recorded bucket hash.
+   * On hit: skips disk writes, attaches `subtree_hashes` (`collect_node_subtree_hashes(node)`), appends `target_path` to `skipped_paths`, emits `SKIP_IDENTICAL`, records the hash in `active_hashes`, and updates `RenderCache`.
 2. **Execution on Miss**:
-   * If cache misses or file is absent: the node executes its physical operation (compiling template, copying static file, or creating directory).
+   * Executes the physical operation when `context.dry_run` is `False` (compiling template, copying static file, or creating directory + `.drift_keep`), and applies `0o755` via `_apply_executable_mode_if_configured` if `dst_path` is in `context.executable_dst_paths`.
    * Emits the corresponding `FileAction` (`CREATE_COPY`, `UPDATE_COPY`, `RENDER_ITEM`, `WRITE_CONFIG`, `ENSURE_DIR`).
-   * Computes new disk hash and Merkle hash.
-   * Records path in `rendered_paths` and registers hash into `active_hashes` and in-memory `RenderCache`.
+   * Computes the post-permission disk `own_hash` and `merkle_hash` (attaching `subtree_hashes` for `EngineOutputFileNode`), appends `dst_path` to `rendered_paths`, and registers the hash in `active_hashes` and `RenderCache`.
 
 ---
 
@@ -358,12 +351,13 @@ During `node.digest(context)`:
 
 Drift uses a two-tier caching hierarchy to deliver fast incremental compilation:
 
-### 7.1 Tier 1: In-Memory Session Cache (`RenderCache`)
+### 7.1 Tier 1: In-Memory Session Cache (`RenderCache`) & `subtree_hashes`
 Defined in [`src/drift/render/render_cache.py`](../../src/drift/render/render_cache.py) and attached per-workspace to `WorkspaceConfig.render_cache`.
-* **Scope**: Persists across all package renders during a single Drift command invocation.
-* **Microsecond Stat Invalidation**: Stores nanosecond source file fingerprints (`source_mtime_ns`, `source_size`). If a source file is touched between multi-package render steps, the cache invalidates the entry in sub-microsecond time without requiring graph re-expansion.
+* **Scope**: Persists across phases and package renders during a single Drift command invocation.
+* **Microsecond Stat Invalidation**: Stores nanosecond source file fingerprints (`source_mtime_ns`, `source_size`). If a source file is modified (or `chmod`ded) between phases, `check_entry_valid()` invalidates the entry immediately.
+* **Subtree Hash Preservation (`NodeHashes.subtree_hashes`)**: When an `EngineOutputFileNode` compiles a chained engine input file (into `.drift/render/workspace/` or `.drift/render/package/`), `collect_node_subtree_hashes()` stores the child `input_node`'s active Merkle hashes inside the parent output's `NodeHashes.subtree_hashes`. When a later warm pass resolves the parent output directly to a `CachedNode` (skipping re-expansion of `input_node`), `CachedNode.digest()` replays `subtree_hashes` into `context.active_hashes` so the lockfile bucket retains every active dependency hash without churn.
 
-### 7.2 Tier 2: Persistent 3-Bucket Lockfile (`render_lock.json`)
+### 7.2 Tier 2: Persistent 3-Bucket Lockfile (`render_lock.json`) & `WRITE_CACHE` Tracking
 Defined in [`src/drift/render/render_lock.py`](../../src/drift/render/render_lock.py) and persisted to `render/<pkg>/.drift/render_lock.json`.
 
 ```json
@@ -385,19 +379,26 @@ Defined in [`src/drift/render/render_lock.py`](../../src/drift/render/render_loc
 
 #### 3-Bucket Isolation Invariant
 * **`RenderBucket.CONFIG` (`config_hashes`)**: Cryptographic proofs for Phase 1 configuration dependencies.
-* **`RenderBucket.HOOKS` (`hook_hashes`)**: Cryptographic proofs for Phase 2 lifecycle hook scripts.
+* **`RenderBucket.HOOKS` (`hook_hashes`)**: Cryptographic proofs for Phase 2 lifecycle & custom hook scripts.
 * **`RenderBucket.PAYLOAD` (`payload_hashes`)**: Cryptographic proofs for Phase 3 dotfile templates and static assets.
 
-Each phase atomically rewrites only its designated bucket upon completion:
+Each phase updates only its designated bucket on `context.lockfile` (copied onto `context.result.updated_lockfile`) and calls `context.save_lockfile()`, which writes `render/<pkg>/.drift/render_lock.json` sorted deterministically when `context.dry_run` is `False`:
 ```python
 context.lockfile.update_bucket_hashes(RenderBucket.PAYLOAD, context.active_hashes)
 context.save_lockfile()
 ```
 This guarantees self-pruning of stale hashes without cross-phase clobbering.
 
+#### End-to-End Lockfile `FileAction` Emission (`WRITE_CACHE` vs `SKIP_IDENTICAL`)
+Because `stage_repo` mirrors `render/<pkg>/` (including `.drift/render_lock.json`) 1:1 into `install/<pkg>/`, `render_package()` explicitly models the net lockfile transition across all 3 phases as a `FileAction`:
+1. **Baseline Snapshot**: Before Phase 1 runs, `_read_optional_lockfile_text(lock_path)` reads the existing `render/<pkg>/.drift/render_lock.json` text (or `None` on initial render).
+2. **Composite Lockfile Assembly**: After Phases 1–3 finish, `render_package()` constructs `final_lockfile` from the final `config_hashes`, `hook_hashes`, and `payload_hashes` reported by each phase's `DigestionResult.updated_lockfile`.
+3. **Dry-Run Unmaterialized Output Guard**: In `dry_run=True` mode, newly planned outputs in `phase1_final_res.rendered_paths`, `phase2_final_res.rendered_paths`, or `phase3_res.rendered_paths` are not written to disk (so their post-render disk hashes evaluate to `None` during simulation). `has_unmaterialized_dry_run_nodes` detects any non-existent rendered destination path so dry-run never falsely reports the lockfile as unchanged on a cold package.
+4. **Action Classification**: Emits `SKIP_IDENTICAL` when `initial_lock_text is not None`, `not has_unmaterialized_dry_run_nodes`, and `final_lockfile.to_json_text() == initial_lock_text`; otherwise emits `WRITE_CACHE` (`💾 [WRITE_CACHE]`) targeting `render/<pkg>/.drift/render_lock.json`.
+
 ---
 
-## 8. Declarative FileActions & Dry-Run Planning
+## 8. Declarative FileActions, Unified Phase Folding & Dry-Run Planning
 
 The Render DAG is completely decoupled from direct host output through [`FileAction`](../../src/drift/core/file_action.py).
 
@@ -405,75 +406,48 @@ The Render DAG is completely decoupled from direct host output through [`FileAct
 
 | Action Type | Prefix | Description |
 |---|---|---|
-| `CREATE_COPY` | `➕ [CREATE_COPY]` | Initial static copy |
-| `UPDATE_COPY` | `✏️ [UPDATE_COPY]` | Overwrite existing copy |
-| `RENDER_ITEM` | `🎨 [RENDER]` | Compile template |
-| `WRITE_CONFIG` | `⚙️ [WRITE_CONFIG]` | Write package config |
-| `ENSURE_DIR` | `📁 [ENSURE_DIR]` | Ensure directory (with `.drift_keep`) |
-| `DELETE_ITEM` | `🗑️ [DELETE_ITEM]` | Prune obsolete item |
-| `SKIP_IDENTICAL` | `⏭️ [SKIP_IDENTICAL]` | Skip identical (cache hit) |
+| `CREATE_COPY` | `➕ [CREATE_COPY]` | Initial static copy (payload, hooks, config inputs, `.drift_ignore`) |
+| `UPDATE_COPY` | `✏️ [UPDATE_COPY]` | Overwrite existing static copy (content or mode change) |
+| `RENDER_ITEM` | `🎨 [RENDER]` | Compile template via render engine |
+| `WRITE_CONFIG` | `⚙️ [WRITE_CONFIG]` | Write stitched `.drift/drift_package.toml` |
+| `WRITE_CACHE` | `💾 [WRITE_CACHE]` | Write or update `.drift/render_lock.json` |
+| `ENSURE_DIR` | `📁 [ENSURE_DIR]` | Ensure empty directory (with `.drift_keep`) |
+| `DELETE_ITEM` | `🗑️ [DELETE_ITEM]` | Prune obsolete payload or `.drift/` control-plane item |
+| `SKIP_IDENTICAL` | `⏭️ [SKIP_IDENTICAL]` | Skip identical artifact or lockfile (cache hit) |
 
-### 8.2 Dry-Run Simulation (`--dry-run`)
-When `drift render --dry-run` is invoked:
-1. `context.dry_run = True` is propagated through `DigestionContext`.
-2. DAG construction, path translation, collision detection, and topological sorting execute normally.
-3. Node digestion evaluates what *would* happen, appends the planned `FileAction`s to `context.result.actions`, and logs them via `format_action_line()`.
-4. Disk write operations (`mkdir`, `copy2`, `render_template_to_file`, `unlink`, `save_to_dir`) are completely suppressed.
-5. `PackageRenderResult.actions` provides an exact preview of planned changes.
+### 8.2 Unified 3-Phase Action Folding (`merge_render_actions`)
+`render_package()` folds `(phase1_actions, phase2_actions, driftignore_actions, phase3_res.actions, (lock_action,))` through `merge_render_actions()` by `dst_path` while preserving deterministic execution order:
+* **Mutating + `SKIP_IDENTICAL` $\to$ Mutating**: If a pre-`prepare_source` pass creates/updates an item and the post-`prepare_source` refresh sees `SKIP_IDENTICAL`, the mutating action is preserved.
+* **`CREATE_COPY` + `UPDATE_COPY` $\to$ `CREATE_COPY`**: If a brand-new file is created and updated again within the same render run (e.g. modified by `prepare_source`), its net transition remains `CREATE_COPY`.
+* **Status Derivation**: `PackageRenderResult.status` resolves to `"UP_TO_DATE"` when `actions` is non-empty and contains zero mutating actions (`is_mutating_action`), or `"SUCCESS"` when any file or control-plane artifact changed. This gives `drift render -n` and `drift plan` 1:1 visibility with `drift stage -n` across payload files, `.drift/drift_package.toml`, `.drift/hooks/*`, `.drift/.drift_ignore`, and `.drift/render_lock.json`.
 
-### 8.3 Functional Metrics Derivation
-`PackageRenderResult` derives high-level metrics cleanly using functional filter-map pipelines over `actions`:
-```python
-rendered_files = [
-    to_relative_posix(a.dst_path, render_pkg_dir)
-    for a in ctx.result.actions
-    if a.action_type == FileActionType.RENDER_ITEM and a.dst_path is not None
-]
+### 8.3 Dry-Run Simulation (`--dry-run`)
+When `drift render --dry-run` (or `drift plan`) is invoked:
+1. Phase 1 (`compile_package_config_from_source_dir(..., dry_run=True)`) compiles config templates inside an ephemeral directory pre-seeded from `render/<pkg>/.drift/` and rebases actions back to `render/<pkg>/`.
+2. `context.dry_run = True` is propagated through Phase 2 and Phase 3 `DigestionContext`s (and `handle_driftignore_file`).
+3. DAG construction, `executable_src_paths` / `executable_dst_paths` permission-miss detection, path translation, collision detection, and topological sorting execute normally without touching `src/` or `render/`.
+4. Node digestion, `.drift_ignore` inspection, and `final_lockfile` comparison record exact planned `FileAction`s (including `WRITE_CONFIG`, hook `CREATE_COPY`/`UPDATE_COPY`/`RENDER_ITEM`, and `WRITE_CACHE`).
 
-copied_files = [
-    to_relative_posix(a.dst_path, render_pkg_dir)
-    for a in ctx.result.actions
-    if a.action_type in (FileActionType.CREATE_COPY, FileActionType.UPDATE_COPY)
-    and a.dst_path is not None
-    and not is_drift_internal_path(a.dst_path, render_pkg_dir)
-]
-```
+### 8.4 Functional Metrics Derivation
+`PackageRenderResult` derives payload-only summary lists (`rendered_files` and `copied_static_files`) by filtering out `.drift/` control-plane paths (`not is_drift_internal_path(a.dst_path, render_pkg_dir)`) before projecting `RENDER_ITEM` and `(CREATE_COPY, UPDATE_COPY)` actions via `to_relative_posix`.
 
 ---
 
 ## 9. Architecture & Call Chain Summary
 
-```
-[ CLI: drift render / drift apply ]
-                 │
-                 ▼
-[`render_package.py`: run_primitive_2_render_packages()]
-                 │
-        ┌────────┴──────────────────────────┐
-        ▼                                   ▼
- [Single Package: render_package()]   [Shared RenderCache]
-        │
-        ├─► Phase 1: load_package_config_from_source_dir()
-        │     ├─ build PackageConfigNode & expand UnknownPathNodes
-        │     ├─ digest_render_dag() -> merge TOMLs, run Python hooks, stitch envs
-        │     └─ update lockfile bucket: config_hashes
-        │
-        ├─► Phase 2: render_hooks()
-        │     ├─ build PackageHooksNode & expand drift_hooks/
-        │     ├─ digest_render_dag() -> compile hooks, prune obsolete hooks
-        │     ├─ ensure_configured_hook_permissions() (chmod 0o755)
-        │     ├─ evaluate_requirements() -> run dynamic probe hook
-        │     └─ trigger_pre_source_hook()
-        │
-        └─► Phase 3: render_package_files()
-              ├─ discover candidates post-pre_source
-              ├─ build PackagePayloadNode & expand payload AST
-              ├─ digest_render_dag() -> compile templates, copy static, ensure dirs
-              ├─ prune_obsolete_payload_files() (shielding .drift/)
-              ├─ update lockfile bucket: payload_hashes
-              ├─ trigger_post_render_hook()
-              └─ return PackageRenderResult(actions, rendered_files, copied_files)
-```
+* **CLI Entry (`drift render` / `drift deploy`)** $\to$ `render_repo.py: run_primitive_2_render_packages()`
+  * Iterates active packages with shared `RenderCache` $\to$ `render_package.py: render_package()`
+    1. **Lockfile Baseline & Phase 1 (`compile_package_config_from_source_dir`)**:
+       * Captures `initial_lock_text` from `render/<pkg>/.drift/render_lock.json`
+       * Builds `PackageConfigNode` & expands `UnknownPathNode`s (using a pre-seeded ephemeral `.drift/` directory and rebasing actions when `dry_run=True`)
+       * `digest_render_dag()` $\to$ merges TOMLs, runs `drift_package.py`, stitches envs, writes `.drift/drift_package.toml` (`WRITE_CONFIG` / `SKIP_IDENTICAL`), updates `config_hashes`
+    2. **Phase 2 (`render_hooks` & `evaluate_requirements`)**:
+       * `build_phase2_hooks_dag(..., executable_src_paths=..., executable_dst_paths=...)` & `digest_render_dag()` compile `drift_hooks/` into `.drift/hooks/` (applying `0o755` inside `IndependentFileNode.digest` when `settings.ensure_hooks_executable_in_src=True` and inside `StaticFileNode`/`EngineOutputFileNode.digest` via `executable_dst_paths` right before Merkle hashing, pruning obsolete hooks, updating `hook_hashes`)
+       * `evaluate_requirements()` checks declarative host facts & runs `probe` hook (returns `SKIPPED` if unmet)
+    3. **Pre-Flight `prepare_source`, Phase 3 (`_execute_phase3_payload`) & Unified Action Merge**:
+       * Runs `_trigger_prepare_source_with_notice()` (and invalidates `render_cache` + re-runs Phase 1 and Phase 2 when `prepare_source` succeeds)
+       * Synchronizes `.drift_ignore` into `.drift/.drift_ignore` (`handle_driftignore_file`) and builds/digests `PackagePayloadNode` (shielding `.drift/`), updating `payload_hashes`
+       * Runs `trigger_post_render()`, compares `final_lockfile` against `initial_lock_text` to emit `WRITE_CACHE` or `SKIP_IDENTICAL`, and folds all phase actions via `merge_render_actions()` into `PackageRenderResult`
 
 ---
 
@@ -481,13 +455,13 @@ copied_files = [
 
 | Subsystem | Module Path | Primary Types & Functions |
 | :--- | :--- | :--- |
-| **AST Nodes** | [`render_dag.py`](../../src/drift/render/render_dag.py) | `Node`, `PathNode`, `FileNode`, `EngineOutputFileNode`, `Package*Node` |
-| **AST Expansion** | [`render_expansion.py`](../../src/drift/render/render_expansion.py) | `ExpansionContext`, `expand_node_dependencies`, `translate_path` |
-| **Digestion & Pruning** | [`render_digester.py`](../../src/drift/render/render_digester.py) | `topological_sort_nodes`, `digest_render_dag`, `prune_obsolete_payload_files` |
+| **AST Nodes** | [`render_dag.py`](../../src/drift/render/render_dag.py) | `Node`, `PathNode`, `EngineOutputFileNode`, `Package*Node`, `ensure_executable_mode` |
+| **AST Expansion** | [`render_expansion.py`](../../src/drift/render/render_expansion.py) | `ExpansionContext`, `build_package_dag`, `expand_node_dependencies`, `translate_path` |
+| **Digestion & Pruning** | [`render_digester.py`](../../src/drift/render/render_digester.py) | `DigestionContext`, `DigestionResult` (`.rebase()`), `check_and_apply_cache`, `digest_render_dag`, `prune_obsolete_*` |
 | **Merkle Hashes** | [`render_hasher.py`](../../src/drift/render/render_hasher.py) | `compute_node_own_hash`, `compute_merkle_node_hash`, `hash_file_disk` |
 | **Persistent Lockfile** | [`render_lock.py`](../../src/drift/render/render_lock.py) | `RenderLockfile`, `RenderBucket` |
 | **Process Cache** | [`render_cache.py`](../../src/drift/render/render_cache.py) | `RenderCache`, `NodeHashes`, `CachedFileEntry` |
-| **Pipeline Orchestrator** | [`render_package.py`](../../src/drift/render/render_package.py) | `run_primitive_2_render_packages`, `render_package`, `build_phase3_payload_dag` |
-| **Phase 2 Hooks** | [`render_hooks.py`](../../src/drift/render/render_hooks.py) | `render_hooks`, `build_phase2_hooks_dag`, `ensure_configured_hook_permissions` |
-| **Phase 1 Config** | [`package_loader.py`](../../src/drift/config/package_loader.py) | `load_package_config_from_source_dir`, `_execute_load_package_config_dag` |
+| **Pipeline Orchestrator** | [`render_package.py`](../../src/drift/render/render_package.py) | `render_package`, `build_phase3_payload_dag`, `handle_driftignore_file`, `merge_render_actions` |
+| **Phase 2 Hooks** | [`render_hooks.py`](../../src/drift/render/render_hooks.py) | `render_hooks`, `build_phase2_hooks_dag` |
+| **Phase 1 Config** | [`package_loader.py`](../../src/drift/config/package_loader.py) | `compile_package_config_from_source_dir`, `load_package_config_from_source_dir` |
 | **Action Primitives** | [`file_action.py`](../../src/drift/core/file_action.py) | `FileAction`, `FileActionType`, `format_action_line`, `format_action_summary` |

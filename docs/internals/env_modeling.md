@@ -30,7 +30,7 @@ Layer 1: Pure Data Containers & Zero-Dependency Probes
       - SYSTEM_FACTS: In-memory process facts cache
       - EnvConfig: Quad-table container (override, secrets, default, fallback)
       - EnvImpact: Two-phase impact representation (overrides, defaults, secret_keys)
-      - EnvResolve: Cumulative resolution container (current, effective, impact)
+      - EnvResolve: Cumulative resolution container (current, effective, all_facts)
 ```
 
 ### 2.1 Host Facts Detection & Encapsulation ([`src/drift/utils/host_facts.py`](../../src/drift/utils/host_facts.py))
@@ -65,11 +65,12 @@ Models the exact mutation boundary that a configuration layer applies to the pro
 * `declared_keys: Set[str]`: The closed union of keys explicitly declared across overrides and defaults.
 
 #### `EnvResolve` (Resolution Pipeline Container)
-Constructed by [`resolve_env_configs()`](../../src/drift/utils/env_utils.py):
+Constructed by [`resolve_env_configs()`](../../src/drift/utils/env_utils.py) / `EnvResolve.create(...)`:
 * `current: EnvConfig`: Environment tables resolved locally for the current layer.
 * `effective: EnvConfig`: Cumulative merged tables inherited from parent layers.
-* `impact: EnvImpact`: The compiled two-phase impact ready for activation or inspection (automatically built from `effective` and `all_facts`).
-* `build_impact(all_facts=None) -> EnvImpact`: Method on `EnvResolve` compiling `effective` tables and authoritative facts into an `EnvImpact`.
+* `all_facts: Mapping[str, str]`: Immutable `MappingProxyType` of Tier 2 system + package facts included in equality comparisons.
+* `impact: EnvImpact`: `@cached_property` lazily compiling the two-phase impact from `effective` and `all_facts`.
+* `build_impact(all_facts=None) -> EnvImpact`: Pure helper method compiling `effective` tables and explicit `all_facts` into an `EnvImpact`.
 
 ---
 
@@ -82,12 +83,12 @@ Drift enforces a 6-tier precedence hierarchy. Within each tier, **Package** conf
 | **Tier 1** | **Override** | `[env.override]` (Package > Workspace) | Yes (`overwrite=True`) | Can reference Tiers 2–6 |
 | **Tier 2** | **Facts** | Package Facts > System Facts (`SYSTEM_FACTS`) | Yes (during resolution) | Protected; cannot be overridden by ambient env |
 | **Tier 3** | **Ambient Context** | Host `os.environ` & CLI flags | Existing process state | Read-only during resolution |
-| **Tier 4** | **Secrets** | `[env.secrets]` (Package > Workspace) > `[secrets]` / `secrets.env` | No (`overwrite=False`) | Can reference Tiers 5–6 |
-| **Tier 5** | **Default** | `[env.default]` (Package > Workspace) | No (`overwrite=False`) | Can reference Tier 6 |
-| **Tier 6** | **Fallback** | `[env.fallback]` (Package > Workspace) | No (`overwrite=False`) | Leaf fallback values |
+| **Tier 4** | **Secrets** | `[env.secrets]` (Package > Workspace) > `[secrets]` / `secrets.env` | No (`overwrite=False`) | Can reference Tiers 2–3 + lower-layer secrets |
+| **Tier 5** | **Default** | `[env.default]` (Package > Workspace) | No (`overwrite=False`) | Can reference Tiers 2–4 & Tier 6 |
+| **Tier 6** | **Fallback** | `[env.fallback]` (Package > Workspace) | No (`overwrite=False`) | Can reference Tiers 2–4 |
 
 ### Topological Reference Resolution (Kahn's Algorithm)
-Variables within and across tiers can dynamically reference other variables using `${VAR}` syntax.
+Variables within and across tiers can dynamically reference other variables using `${VAR}` syntax. In [`resolve_env_configs()`](../../src/drift/utils/env_utils.py), sub-tables evaluate in dependency order: **Tier 4 (`secrets`) $\rightarrow$ Tier 6 (`fallback`) $\rightarrow$ Tier 5 (`default`) $\rightarrow$ Tier 1 (`override`)**.
 * [`topological_sort_env()`](../../src/drift/utils/env_utils.py) builds a directed acyclic graph (DAG) of inter-variable dependencies using internal helper `_extract_var_refs`.
 * Detects cycles and self-references upfront, raising a structured [`ConfigError`](../../src/drift/core/exceptions.py).
 * Resolves values sequentially along topological order, allowing earlier-tier variables to reference later-tier fallbacks, secrets, and ambient host variables.
@@ -99,7 +100,7 @@ Variables within and across tiers can dynamically reference other variables usin
 A fundamental invariant of Drift is the strict separation between **Merkle DAG Incremental Cache Hashing** and **Runtime Process / Template Interpolation**:
 
 ### 4.1 Restricted Environment (`impact.restricted_env()`)
-* **Purpose**: Incremental build hashing in Phase 1 & Phase 2 Render DAGs ([`ExpansionContext.env_node`](../../src/drift/render/render_dag.py)).
+* **Purpose**: Incremental build hashing across Phase 1, Phase 2, and Phase 3 Render DAGs ([`ExpansionContext.env_node`](../../src/drift/render/render_expansion.py)).
 * **Behavior**: Derives a dictionary strictly restricted to `impact.declared_keys`.
 * **Rationale**: If cache hashing inspected the full `os.environ`, volatile shell variables (such as `SHLVL`, `_`, `SSH_AUTH_SOCK`, `XDG_SESSION_ID`, or terminal window titles) would invalidate the render cache on every command invocation. By restricting hashing strictly to declared keys (plus ambient overrides for declared keys), the Merkle tree remains completely stable across terminal sessions.
 
@@ -127,27 +128,26 @@ The lifecycle spans 6 operational phases:
 5. **Workspace Interpolation**: Calls [`interpolate_config_dict()`](../../src/drift/utils/env_utils.py) using `resolved_env.impact.full_env()`.
 
 ### Phase 3: Package Configuration Resolution
-1. **Fact Gathering**: [`PackageConfig.get_drift_package_facts()`](../../src/drift/config/package_config.py) resolves package facts (`drift_package_name`, `drift_package_source_dir`, `drift_package_render_dir`, `drift_package_install_dir`, `drift_package_target_dir`, `drift_package_install_method`).
-2. **Dynamic Package Hook**: [`apply_package_hook()`](../../src/drift/hooks/package_config_hook.py) executes `configure_package(context)`.
+1. **Fact Gathering**: [`WorkspaceConfig.get_drift_package_facts()`](../../src/drift/config/workspace_config.py) resolves initial package facts (`drift_package_name`, `drift_package_source_dir`, `drift_package_src_dir`, `drift_package_render_dir`, `drift_package_install_dir`, `drift_package_target_dir`, `drift_package_install_method`), and `PackageConfig._build_drift_package_facts()` refines `drift_package_target_dir` and `drift_package_install_method` after `[package]` is parsed.
+2. **Dynamic Package Hook**: [`apply_package_hook()`](../../src/drift/hooks/package_config_hook.py) executes `configure_package(context)` in clean-room memory (`os.environ` remains untouched; Phase 1 template rendering scopes `env_impact` strictly inside `EngineOutputFileNode.digest()`).
 3. **Package Env Resolution**: [`resolve_env_configs()`](../../src/drift/utils/env_utils.py) evaluates package tables against workspace effective tables and `all_facts = {**get_cached_system_facts(), **package_facts}`.
 4. **Package Interpolation**: Calls [`interpolate_config_dict()`](../../src/drift/utils/env_utils.py) using `resolved_env.impact.full_env()`.
 5. **Package Model Instantiation**: Builds [`PackageConfig`](../../src/drift/config/package_config.py) containing `env_resolve`.
 
 ### Phase 4: Requirements & Probe Evaluation
-1. **Scoped Evaluation**: [`PackageConfig.evaluate_requirements()`](../../src/drift/config/package_config.py) runs inside `with pkg_config.package_envs():`.
-2. **Declarative Validation**: [`check_requirements()`](../../src/drift/config/package_requirements.py) checks `os.environ` directly for required operating systems, architectures, hostnames, users, or IP addresses.
-3. **Probe Execution**: Dynamic probe hook executes within the activated environment scope.
+1. **Declarative Host Gate (`[package.requirements]`)**: [`PackageConfig.evaluate_requirements()`](../../src/drift/config/package_config.py) invokes [`check_requirements()`](../../src/drift/config/package_requirements.py) directly against genuine cached `SystemFacts` (`os`, `arch`, `distro`, `ip`) and the unmutated host startup `os.environ` (`binary` in startup `$PATH` and non-empty `env` variables) — isolated from both ambient fact spoofing and `[env.*]` self-satisfaction.
+2. **Scoped Probe Execution**: When declarative checks pass and a `probe` hook is configured, `trigger_probe()` executes within the 6-tier `package_envs()` scope. Unmet packages return `status == "SKIPPED"`, clean up any newly created `render/<pkg>/` stub, and are excluded from downstream staging and deployment (raising `MissingDependencyError` if required by another active package).
 
 ### Phase 5: Render Pipeline & Merkle DAG Hashing
 1. **DAG Expansion & Hashing**: [`render_dag.py`](../../src/drift/render/render_dag.py) computes `ExpansionContext.env_node` hash from `pkg_config.env_resolve.impact.restricted_env()`.
-2. **Template Expansion**: Template engines (built-in [`python_envsubst()`](../../src/drift/utils/env_utils.py), Jinja2, Mustache, Tera) evaluate templates inside `with pkg_config.package_envs():`.
+2. **Template Expansion**: Template engines (built-in [`python_envsubst()`](../../src/drift/utils/env_utils.py) and custom engines such as Jinja2 or Mustache) evaluate templates inside `with pkg_config.package_envs():`.
 
 ### Phase 6: Stage, Install & Lifecycle Hooks
-1. **Pipeline Execution**: Package installations, updates, and uninstalls execute inside [`PackageInstallContext.package_envs()`](../../src/drift/models/install_models.py).
+1. **Hook Execution Scoping**: [`execute_hook_spec()`](../../src/drift/hooks/lifecycle_hooks.py) and [`execute_source_hook_spec()`](../../src/drift/hooks/lifecycle_hooks.py) activate [`PackageContext.package_envs()`](../../src/drift/config/package_context.py) internally whenever `HookExecFlags.load_envs` is `True`.
 2. **Two-Phase Scoping**:
    * Phase 1: Defaults applied conditionally (`overwrite=False`).
    * Phase 2: Overrides applied unconditionally (`overwrite=True`).
-3. **Lifecycle Hook Injections**: Hook events wrap child processes in `with env_scope(env_injections, overwrite=True):` to provide transient metadata (`drift_hook_name`, `drift_hook_event`, `drift_hook_status`).
+3. **Lifecycle Hook Injections**: Hook execution wraps child processes in `with env_scope(env_injections, overwrite=True):` to provide runtime metadata (`drift_hook="1"`, `drift_non_interactive="1"`, `drift_hook_name`, `drift_hook_tier`) plus non-interactive tool flags filtered against `spec.ctx.override_env_keys`.
 4. **Complete Rollback**: Context managers pop newly introduced variables and restore modified variables to their exact pre-scope values.
 
 ---
@@ -157,7 +157,7 @@ The lifecycle spans 6 operational phases:
 * **Process State Purity**: Probing system facts never alters `os.environ`.
 * **Zero Ambient Leakage in Tests**: Test runs execute with pristine dots-only stdout (`python3 -m unittest discover -s tests`).
 * **Authoritative Package Precedence**: Within Tier 2, package facts (`drift_package_*`) take precedence over system facts (`drift_*`).
-* **Cache Immunity**: Terminal session variables cannot invalidate the Phase 1 / Phase 2 render cache because DAG hashing binds strictly to `restricted_env()`.
+* **Cache Immunity**: Terminal session variables cannot invalidate the Phase 1 / Phase 2 / Phase 3 render cache because DAG hashing binds strictly to `restricted_env()`.
 * **No Legacy Compatibility Burden**: Outdated functions, compatibility shims, and transitional arguments (`inject_system_facts`, `INITIAL_ENV`, `DRIFT_SYSTEM_FACT_KEYS`, `effective_dict`, `extra_facts`, `build_effective_env_dict`) have been deleted.
 
 ---

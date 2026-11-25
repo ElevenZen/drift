@@ -5,6 +5,7 @@ This document provides a critical architectural review of Drift's current state 
 For the complete history of completed engineering milestones and feature implementations, see **[`docs/changes.md`](changes.md)**.
 
 * **Engineering Changelog & Completed Milestones**: [`docs/changes.md`](changes.md)
+* **Engineering Tech Debt & Post-Release Cleanups**: [`docs/tech_debt.md`](tech_debt.md)
 * **Architecture & Subsystem Index**: [`docs/architecture.md`](architecture.md)
 * **User Feature Guide**: [`docs/features.md`](features.md)
 
@@ -45,8 +46,8 @@ While [`README.md`](../README.md) (Five-Minute Tour & Pi Agent guide), [`docs/fe
 **3. Subprocess coupling to the `git` CLI (`render/.git` and `install/.git`).**
 Although patch parsing and 2-step `diff3` application in `adopt_patch.py` have been migrated to pure Python, Drift's state repositories still shell out directly to `git` (`status --porcelain`, `diff`, `add`, `commit`, `checkout`, `clean`) via scattered `subprocess.run` calls. Centralizing these into a **`GitRepo` abstraction class** will reduce subprocess overhead, standardize Git error translation, and simplify unit-test mocking.
 
-**4. Hook ergonomics & repetitive per-package triggers.**
-Currently, `[hooks]` entries that pass arguments or run one-liner commands require either authoring a wrapper script in `drift_hooks/` or invoking `sh -c '...'`, and shared post-deployment actions (such as `fc-cache -fv` or `systemctl --user daemon-reload`) must be duplicated across individual packages. Supporting **`shlex`-tokenized Command Hooks with arguments** and **Pacman-style Passive File Triggers** will eliminate this boilerplate.
+**4. Repetitive per-package post-deployment triggers.**
+While unified co-located `[hooks]` / `[hooks.<name>]` / `[hooks.custom]` tables with `shlex`-tokenized command hooks, arguments, and `$PATH` system binaries have eliminated wrapper-script boilerplate, shared post-deployment actions across multiple packages (such as `fc-cache -fv` or `systemctl --user daemon-reload`) must still be declared per package. Supporting **Pacman-style Passive File Triggers** will allow these actions to run once in a consolidated batch per deployment transaction.
 
 **5. Lifecycle timing asymmetry between `symlink` and `copy` delivery modes.**
 In `symlink` mode, live host paths point directly into `install/<pkg>/`. As a result, `drift stage` (`render/ → install/`) immediately updates the live file contents seen by the host *before* `drift apply` runs `pre_update` hooks, and in-place host edits immediately dirty the `install/` Git working tree without `reverse-sync`. In `copy` mode, host files only change during `drift apply` (between `pre_update` and `post_update`) and require `reverse-sync` to capture host drift. Hook authors must be aware of this semantic difference when writing `pre_update` scripts.
@@ -71,8 +72,8 @@ The roadmap is prioritized into four execution tiers based on **architectural RO
 ### 🚀 Tier A: High Value & Ergonomic Wins
 * **Package Dependency Declaration & Topological Install Ordering** [Completed]: Explicit `dependencies` in `drift_package.toml` with required/optional semantics, topological install ordering, and pre-flight validation.
 * **Audit `check=False` & Error Stacking** [Completed]: Eliminates error masking and redundant multi-line error boxes.
-* **`drift enable` & `drift disable` CLI Commands** [Completed]: Format-preserving `[packages.enable]` toggling (`--local`, `--dry-run`, `--all`) paired with `drift deploy --gc` and `--adhoc`.
-* **Command Hooks & Arguments (`shlex`)**: Inline commands and arguments in `[hooks]` without creating wrapper scripts.
+* **`drift enable` & `drift disable` CLI Commands** [Completed]: Format-preserving `[packages.enable]` toggling (`--local`, `--dry-run`) paired with `drift deploy --gc` and `--adhoc`.
+* **Command Hooks & Arguments (`shlex`)** [Completed]: Unified co-located `[hooks]` / `[hooks.<name>]` / `[hooks.custom.<name>]` / `[hooks.windows]` tables with `shlex`-tokenized `INTERNAL_SCRIPT`, `EXTERNAL_SCRIPT`, and `SYSTEM_BINARY` commands, multi-command lists, and per-hook policy fields.
 * **Sample Workspace Repository (`samples/`)**: Real-world reference packages (shell, multi-machine networking, `mise`/`nix` configs).
 * **Native Package Distributions (PyPI, AUR, Homebrew, Nixpkgs)**: Standard package manager availability for release v1.0.
 * **Globbing in `packages.enable`**: Wildcard pattern matching (`desktop_* = false`, `server_* = true`) across machine classes.
@@ -93,7 +94,7 @@ The roadmap is prioritized into four execution tiers based on **architectural RO
 * **Reorder Render Before Reverse-Sync** [Completed]: Resolves converged template updates directly in git history and pre-plans installation before staging.
 * **`drift revert`**: Fast undo of last deployment commit in the install repository.
 * **Binary Deployment Strategy (drift + mise)**: Alternative binary management scheme with mise / pkgit / nix home-manager.
-* **Compilation Package Pattern**: Source subfolder builds via `pre_source` hooks.
+* **Compilation Package Pattern**: Source subfolder builds via `prepare_source` hooks.
 * **Structured Hook Protocol**: Rich JSON output protocol over fd/file beyond integer exit codes.
 * **Windows File-Lock Probing**: File accessibility probing for Windows service updates.
 
@@ -123,7 +124,6 @@ The roadmap is prioritized into four execution tiers based on **architectural RO
 
 ### Category 3: Config & Rendering Enhancements
 
-- [ ] **Command hooks and hooks with arguments (`shlex`).** Use `shlex` to parse hook values in `[hooks]`. When the first token contains `/` (or resolves to a package hook script), treat it as a file path (with arguments); otherwise treat it as an executable command in `$PATH` with argument passing.
 - [ ] **Globbing in `packages.enable` match.** Support glob patterns in workspace config package enablement (e.g., `desktop_* = false`, `server_* = true`).
 - [ ] **Passive File Triggers & Post-Deployment Hook Aggregation (Pacman-style Triggers).** Allow packages to declare passive triggers that observe target directory paths rather than requiring explicit per-package invocation. When any deployed package writes, modifies, or deletes files within a watched directory (e.g. `~/.local/share/fonts/`, `~/.config/fish/completions/`, or a plugin directory):
   - The trigger is automatically queued and activated for that deployment transaction.
@@ -171,7 +171,7 @@ The roadmap is prioritized into four execution tiers based on **architectural RO
   - **Mustache**: Automatically registers `config/partials/` so templates can use `{{> header}}` or `{{> systemd/service}}` with automatic indentation preservation.
   - **Jinja2**: Adds `config/partials/` to the template loader search path for `{% include "header.j2" %}` and macro libraries `{% from "macros.j2" import service_unit %}`.
   - **Envsubst / Shell**: Exposes `$drift_partials_dir` so hook scripts and wrappers can easily `source "$drift_partials_dir/common.sh"`.
-- [ ] **Compilation package pattern.** Use package `[env.override]` / `[env.fallback]` to declare build flags (instead of scattering them across CLI `./configure` or `cmake -D...` invocations), render them into a `pre_source` hook that checks for existing build artifacts and compiles on-demand. Build artifacts output to a source subfolder, which the deploy pipeline installs to the target directory (e.g., `/opt` or `~/.local`).
+- [ ] **Compilation package pattern.** Use package `[env.override]` / `[env.fallback]` to declare build flags (instead of scattering them across CLI `./configure` or `cmake -D...` invocations), render them into a `prepare_source` hook that checks for existing build artifacts and compiles on-demand. Build artifacts output to a source subfolder, which the deploy pipeline installs to the target directory (e.g., `/opt` or `~/.local`).
 
 ### Category 4: Architecture & Performance
 

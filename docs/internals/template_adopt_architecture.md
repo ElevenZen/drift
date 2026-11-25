@@ -19,7 +19,7 @@ Following Drift's architectural principles—**Separation of Gathering & Manipul
 | **Layer 0 (Models)** | [`models/adopt_models.py`](../../src/drift/models/adopt_models.py) | Immutable domain models: `TokenKind`, `TokenizedLine`, `SkeletonMatch`, `DiffRelation`, `DiffUnitType`, `DiffUnit`, `CleanPatchHunk`, `ConflictCluster`, `TwoStepDerenderPlan`, `AdoptPatch`, and `PackageAdoptPlan`. |
 | **Layer 1a-1** | [`adopt/adopt_fission.py`](../../src/drift/adopt/adopt_fission.py) | Word-level tokenization (`tokenize_line`), space-bridge coalescing, slot-normalized skeleton similarity (`compute_skeleton_match`), transpose-based uniqueness filtering (`_filter_unique_skeleton_matrix`), 2D DP matching (`find_monotonic_line_matches`), second-pass sentinel fission (`fission_diff_units`), and $1 \leftrightarrow 1 \leftrightarrow 1$ token calculus (`try_derender_single_line`, `refine_single_line_units`). |
 | **Layer 1a-2** | [`adopt/adopt_derender.py`](../../src/drift/adopt/adopt_derender.py) | `RH_DELETE` boundary splitting (`split_rh_deletes_at_tr_boundaries`), $R$-axis `bisect` orthogonal classification (`_classify_orthogonal_units`), positive/zero-length envelope closure (`_resolve_derender_spans`), `build_two_step_derender_plan`, `build_display_unified_diff`, and `generate_derendered_patch`. |
-| **Layer 1b** | [`adopt/adopt_patch.py`](../../src/drift/adopt/adopt_patch.py) | Unified diff extraction (`generate_install_git_patch`, `generate_retargeted_patch`), pure-Python hunk parsing (`parse_unified_patch_hunks`), conflict probing (`check_patch_conflicts`), and pure-Python Two-Step Patching (`apply_source_patch`, `splice_conflict_clusters_diff3`). |
+| **Layer 1b** | [`adopt/adopt_patch.py`](../../src/drift/adopt/adopt_patch.py) | Unified diff extraction (`generate_install_git_patch`, `generate_source_to_install_patch`), pure-Python hunk parsing (`parse_unified_patch_hunks`), conflict probing (`check_patch_conflicts`), and pure-Python Two-Step Patching (`apply_source_patch`, `splice_conflict_clusters_diff3`). |
 | **Layer 1c** | [`adopt/adopt_plan.py`](../../src/drift/adopt/adopt_plan.py) | Drift discovery (`get_drifted_packages`), `.drift_keep` normalization, convergence partitioning, and `plan_package_adopt` (populating `PackageAdoptPlan.mod_patches: Dict[str, AdoptPatch]`). |
 | **Layers 2–4** | [`adopt/adopt_actions.py`](../../src/drift/adopt/adopt_actions.py), [`adopt_handlers.py`](../../src/drift/adopt/adopt_handlers.py), [`adopt_package.py`](../../src/drift/adopt/adopt_package.py) | Atomic file reconciliation actions (`patch_and_edit`, `adopt_rename`, editor fallbacks), interactive (`-i`) and non-interactive item dispatchers, and single-package execution (`execute_package_adopt`). |
 
@@ -84,8 +84,8 @@ class DiffUnitType(str, Enum):
     DELETE = "delete"                      # M <-> 0 (M>=1): pure deletion
 
 
-@dataclass(frozen=True)
-class DiffUnit:
+@dataclass
+class DiffUnit(SerializableModel):
     """Unified atomic alignment unit for both T -> R (TR) and R -> H (RH)."""
     relation: DiffRelation
     unit_type: DiffUnitType
@@ -113,11 +113,6 @@ class DiffUnit:
     @property
     def dst_len(self) -> int:
         return self.dst_end - self.dst_start
-
-    @property
-    def is_positive_length(self) -> bool:
-        """True if this unit occupies a positive line interval `[r_start, r_end)` on the `R` axis."""
-        return self.r_end > self.r_start
 ```
 
 * **Architectural Benefits of Unified `DiffUnit`**:
@@ -216,7 +211,7 @@ To eliminate positional tuple indexing (`item[0]`, `raw[5]`) and duplicated gap-
    * Internal resolved span over `(t_start, t_end, r_start, r_end, h_start, h_end, is_conflict, replacement, old_eof_newline, new_eof_newline)`.
    * Provides `.to_clean_hunk(t_tokens) -> CleanPatchHunk` and `.to_splice_span() -> SpliceSpan[str]`.
 4. **`_RawHunk` ([`src/drift/adopt/adopt_patch.py`](../../src/drift/adopt/adopt_patch.py))**:
-   * Immutable reducer state for `parse_unified_patch_hunks` with `@property def is_count_valid(self) -> bool` and `.to_clean_hunk() -> CleanPatchHunk`.
+   * Immutable reducer state for `parse_unified_patch_hunks` with `@property def is_count_valid(self) -> bool`, lowered into `CleanPatchHunk` via `_resolve_hunk_target_bounds`.
 
 ---
 
@@ -254,12 +249,12 @@ Organized bottom-up into 4 internal layers:
    * `_classify_orthogonal_units(tr_units, rh_units) -> Tuple[Tuple[DiffUnit, ...], Tuple[DiffUnit, ...]]`: Partitions `tr_units` into `tr_pos` ($r_{\text{start}} < r_{\text{end}}$) and `tr_del` ($r_{\text{start}} = r_{\text{end}}$), evaluates each `rh_unit` via `bisect` range queries (`_eval_rh_insert_conflicts` for `RH_INSERT`, `_eval_rh_edit_or_delete_conflicts` for positive-length edits/deletes), and propagates conflict flags to both `TR` and `RH` units.
 3. **Layer 3 — Conflict Envelope Closure & Clean Span Extraction**:
    * `_resolve_derender_spans(classified_tr, classified_rh, t_tokens, h_tokens) -> List[_DerenderSpan]`:
-     * `_build_positive_conflict_spans`: Merges strictly overlapping positive conflict intervals (`cur_s < prev_e`) and expands each interval to a synchronized fixed point across `tr_pos` and `rh_pos` (`_expand_r_range_to_pos_units`).
+     * `_build_positive_conflict_spans`: Merges strictly overlapping positive conflict intervals (`cur_s < prev_e` via `_merge_positive_conflict_r_ranges`) and slices `tr_pos` and `rh_pos` via `bisect_right` / `bisect_left` over each merged `[r_start, r_end)` range.
      * `_build_zero_conflict_spans`: Groups standalone zero-length conflict points $d$ outside positive conflict interiors.
      * `_build_clean_edit_spans`: Extracts non-conflicting positive-length edits (including EOF-only newline drift on `RH_EQUAL`) and non-conflicting zero-length `RH_INSERT`s using linear `filter -> map -> zip -> star_filter -> starmap` stages.
 4. **Layer 4 — Two-Step Derender Plan & Display Unified Diff Synthesis**:
    * `_apply_clean_spans_to_template(t_stripped_lines, clean_spans) -> Tuple[str, ...]`: Delegates to `splice_spans(t_stripped_lines, tuple(map(lambda s: s.to_splice_span(), clean_spans)))`.
-   * `_anchor_conflict_clusters_to_t_clean(active_spans, t_tokens, r_tokens, h_tokens) -> Tuple[ConflictCluster, ...]`: Computes prefix-sum coordinate shifts via `itertools.accumulate(span_deltas, initial=0)`, filters conflicts with `star_filter`, and builds `ConflictCluster` records.
+   * `_anchor_conflict_clusters_to_t_clean(active_spans, t_stripped_lines, r_stripped_lines, h_stripped_lines) -> Tuple[ConflictCluster, ...]`: Computes prefix-sum coordinate shifts via `itertools.accumulate(span_deltas, initial=0)`, filters conflicts with `star_filter`, and builds `ConflictCluster` records.
    * `build_two_step_derender_plan`, `build_display_unified_diff`, `read_rendered_baseline_lines`, and `generate_derendered_patch`: Assemble the final `TwoStepDerenderPlan` and `AdoptPatch`.
 
 ---
@@ -268,7 +263,7 @@ Organized bottom-up into 4 internal layers:
 
 Executes patch parsing, conflict probing, and Two-Step Patching entirely in pure Python:
 * **`parse_unified_patch_hunks(patch_content: str) -> Tuple[CleanPatchHunk, ...]`**:
-  Parses unified diff text into `CleanPatchHunk` records via a pure `reduce(_parse_patch_line, ...)` state machine over `_RawHunk`. Raises `SafeguardError` on malformed `@@` headers, unexpected diff body lines, or hunk line-count mismatches (`not raw.is_count_valid`).
+  Parses unified diff text into `CleanPatchHunk` records via a pure `reduce(_step_parse_hunk_line, ...)` state machine over `_RawHunk`. Raises `ValueError` on malformed `@@` headers, unexpected diff body lines, or hunk line-count mismatches (`not raw.is_count_valid`).
 * **`check_patch_conflicts(src_file: Path, patch_content: AdoptPatch) -> bool`**:
   Returns `True` immediately if `patch_content.conflict_clusters` is non-empty; otherwise verifies in memory (`_check_patch_hunks_conflict`) whether every `CleanPatchHunk` matches `src_file[t_start:t_end]` and its EOF newline state.
 * **`splice_conflict_clusters_diff3(t_clean_lines, conflict_clusters) -> Tuple[str, ...]`**:
@@ -290,7 +285,7 @@ Executes patch parsing, conflict probing, and Two-Step Patching entirely in pure
    * `plan_package_adopt` discovers drifted files in `install/<pkg>/` and invokes `_precompute_package_drift_patches`.
    * For each modified file (`rel_mod.as_posix()`) and renamed file (`get_rename_patch_key(old_rel, new_rel)`):
      * **Templated source (`src_match.is_templated=True`)**: Calls `generate_derendered_patch`, which reads $(T, R, H)$, runs `build_two_step_derender_plan` + `build_display_unified_diff`, and returns a populated `AdoptPatch(src_match, patch_from, has_conflict, clean_hunks, conflict_clusters, display_diff)`.
-     * **Static source (`src_match is None` or `is_templated=False`)**: Extracts raw unified diff via `generate_install_git_patch` / `generate_retargeted_patch`, parses `clean_hunks = parse_unified_patch_hunks(raw_diff)`, probes `has_conflict = check_patch_conflicts(target_file, temp_patch)`, and stores the resulting `AdoptPatch`.
+     * **Static source (`src_match is None` or `is_templated=False`)**: Extracts raw unified diff via `generate_install_git_patch` / `generate_source_to_install_patch`, parses `clean_hunks = parse_unified_patch_hunks(raw_diff)`, probes `has_conflict = check_patch_conflicts(target_file, temp_patch)`, and stores the resulting `AdoptPatch`.
    * All pre-computed patches are stored in `PackageAdoptPlan.mod_patches: Dict[str, AdoptPatch]`.
 2. **Dry-Run & Interactive Preview Phase (`PackageAdoptPlan.format_text` & `adopt_handlers.py`)**:
    * Reads `patch.has_conflict`, `patch.src_match`, and `patch.display_diff` directly from `plan.mod_patches[key]` with zero disk I/O or subprocess calls.

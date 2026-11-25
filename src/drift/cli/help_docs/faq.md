@@ -88,15 +88,15 @@ drift uninstall <pkg> --force --no-hooks
 
 ### Q9: What if a broken hook script hurdles me from writing or deploying a package correctly?
 **Situation**: You are writing a new package or updating existing lifecycle hooks, but hook script errors (syntax errors, missing runtime variables, or broken exit codes) prevent successful `drift deploy` or `drift apply`.  
-**Solution**: Deploy with **`--no-hooks`** first, then test and debug your hook directly from source via **`drift hook --from src <pkg> <hook> -v`**:
+**Solution**: Deploy with **`--no-hooks`** first, then test and debug your hook directly from source via **`drift hook <pkg> <hook> --from source -v`**:
 ```bash
 # 1. Deploy files safely while bypassing failing hook executions:
 drift deploy <pkg> --no-hooks
 
 # 2. Iteratively edit hook scripts in src/<pkg>/ and execute directly in isolation:
-drift hook <pkg> <hook> --from src -v
+drift hook <pkg> <hook> --from source -v
 ```
-*   Running `drift hook --from src <pkg> <hook> -v` executes the debug version of the script in your `src/` directory with full 6-tier environment variables and host facts injected, showing real-time stdout, stderr, and return codes.
+*   Running `drift hook <pkg> <hook> --from source -v` executes the debug version of the script in your `src/` directory with full 6-tier environment variables and host facts injected, showing real-time stdout, stderr, and return codes.
 
 ---
 
@@ -164,9 +164,10 @@ drift diff -t -y shell
 
 ### Q14: What does `❌ [ERROR] Given target packages not found in directory '<path>/install'` mean for an installed package?
 **Situation**: You run a command targeting an installed package (e.g. `drift reverse-sync <pkg>`, `drift diff -s <pkg>`, or `drift rollback <pkg>`), but Drift fails with `❌ [ERROR] Given target packages not found in directory '.../install': ['<pkg>']`.  
-**Why this happens**: Drift requires a valid package configuration file (`.drift/drift_package.toml` or `drift_package.toml`) inside `install/<pkg>/` to determine the target directory and ignore rules. If this configuration file inside `install/` is missing or corrupted, Drift cannot discover the package inside `install/`.  
+**Why this happens**: Drift requires a compiled package configuration file (`.drift/drift_package.toml`) inside `install/<pkg>/` to determine the target directory and ignore rules. If this configuration file inside `install/` is missing, corrupted, or left at a legacy root `install/<pkg>/drift_package.toml` path, Drift cannot load the package inside `install/`.  
 **Solution**:
-*   **Re-deploy**: Running **`drift deploy <pkg>`** will re-compile clean templates from `src/` and automatically re-stage/restore the missing package configuration file in `install/<pkg>/`.
+*   **Migrate Legacy Layout**: Run **`drift repair`** if an older workspace still has root `drift_package.toml` files in `render/` or `install/`.
+*   **Re-deploy**: Running **`drift deploy <pkg>`** will re-compile clean templates from `src/` and automatically re-stage/restore `.drift/drift_package.toml` in `install/<pkg>/`.
 *   **Uninstall & Reinstall**: Alternatively, use **`drift uninstall <pkg> --force`** to remove the corrupted package from the state database and host system, and then run **`drift deploy <pkg>`** to install it cleanly from source templates.
 
 ---
