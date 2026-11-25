@@ -96,6 +96,7 @@ class FileActionType(str, Enum):
     # Render Actions (Evaluated in Render DAG; not executable by host folder delivery)
     RENDER_ITEM = "RENDER_ITEM"
     WRITE_CONFIG = "WRITE_CONFIG"
+    WRITE_CACHE = "WRITE_CACHE"
 
     # Collisions & Cleanups
     BACKUP_OVERWRITE = "BACKUP_OVERWRITE"  # Existing host node backed up and removed
@@ -113,6 +114,7 @@ class FileActionType(str, Enum):
 RENDER_ACTION_TYPES: FrozenSet[FileActionType] = frozenset({
     FileActionType.RENDER_ITEM,
     FileActionType.WRITE_CONFIG,
+    FileActionType.WRITE_CACHE,
 })
 
 BACKUP_ACTION_TYPES: FrozenSet[FileActionType] = frozenset({
@@ -263,6 +265,8 @@ def format_action_line(action: FileAction, drift_root: Optional[Path] = None) ->
         return f"    🎨 [RENDER]          {src_str} -> {dst_str}{reason_str}"
     elif action.action_type == FileActionType.WRITE_CONFIG:
         return f"    ⚙️ [WRITE_CONFIG]    {dst_str}{reason_str}"
+    elif action.action_type == FileActionType.WRITE_CACHE:
+        return f"    💾 [WRITE_CACHE]     {dst_str}{reason_str}"
     elif action.action_type == FileActionType.SKIP_IDENTICAL:
         if src_str and src_str != dst_str:
             return f"    ⏭️ [SKIP_IDENTICAL]  {src_str} -> {dst_str}{reason_str}"
@@ -290,6 +294,9 @@ def format_action_summary(actions: Sequence[FileAction]) -> str:
     configs = [a for a in actions if a.action_type == FileActionType.WRITE_CONFIG]
     if configs:
         counts.append(f"{len(configs)} config")
+    caches = [a for a in actions if a.action_type == FileActionType.WRITE_CACHE]
+    if caches:
+        counts.append(f"{len(caches)} cache")
     created = [a for a in actions if a.action_type in CREATE_ACTION_TYPES]
     if created:
         counts.append(f"{len(created)} to create")

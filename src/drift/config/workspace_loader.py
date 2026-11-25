@@ -11,7 +11,7 @@ Layer 2: Workspace Discovery & High-Level Pipeline Loaders
 Layer 1: Low-Level Template Rendering & Migration Guards
     - locate_workspace_config_file(): Static file > .envst.toml template > None precedence
     - parse_workspace_config_content(): Renders (if .envst) and parses in-memory TOML content
-    - render_workspace_config_content() / render_workspace_config(): Python envsubst template renderer
+    - render_workspace_config_content(): Python envsubst template renderer
     - load_workspace_config_file_with_render(): locate -> read -> parse composition
     - assert_no_legacy_workspace_config(): Guard prohibiting deprecated drift.toml files
     - resolve_and_interpolate_workspace_config(): 6-tier variable stitching & section interpolation
@@ -62,14 +62,6 @@ def render_workspace_config_content(content: str, source_desc: str = "") -> str:
     rendered_content = python_envsubst(content, error_cls=ConfigError)
     logger.debug(f"Rendered workspace config from template '{source_desc}':\n{rendered_content}")
     return rendered_content
-
-
-def render_workspace_config(render_input_path: Path) -> str:
-    """Renders the drift_workspace.envst.toml template using python_envsubst,
-    returning the rendered output.
-    """
-    content = render_input_path.read_text(encoding="utf-8")
-    return render_workspace_config_content(content, source_desc=render_input_path.as_posix())
 
 
 def check_is_envst_workspace_config(path: Path) -> bool:

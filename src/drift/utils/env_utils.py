@@ -29,14 +29,13 @@ Layer 1: Pure Functional Primitives (no os.environ mutation)
     Data Structures:
         EnvConfig(override, secrets, default, fallback)
         EnvImpact(overrides, defaults, secret_keys)
-        EnvResolve(current, effective, impact)
+        EnvResolve(current, effective, all_facts)
         EnvSnapshot = Dict[str, Optional[str]]
 
     Parsing & Validation:
         parse_env_dict(env_data, context_desc) -> EnvConfig
         parse_env_text(content) -> Dict[str, str]
         parse_env_file(file_path) -> Dict[str, str]
-        parse_secrets_env(drift_root) -> Dict[str, str]
         merge_kvpairs(mappings) -> Dict[str, str]
 
     Reference Resolution:
@@ -52,10 +51,14 @@ Layer 1: Pure Functional Primitives (no os.environ mutation)
 
 import os
 import re
+import sys
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
+from itertools import chain, starmap
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     Dict,
     Iterator,
@@ -73,12 +76,9 @@ from typing import (
     TypeVar,
 )
 
-from ..core.constants import (
-    CONFIG_DIR_NAME,
-    SECRETS_ENV_FILE_NAME,
-)
 from ..core.exceptions import ConfigError, DriftError, RenderError
 from ..core.mixins import AlwaysTruthy
+from .func_utils import branch, star_filter
 from .host_facts import get_cached_system_facts
 
 logger = logging.getLogger(__name__)
@@ -164,47 +164,63 @@ class EnvImpact(AlwaysTruthy):
             restore_env_dict(target_env, saved_defaults, mask_values=self.secret_keys)
 
 
+def build_env_impact(
+    effective: EnvConfig,
+    all_facts: Optional[Mapping[str, str]] = None,
+) -> EnvImpact:
+    """Constructs an EnvImpact from effective tables and authoritative facts following 6-Tier Precedence."""
+    defaults: Dict[str, str] = {
+        **effective.fallback,
+        **effective.default,
+        **effective.secrets,
+    }
+    overrides: Dict[str, str] = {
+        **(all_facts or {}),
+        **effective.override,
+    }
+    disjoint_defaults = {k: v for k, v in defaults.items() if k not in overrides}
+    return EnvImpact(
+        overrides=overrides,
+        defaults=disjoint_defaults,
+        secret_keys=frozenset(effective.secrets.keys()),
+    )
+
+
 @dataclass(frozen=True)
 class EnvResolve(AlwaysTruthy):
-    """Holds layer-local environment definitions, cumulative effective tables, and two-phase impact."""
+    """Holds layer-local environment definitions, cumulative effective tables, and derived two-phase impact."""
     current: EnvConfig = field(default_factory=EnvConfig)
     effective: EnvConfig = field(default_factory=EnvConfig)
-    impact: EnvImpact = field(default_factory=EnvImpact)
+    all_facts: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}),
+        repr=False,
+    )
 
-    def __init__(
-        self,
+    @classmethod
+    def create(
+        cls,
         current: Optional[EnvConfig] = None,
         effective: Optional[EnvConfig] = None,
         all_facts: Optional[Mapping[str, str]] = None,
-        impact: Optional[EnvImpact] = None,
-    ):
-        curr = current or EnvConfig()
-        eff = effective or EnvConfig()
-        object.__setattr__(self, "current", curr)
-        object.__setattr__(self, "effective", eff)
-        imp = impact or self.build_impact(all_facts=all_facts)
-        object.__setattr__(self, "impact", imp)
+    ) -> "EnvResolve":
+        """Builds a resolved EnvResolve instance wrapping facts in an immutable MappingProxyType."""
+        return cls(
+            current=current or EnvConfig(),
+            effective=effective or EnvConfig(),
+            all_facts=MappingProxyType(dict(all_facts or {})),
+        )
+
+    @cached_property
+    def impact(self) -> EnvImpact:
+        """Lazily compiles and caches the 6-tier EnvImpact from effective tables and authoritative facts."""
+        return build_env_impact(self.effective, all_facts=self.all_facts)
 
     def build_impact(
         self,
         all_facts: Optional[Mapping[str, str]] = None,
     ) -> EnvImpact:
         """Constructs an EnvImpact from the effective tables and authoritative facts following 6-Tier Precedence."""
-        defaults: Dict[str, str] = dict(self.effective.fallback)
-        defaults.update(self.effective.default)
-        defaults.update(self.effective.secrets)
-
-        overrides: Dict[str, str] = dict(all_facts or {})
-        overrides.update(self.effective.override)
-
-        # Maintain mutual disjointness: overrides take precedence over defaults
-        disjoint_defaults = {k: v for k, v in defaults.items() if k not in overrides}
-
-        return EnvImpact(
-            overrides=overrides,
-            defaults=disjoint_defaults,
-            secret_keys=frozenset(self.effective.secrets.keys()),
-        )
+        return build_env_impact(self.effective, all_facts=all_facts)
 
     @property
     def secret_keys(self) -> Set[str]:
@@ -212,24 +228,38 @@ class EnvResolve(AlwaysTruthy):
         return set(self.impact.secret_keys)
 
 
-ENV_SUBTABLE_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "override": ("override", "overwrite"),
-    "secrets": ("secrets",),
-    "default": ("default",),
-    "fallback": ("fallback",),
-}
+def get_env_path_value(env_map: Mapping[str, str]) -> str:
+    """Returns the `PATH` value from `env_map` (case-insensitively on Windows), defaulting to `""`."""
+    if sys.platform == "win32":
+        return next((v for k, v in env_map.items() if k.upper() == "PATH"), "")
+    return env_map.get("PATH", "")
+
+
+ENV_SUBTABLE_NAMES: Tuple[str, ...] = ("override", "secrets", "default", "fallback")
 
 
 def _extract_env_subtable(
     table_name: str,
     table_data: Any,
     context_desc: str,
-) -> Dict[str, str]:
-    """Helper to validate and extract stringified key-value pairs from an env sub-table."""
+) -> Tuple[Dict[str, str], Tuple[str, ...]]:
+    """Validates and extracts stringified key-value pairs from an env sub-table, aggregating all errors."""
     if not isinstance(table_data, dict):
-        raise ConfigError(f"[env.{table_name}] must be a table of key-value pairs in {context_desc}.")
+        return {}, (f"[env.{table_name}] must be a table of key-value pairs in {context_desc}.",)
     from .path_utils import as_posix
-    return {str(k): as_posix(v) for k, v in table_data.items()}
+
+    bad_entries: Tuple[str, ...] = tuple(
+        starmap(
+            lambda k, v: (
+                f"[env.{table_name}] entry '{k}' must be a scalar value in {context_desc}, "
+                f"got {type(v).__name__}."
+            ),
+            star_filter(lambda _k, v: isinstance(v, (dict, list, tuple, set)), table_data.items()),
+        )
+    )
+    if bad_entries:
+        return {}, bad_entries
+    return dict(starmap(lambda k, v: (str(k), as_posix(v)), table_data.items())), ()
 
 
 def merge_kvpairs(mappings: Iterable[Mapping[str, str]]) -> Dict[str, str]:
@@ -243,36 +273,54 @@ def parse_env_dict(
 ) -> EnvConfig:
     """Parses environment configuration tables into an EnvConfig instance.
 
-    Supports [env.override] (and alias [env.overwrite]), [env.secrets], [env.default], and [env.fallback].
-    Rejects flat key-value pairs or unknown sub-tables with ConfigError.
+    Supports canonical sub-tables [env.override], [env.secrets], [env.default], and [env.fallback].
+    Aggregates all unknown keys, non-table sub-sections, and non-scalar values into a single ConfigError.
     """
     if not env_data:
         return EnvConfig()
     if not isinstance(env_data, dict):
         raise ConfigError(f"[env] section must be a table in {context_desc}.")
 
-    valid_keys = set().union(*ENV_SUBTABLE_ALIASES.values())
-    invalid_keys = [k for k in env_data if k not in valid_keys]
-    if invalid_keys:
-        raise ConfigError(
-            f"Unsupported key '{invalid_keys[0]}' in [env] in {context_desc}. "
-            f"Expected [env.override], [env.secrets], [env.default], or [env.fallback]."
+    from .config_utils import suggest_closest_key
+
+    valid_keys = frozenset(ENV_SUBTABLE_NAMES)
+
+    def _format_invalid_env_key(key: Any) -> str:
+        suggestion = suggest_closest_key(key, ENV_SUBTABLE_NAMES)
+        hint = branch(
+            suggestion is not None,
+            lambda: f" Did you mean '[env.{suggestion}]'?",
+            lambda: "",
+        )
+        return (
+            f"Unsupported key '{key}' in [env] in {context_desc}. "
+            f"Expected [env.override], [env.secrets], [env.default], or [env.fallback].{hint}"
         )
 
-    extracted = {
-        target: merge_kvpairs(
-            _extract_env_subtable(alias, env_data[alias], context_desc)
-            for alias in aliases
-            if alias in env_data
-        )
-        for target, aliases in ENV_SUBTABLE_ALIASES.items()
-    }
+    invalid_key_errors: Tuple[str, ...] = tuple(
+        map(_format_invalid_env_key, filter(lambda k: k not in valid_keys, env_data))
+    )
+
+    present_names: Tuple[str, ...] = tuple(filter(env_data.__contains__, ENV_SUBTABLE_NAMES))
+    subtable_outcomes: Tuple[Tuple[str, Tuple[Dict[str, str], Tuple[str, ...]]], ...] = tuple(
+        map(lambda name: (name, _extract_env_subtable(name, env_data[name], context_desc)), present_names)
+    )
+    subtable_errors: Tuple[str, ...] = tuple(
+        chain.from_iterable(starmap(lambda _name, outcome: outcome[1], subtable_outcomes))
+    )
+    all_errors = (*invalid_key_errors, *subtable_errors)
+    if all_errors:
+        raise ConfigError("\n".join(all_errors))
+
+    extracted: Dict[str, Dict[str, str]] = dict(
+        starmap(lambda name, outcome: (name, outcome[0]), subtable_outcomes)
+    )
 
     return EnvConfig(
-        override=extracted["override"],
-        secrets=extracted["secrets"],
-        default=extracted["default"],
-        fallback=extracted["fallback"],
+        override=extracted.get("override", {}),
+        secrets=extracted.get("secrets", {}),
+        default=extracted.get("default", {}),
+        fallback=extracted.get("fallback", {}),
     )
 
 
@@ -341,7 +389,7 @@ def resolve_env_configs(
         default=effective_default,
         fallback=effective_fallback,
     )
-    return EnvResolve(
+    return EnvResolve.create(
         current=current,
         effective=effective,
         all_facts=all_facts,
@@ -405,13 +453,6 @@ def parse_env_file(file_path: Path) -> Dict[str, str]:
     except Exception as e:
         logger.warning(f"Failed to read env file at '{file_path}': {e}")
         return {}
-
-
-def parse_secrets_env(drift_root: Path) -> Dict[str, str]:
-    """Reads and parses the config/secrets.env file into a dictionary."""
-    secrets_file = Path(drift_root) / CONFIG_DIR_NAME / SECRETS_ENV_FILE_NAME
-    return parse_env_file(secrets_file)
-
 
 
 def update_env_dict(

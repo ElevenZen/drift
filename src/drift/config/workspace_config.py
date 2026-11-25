@@ -6,9 +6,10 @@ Architecture & Call Chain Overview
 
 Layer 2: Top-Level Workspace Model Container
     WorkspaceConfig (Dataclass)
-        - validate(): Comprehensive workspace layout & engine validation
+        - validate(): Shallow structural validation of workspace fields & sandbox masks
         - from_dict(): Factory constructor from parsed TOML table
         - from_workspace_dir(): Factory loader delegating to workspace_loader
+        - with_render_sandbox() / with_install_sandbox(): Ephemeral sandbox rebinding helpers
         - fetch_secrets(): Fetches and decrypts workspace secrets via SecretsConfig
         - Discovery & Filter: get_package_names_from_source_dir(), filter_*_packages_by_target()
         - Properties: source_path, render_path, install_path, backup_path, default_target_path
@@ -18,7 +19,7 @@ Layer 1: Workspace Specifications & Settings Models
         - [workspace] section options (source_dir, render_dir, default_install_method, etc.)
         - from_dict(): Factory constructor & path validation
     SettingsConfig (Dataclass)
-        - [settings] section options (hook_inject_non_interactive_envs)
+        - [settings] section options (hook_inject_non_interactive_envs, rollback, etc.)
         - from_dict(): Factory constructor
 ===============================================================================
 """
@@ -30,7 +31,8 @@ import locale
 import os
 import sys
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import chain, starmap
 from pathlib import Path
 from typing import (
     Any,
@@ -42,8 +44,6 @@ from typing import (
     Sequence,
     Tuple,
     Union,
-    TYPE_CHECKING,
-    cast,
 )
 
 from ..core.constants import (
@@ -63,29 +63,34 @@ from ..utils.env_utils import (
     resolve_env_configs,
 )
 from ..utils.path_utils import (
+    as_posix,
+    check_is_absolute_path,
     check_is_partially_anchored_path,
+    check_is_relative_path,
     expand_path,
 )
 from ..utils.file_inspect import check_can_symlink
 from ..utils.func_utils import (
     branch,
+    choose,
     partition,
+    star_filter,
     when_none,
     when_not_none,
 )
 from ..utils.config_utils import (
-    get_first_from,
+    capture_config_error,
+    check_bool_fields,
+    check_field_types,
     get_nested_from,
+    load_known_table_fields,
     parse_bool_value,
     parse_config_path,
     parse_optional_config_path,
+    partition_config_outcomes,
     validate_known_keys,
 )
-from .render_engine_config import (
-    RenderEngineConfig,
-    RenderEngineRegistry,
-    RenderSourceMatch,
-)
+from .render_engine_config import RenderEngineRegistry
 from .secrets_config import (
     SecretsConfig,
     fetch_workspace_secrets,
@@ -95,38 +100,56 @@ from ..render.render_cache import RenderCache
 logger = logging.getLogger(__name__)
 
 
-@dataclass
+def _normalize_hook_output_encoding(raw_encoding: Any) -> str:
+    """Normalizes `hook_output_encoding` (`'system'` -> locale encoding, stripped) and validates codec lookup."""
+    if not isinstance(raw_encoding, str) or not raw_encoding.strip():
+        raise ConfigError(
+            f"hook_output_encoding under [settings] must be a non-empty string, got {raw_encoding!r}."
+        )
+    cleaned = raw_encoding.strip()
+    resolved = branch(
+        cleaned.lower() == "system",
+        lambda: locale.getpreferredencoding(False) or "utf-8",
+        lambda: cleaned,
+    )
+    try:
+        codecs.lookup(resolved)
+    except LookupError as exc:
+        raise ConfigError(
+            f"Unknown encoding '{resolved}' for hook_output_encoding under [settings]. "
+            "Specify a valid Python codec (e.g. 'utf-8', 'gbk', 'cp1252') or 'system'."
+        ) from exc
+    return resolved
+
+
+def _normalize_settings_rollback(raw_rollback: Any) -> RollbackPolicy:
+    """Normalizes `rollback` under `[settings]` into a canonical `RollbackPolicy` enum."""
+    try:
+        return branch(
+            isinstance(raw_rollback, RollbackPolicy),
+            lambda: raw_rollback,
+            lambda: RollbackPolicy.from_val(raw_rollback),
+        )
+    except ValueError as exc:
+        raise ConfigError(f"Invalid rollback policy under [settings]: {exc}") from exc
+
+
+def _parse_optional_settings_str(raw_val: Any, field_name: str) -> Optional[str]:
+    """Validates an optional string field under `[settings]`."""
+    if raw_val is None or isinstance(raw_val, str):
+        return raw_val
+    raise ConfigError(f"{field_name} under [settings] must be a string, got {type(raw_val).__name__}.")
+
+
+@dataclass(frozen=True)
 class SettingsConfig(AlwaysTruthy):
     """Workspace-level settings defined in [settings] in drift_workspace.toml."""
-    HOOK_INJECT_NON_INTERACTIVE_ENVS_KEYS: ClassVar[Tuple[str, ...]] = (
-        "hook_inject_non_interactive_envs",
-        "hook_inject_non_interactive_env",
-        "inject_hook_non_interactive_envs",
-        "inject_hook_non_interactive_env",
-    )
-    ENSURE_HOOKS_EXECUTABLE_IN_SRC_KEYS: ClassVar[Tuple[str, ...]] = (
-        "ensure_hooks_executable_in_src",
-        "ensure_hook_executable_in_src",
-        "ensure_hooks_executable_in_source",
-        "ensure_hook_executable_in_source",
-    )
-    ENABLE_SYMLINK_ON_WINDOWS_KEYS: ClassVar[Tuple[str, ...]] = (
-        "enable_symlink_on_windows",
-        "enable_symlinks_on_windows",
-        "allow_symlink_on_windows",
-        "allow_symlinks_on_windows",
-    )
-    HOOK_OUTPUT_ENCODING_KEYS: ClassVar[Tuple[str, ...]] = (
-        "hook_output_encoding",
-        "hooks_output_encoding",
-        "hook_encoding",
-        "hooks_encoding",
-    )
+
     KNOWN_KEYS: ClassVar[Tuple[str, ...]] = (
-        *HOOK_INJECT_NON_INTERACTIVE_ENVS_KEYS,
-        *ENSURE_HOOKS_EXECUTABLE_IN_SRC_KEYS,
-        *ENABLE_SYMLINK_ON_WINDOWS_KEYS,
-        *HOOK_OUTPUT_ENCODING_KEYS,
+        "hook_inject_non_interactive_envs",
+        "ensure_hooks_executable_in_src",
+        "enable_symlink_on_windows",
+        "hook_output_encoding",
         "git_user_name",
         "git_user_email",
         "rollback",
@@ -135,121 +158,142 @@ class SettingsConfig(AlwaysTruthy):
     hook_inject_non_interactive_envs: bool = True
     ensure_hooks_executable_in_src: bool = True
     enable_symlink_on_windows: bool = False
-    hook_output_encoding: str = "system"
+    hook_output_encoding: str = field(default_factory=lambda: locale.getpreferredencoding(False) or "utf-8")
     git_user_name: Optional[str] = None
     git_user_email: Optional[str] = None
     rollback: RollbackPolicy = RollbackPolicy.AUTO
 
     def __post_init__(self) -> None:
-        if isinstance(self.hook_output_encoding, str) and self.hook_output_encoding.strip().lower() == "system":
-            self.hook_output_encoding = locale.getpreferredencoding(False) or "utf-8"
+        """Validates canonical [settings] fields without mutating the instance."""
+        self.validate()
+
+    @classmethod
+    def create(
+        cls,
+        hook_inject_non_interactive_envs: bool = True,
+        ensure_hooks_executable_in_src: bool = True,
+        enable_symlink_on_windows: bool = False,
+        hook_output_encoding: Any = "system",
+        git_user_name: Optional[str] = None,
+        git_user_email: Optional[str] = None,
+        rollback: Any = RollbackPolicy.AUTO,
+    ) -> "SettingsConfig":
+        """Normalizes raw encoding and rollback values, then constructs a validated SettingsConfig."""
+        return cls(
+            hook_inject_non_interactive_envs=hook_inject_non_interactive_envs,
+            ensure_hooks_executable_in_src=ensure_hooks_executable_in_src,
+            enable_symlink_on_windows=enable_symlink_on_windows,
+            hook_output_encoding=_normalize_hook_output_encoding(hook_output_encoding),
+            git_user_name=git_user_name,
+            git_user_email=git_user_email,
+            rollback=_normalize_settings_rollback(rollback),
+        )
 
     def validate(self) -> None:
-        """Validates settings types and normalizes encoding values."""
-        if not isinstance(self.hook_inject_non_interactive_envs, bool):
-            raise ConfigError(f"hook_inject_non_interactive_envs under [settings] must be a boolean, got {type(self.hook_inject_non_interactive_envs).__name__}.")
-        if not isinstance(self.ensure_hooks_executable_in_src, bool):
-            raise ConfigError(f"ensure_hooks_executable_in_src under [settings] must be a boolean, got {type(self.ensure_hooks_executable_in_src).__name__}.")
-        if not isinstance(self.enable_symlink_on_windows, bool):
-            raise ConfigError(f"enable_symlink_on_windows under [settings] must be a boolean, got {type(self.enable_symlink_on_windows).__name__}.")
-        if not isinstance(self.hook_output_encoding, str) or not self.hook_output_encoding.strip():
-            raise ConfigError(f"hook_output_encoding under [settings] must be a non-empty string, got {self.hook_output_encoding!r}.")
-        enc_clean = self.hook_output_encoding.strip()
-        if enc_clean.lower() == "system":
-            self.hook_output_encoding = locale.getpreferredencoding(False) or "utf-8"
-        else:
+        """Validates canonical SettingsConfig invariants:
+        - `hook_inject_non_interactive_envs`, `ensure_hooks_executable_in_src`, and `enable_symlink_on_windows`
+          must be strict `bool` instances.
+        - `hook_output_encoding` must be a non-empty, trimmed, valid Python codec name (not raw `'system'`).
+        - `git_user_name` and `git_user_email` must each be `None` or a `str`.
+        - `rollback` must be a `RollbackPolicy` enum instance.
+        Collects all independent errors and raises ConfigError.
+        """
+
+        bool_errs = check_bool_fields(
+            self,
+            (
+                "hook_inject_non_interactive_envs",
+                "ensure_hooks_executable_in_src",
+                "enable_symlink_on_windows",
+            ),
+            context="under [settings]",
+        )
+
+        def _check_encoding() -> Optional[str]:
+            if not isinstance(self.hook_output_encoding, str) or not self.hook_output_encoding.strip():
+                return f"hook_output_encoding under [settings] must be a non-empty string, got {self.hook_output_encoding!r}."
+            if (
+                self.hook_output_encoding != self.hook_output_encoding.strip()
+                or self.hook_output_encoding.lower() == "system"
+            ):
+                return (
+                    f"hook_output_encoding under [settings] must be a normalized codec name, got {self.hook_output_encoding!r}."
+                )
             try:
-                codecs.lookup(enc_clean)
-            except LookupError as exc:
-                raise ConfigError(
-                    f"Unknown encoding '{enc_clean}' for hook_output_encoding under [settings]. "
+                codecs.lookup(self.hook_output_encoding)
+            except LookupError:
+                return (
+                    f"Unknown encoding '{self.hook_output_encoding}' for hook_output_encoding under [settings]. "
                     "Specify a valid Python codec (e.g. 'utf-8', 'gbk', 'cp1252') or 'system'."
-                ) from exc
-            self.hook_output_encoding = enc_clean
-        if self.git_user_name is not None and not isinstance(self.git_user_name, str):
-            raise ConfigError(f"git_user_name under [settings] must be a string, got {type(self.git_user_name).__name__}.")
-        if self.git_user_email is not None and not isinstance(self.git_user_email, str):
-            raise ConfigError(f"git_user_email under [settings] must be a string, got {type(self.git_user_email).__name__}.")
-        if bool(self.git_user_name) != bool(self.git_user_email):
-            provided = "git_user_name" if self.git_user_name else "git_user_email"
-            missing = "git_user_email" if self.git_user_name else "git_user_name"
-            logger.warning(
-                f"⚠️  [settings] '{provided}' is set but '{missing}' is not. "
-                f"Consider setting both for complete Git identity configuration."
-            )
-        if not isinstance(self.rollback, RollbackPolicy):
-            try:
-                self.rollback = RollbackPolicy.from_val(self.rollback)
-            except ValueError as exc:
-                raise ConfigError(f"Invalid rollback policy under [settings]: {exc}") from exc
+                )
+            return None
+
+        opt_str_errs = map(
+            lambda f: branch(
+                getattr(self, f) is None or isinstance(getattr(self, f), str),
+                lambda: None,
+                lambda: f"{f} under [settings] must be a string, got {type(getattr(self, f)).__name__}.",
+            ),
+            ("git_user_name", "git_user_email"),
+        )
+        rollback_err = branch(
+            isinstance(self.rollback, RollbackPolicy),
+            lambda: None,
+            lambda: f"rollback under [settings] must be a RollbackPolicy enum instance, got {type(self.rollback).__name__}.",
+        )
+        errors = tuple(filter(None, chain(bool_errs, (_check_encoding(),), opt_str_errs, (rollback_err,))))
+        if errors:
+            raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(cls, data: Any) -> "SettingsConfig":
-        """Builds a SettingsConfig instance from a parsed TOML dictionary."""
+        """Builds a SettingsConfig instance from a parsed TOML dictionary (aggregating all independent errors)."""
         if not data:
             return cls()
         if not isinstance(data, dict):
             raise ConfigError("[settings] must be a TOML table.")
 
-        validate_known_keys(data, cls.KNOWN_KEYS, context="[settings]")
-
-        raw_hook_env = get_first_from(
+        parsed = load_known_table_fields(
             data,
-            cls.HOOK_INJECT_NON_INTERACTIVE_ENVS_KEYS,
-            default=True,
+            {
+                "hook_inject_non_interactive_envs": lambda v: parse_bool_value(
+                    v,
+                    default=True,
+                    strict=True,
+                    context="[settings] hook_inject_non_interactive_envs",
+                ),
+                "ensure_hooks_executable_in_src": lambda v: parse_bool_value(
+                    v,
+                    default=True,
+                    strict=True,
+                    context="[settings] ensure_hooks_executable_in_src",
+                ),
+                "enable_symlink_on_windows": lambda v: parse_bool_value(
+                    v,
+                    default=False,
+                    strict=True,
+                    context="[settings] enable_symlink_on_windows",
+                ),
+                "hook_output_encoding": lambda v: _normalize_hook_output_encoding(when_none(v, "system")),
+                "git_user_name": lambda v: _parse_optional_settings_str(v, "git_user_name"),
+                "git_user_email": lambda v: _parse_optional_settings_str(v, "git_user_email"),
+                "rollback": lambda v: _normalize_settings_rollback(when_none(v, RollbackPolicy.AUTO)),
+            },
+            known_keys=cls.KNOWN_KEYS,
+            context="[settings]",
         )
-        raw_ensure_hooks = get_first_from(
-            data,
-            cls.ENSURE_HOOKS_EXECUTABLE_IN_SRC_KEYS,
-            default=True,
-        )
-        raw_symlink_win = get_first_from(
-            data,
-            cls.ENABLE_SYMLINK_ON_WINDOWS_KEYS,
-            default=False,
-        )
-        raw_hook_encoding = get_first_from(
-            data,
-            cls.HOOK_OUTPUT_ENCODING_KEYS,
-            default="system",
-        )
-        git_user_name = data.get("git_user_name")
-        git_user_email = data.get("git_user_email")
-        raw_rollback = data.get("rollback", RollbackPolicy.AUTO)
-        try:
-            parsed_rollback = RollbackPolicy.from_val(raw_rollback)
-        except ValueError as exc:
-            raise ConfigError(f"Invalid rollback policy under [settings]: {exc}") from exc
-
-        settings = cls(
-            hook_inject_non_interactive_envs=parse_bool_value(
-                raw_hook_env,
-                default=True,
-                strict=True,
-                context="[settings] hook_inject_non_interactive_envs",
-            ),
-            ensure_hooks_executable_in_src=parse_bool_value(
-                raw_ensure_hooks,
-                default=True,
-                strict=True,
-                context="[settings] ensure_hooks_executable_in_src",
-            ),
-            enable_symlink_on_windows=parse_bool_value(
-                raw_symlink_win,
-                default=False,
-                strict=True,
-                context="[settings] enable_symlink_on_windows",
-            ),
-            hook_output_encoding=raw_hook_encoding,
-            git_user_name=git_user_name,
-            git_user_email=git_user_email,
-            rollback=parsed_rollback,
-        )
-        settings.validate()
+        settings = cls(**parsed)
+        if bool(settings.git_user_name) != bool(settings.git_user_email):
+            provided = choose(bool(settings.git_user_name), "git_user_name", "git_user_email")
+            missing = choose(bool(settings.git_user_name), "git_user_email", "git_user_name")
+            logger.warning(
+                f"⚠️  [settings] '{provided}' is set but '{missing}' is not. "
+                f"Consider setting both for complete Git identity configuration."
+            )
         return settings
 
 
-@dataclass
+@dataclass(frozen=True)
 class WorkspaceSectionConfig(AlwaysTruthy):
     """Represents options defined under the [workspace] section in drift_workspace.toml."""
     KNOWN_KEYS: ClassVar[Tuple[str, ...]] = (
@@ -261,17 +305,29 @@ class WorkspaceSectionConfig(AlwaysTruthy):
         "default_install_method",
         "hook_file",
     )
+    # Workspace tier directories: strictly relative in drift_workspace.toml (enforced in from_dict),
+    # but may be absolute at runtime when redirected to a sandbox (with_render_sandbox / with_install_sandbox).
+    DIRECTORY_FIELDS: ClassVar[Tuple[str, ...]] = (
+        "source_directory",
+        "render_directory",
+        "install_directory",
+        "backup_directory",
+    )
 
     source_directory: Path = Path("src")
     render_directory: Path = Path("render")
     install_directory: Path = Path("install")
     backup_directory: Path = Path("backup")
-    default_target_directory: Path = expand_path(Path("~"))
+    default_target_directory: Path = field(default_factory=lambda: expand_path(Path("~")))
     default_install_method: InstallMethod = InstallMethod.DEFAULT
     hook_file: Optional[Path] = None
 
-    def __init__(
-        self,
+    def __post_init__(self) -> None:
+        self.validate()
+
+    @classmethod
+    def create(
+        cls,
         source_directory: Optional[Union[Path, str]] = None,
         render_directory: Optional[Union[Path, str]] = None,
         install_directory: Optional[Union[Path, str]] = None,
@@ -279,53 +335,71 @@ class WorkspaceSectionConfig(AlwaysTruthy):
         default_target_directory: Optional[Union[Path, str]] = None,
         default_install_method: InstallMethod = InstallMethod.DEFAULT,
         hook_file: Optional[Union[Path, str]] = None,
-    ) -> None:
+    ) -> "WorkspaceSectionConfig":
+        """Normalizes raw path inputs and constructs a validated WorkspaceSectionConfig."""
         if not isinstance(default_install_method, InstallMethod):
             raise ConfigError(
                 f"default_install_method must be an InstallMethod instance, got {type(default_install_method).__name__}"
             )
-        self.source_directory = parse_config_path(source_directory, "source_directory", default=Path("src"))
-        self.render_directory = parse_config_path(render_directory, "render_directory", default=Path("render"))
-        self.install_directory = parse_config_path(install_directory, "install_directory", default=Path("install"))
-        self.backup_directory = parse_config_path(backup_directory, "backup_directory", default=Path("backup"))
-        self.default_target_directory = parse_config_path(
-            default_target_directory,
-            "default_target_directory",
-            default=Path("~"),
-            expand=True,
+        return cls(
+            source_directory=parse_config_path(source_directory, "source_directory", default=Path("src")),
+            render_directory=parse_config_path(render_directory, "render_directory", default=Path("render")),
+            install_directory=parse_config_path(install_directory, "install_directory", default=Path("install")),
+            backup_directory=parse_config_path(backup_directory, "backup_directory", default=Path("backup")),
+            default_target_directory=parse_config_path(
+                default_target_directory,
+                "default_target_directory",
+                default=Path("~"),
+                expand=True,
+            ),
+            default_install_method=default_install_method,
+            hook_file=parse_optional_config_path(hook_file, "hook_file", dot_as_none=False),
         )
-        self.default_install_method = default_install_method
-        self.hook_file = parse_optional_config_path(hook_file, "hook_file", dot_as_none=False)
 
     def validate(self) -> None:
-        """Validates [workspace] section configuration values."""
-        if not isinstance(self.source_directory, Path) or self.source_directory == Path("."):
-            raise ConfigError("source_directory must be a non-empty path.")
-        if self.source_directory.anchor:
-            raise ConfigError(f"source_directory '{self.source_directory}' must be a relative path.")
-        if not isinstance(self.render_directory, Path) or self.render_directory == Path("."):
-            raise ConfigError("render_directory must be a non-empty path.")
-        if self.render_directory.anchor:
-            raise ConfigError(f"render_directory '{self.render_directory}' must be a relative path.")
-        if not isinstance(self.install_directory, Path) or self.install_directory == Path("."):
-            raise ConfigError("install_directory must be a non-empty path.")
-        if self.install_directory.anchor:
-            raise ConfigError(f"install_directory '{self.install_directory}' must be a relative path.")
-        if not isinstance(self.backup_directory, Path) or self.backup_directory == Path("."):
-            raise ConfigError("backup_directory must be a non-empty path.")
-        if self.backup_directory.anchor:
-            raise ConfigError(f"backup_directory '{self.backup_directory}' must be a relative path.")
-        if not isinstance(self.default_target_directory, Path) or self.default_target_directory == Path("."):
-            raise ConfigError("default_target_directory must be a non-empty path.")
-        if not self.default_target_directory.is_absolute():
-            raise ConfigError(f"default_target_directory must be an absolute path, got: '{self.default_target_directory}'")
-        if not isinstance(self.default_install_method, InstallMethod):
-            raise ConfigError(f"default_install_method must be 'symlink' or 'copy', got '{self.default_install_method}'")
-        if self.hook_file is not None:
+        """Validates canonical WorkspaceSectionConfig invariants:
+        - `source_directory`, `render_directory`, `install_directory`, and `backup_directory` must be
+          non-empty, non-`.` `Path` instances that are either strictly relative or strictly absolute (sandboxed).
+        - `default_target_directory` must be a non-`.` strictly absolute `Path`.
+        - `default_install_method` must be an `InstallMethod` enum instance.
+        - `hook_file` must be `None` or a non-partially-anchored `Path`.
+        Collects all independent errors and raises ConfigError.
+        """
+        def _check_dir_field(field_name: str) -> Optional[str]:
+            value = getattr(self, field_name)
+            if not isinstance(value, Path) or value == Path("."):
+                return f"{field_name} must be a non-empty path."
+            if check_is_partially_anchored_path(value):
+                return f"{field_name} '{value.as_posix()}' must be a relative or valid absolute path."
+            return None
+
+        def _check_default_target() -> Optional[str]:
+            if not isinstance(self.default_target_directory, Path) or self.default_target_directory == Path("."):
+                return "default_target_directory must be a non-empty path."
+            if not check_is_absolute_path(self.default_target_directory):
+                return f"default_target_directory must be an absolute path, got: '{self.default_target_directory.as_posix()}'"
+            return None
+
+        def _check_hook_file() -> Optional[str]:
+            if self.hook_file is None:
+                return None
             if not isinstance(self.hook_file, Path):
-                raise ConfigError(f"hook_file must be a Path, got {type(self.hook_file).__name__}")
-            if self.hook_file.anchor and not self.hook_file.is_absolute():
-                raise ConfigError(f"hook_file '{self.hook_file}' must be a relative or valid absolute path.")
+                return f"hook_file must be a Path, got {type(self.hook_file).__name__}"
+            if check_is_partially_anchored_path(self.hook_file):
+                return f"hook_file '{self.hook_file.as_posix()}' must be a relative or valid absolute path."
+            return None
+
+        method_err = choose(
+            not isinstance(self.default_install_method, InstallMethod),
+            f"default_install_method must be 'symlink' or 'copy', got '{self.default_install_method}'",
+            None,
+        )
+        errors = tuple(filter(None, chain(
+                    map(_check_dir_field, self.DIRECTORY_FIELDS),
+                    (_check_default_target(), method_err, _check_hook_file()),
+                )))
+        if errors:
+            raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(cls, data: Any) -> "WorkspaceSectionConfig":
@@ -344,7 +418,20 @@ class WorkspaceSectionConfig(AlwaysTruthy):
         except ValueError as e:
             raise ConfigError(f"default_install_method must be 'symlink' or 'copy', got '{raw_install_method}'") from e
 
-        return cls(
+        # TOML input rule: tier directories in drift_workspace.toml must be strictly relative to drift_root
+        anchored_fields = tuple(filter(
+                lambda f: isinstance(data.get(f), (str, Path)) and not check_is_relative_path(Path(as_posix(data[f]).strip())),
+                cls.DIRECTORY_FIELDS))
+        if anchored_fields:
+            anchored_msgs = tuple(map(
+                    lambda field_name: (
+                        f"{field_name} '{Path(as_posix(data[field_name]).strip()).as_posix()}' "
+                        "under [workspace] must be a relative path."
+                    ),
+                    anchored_fields))
+            raise ConfigError("\n".join(anchored_msgs))
+
+        return cls.create(
             source_directory=data.get("source_directory"),
             render_directory=data.get("render_directory"),
             install_directory=data.get("install_directory"),
@@ -405,22 +492,15 @@ class WorkspaceConfig(AlwaysTruthy):
         render_path_mask: Optional[Union[Path, str]] = None,
         install_path_mask: Optional[Union[Path, str]] = None,
     ) -> None:
-        if workspace is not None and not isinstance(workspace, WorkspaceSectionConfig):
-            raise ConfigError(f"workspace must be a WorkspaceSectionConfig instance, got {type(workspace).__name__}")
-        if settings is not None and not isinstance(settings, SettingsConfig):
-            raise ConfigError(f"settings must be a SettingsConfig instance, got {type(settings).__name__}")
-        if render_engine_configs is not None and not isinstance(render_engine_configs, RenderEngineRegistry):
-            raise ConfigError(f"render_engine_configs must be a RenderEngineRegistry instance, got {type(render_engine_configs).__name__}")
-        if secrets is not None and not isinstance(secrets, SecretsConfig):
-            raise ConfigError(f"secrets must be a SecretsConfig instance, got {type(secrets).__name__}")
         if not isinstance(packages_enable, (dict, Mapping)):
             raise ConfigError("packages_enable must be a dictionary.")
-        if env_resolve is not None and not isinstance(env_resolve, EnvResolve):
-            raise ConfigError(f"env_resolve must be an EnvResolve instance, got {type(env_resolve).__name__}")
-        if render_cache is not None and not isinstance(render_cache, RenderCache):
-            raise ConfigError(f"render_cache must be a RenderCache instance, got {type(render_cache).__name__}")
 
-        self.drift_root = parse_config_path(drift_root, "drift_root").resolve()
+        parsed_root = parse_config_path(drift_root, "drift_root")
+        self.drift_root = branch(
+            check_is_absolute_path(parsed_root),
+            parsed_root.resolve,
+            lambda: parsed_root,
+        )
         self.workspace = when_none(workspace, WorkspaceSectionConfig)
         self.packages_enable = dict(packages_enable)
         self.packages_enable_default = packages_enable_default
@@ -431,31 +511,48 @@ class WorkspaceConfig(AlwaysTruthy):
         self.render_cache = when_none(render_cache, RenderCache)
         self.render_path_mask = parse_optional_config_path(render_path_mask, "render_path_mask", dot_as_none=False)
         self.install_path_mask = parse_optional_config_path(install_path_mask, "install_path_mask", dot_as_none=False)
+        self.validate()
 
     def validate(self) -> None:
-        """Validates workspace configuration values."""
-        if not isinstance(self.drift_root, Path):
-            raise ConfigError("drift_root must be a Path object.")
-        if not isinstance(self.workspace, WorkspaceSectionConfig):
-            raise ConfigError("workspace must be a WorkspaceSectionConfig instance.")
-        self.workspace.validate()
-        if not isinstance(self.packages_enable, dict):
-            raise ConfigError("packages_enable must be a dictionary.")
-        if not isinstance(self.packages_enable_default, bool):
-            raise ConfigError("packages_enable_default must be a boolean.")
-        if not isinstance(self.render_engine_configs, RenderEngineRegistry):
-            raise ConfigError("render_engine_configs must be a RenderEngineRegistry instance.")
-        self.render_engine_configs.validate()
-        if not isinstance(self.secrets, SecretsConfig):
-            raise ConfigError("secrets must be a SecretsConfig instance.")
-        self.secrets.validate()
-        if not isinstance(self.env_resolve, EnvResolve):
-            raise ConfigError("env_resolve must be an EnvResolve instance.")
-        if not isinstance(self.settings, SettingsConfig):
-            raise ConfigError("settings must be a SettingsConfig instance.")
-        self.settings.validate()
-        if not isinstance(self.render_cache, RenderCache):
-            raise ConfigError("render_cache must be a RenderCache instance.")
+        """Validates top-level WorkspaceConfig invariants:
+        - `drift_root` must be a strictly absolute `Path`.
+        - `workspace`, `packages_enable`, `packages_enable_default`, `render_engine_configs`, `secrets`,
+          `env_resolve`, `settings`, and `render_cache` must match their canonical field types.
+        - `render_path_mask` and `install_path_mask` must each be `None` or a strictly absolute `Path`.
+        Collects all independent errors and raises ConfigError.
+        """
+        expected_types: Tuple[Tuple[str, type], ...] = (
+            ("drift_root", Path),
+            ("workspace", WorkspaceSectionConfig),
+            ("packages_enable", dict),
+            ("packages_enable_default", bool),
+            ("render_engine_configs", RenderEngineRegistry),
+            ("secrets", SecretsConfig),
+            ("env_resolve", EnvResolve),
+            ("settings", SettingsConfig),
+            ("render_cache", RenderCache),
+        )
+        root_abs_err = choose(
+            isinstance(self.drift_root, Path) and not check_is_absolute_path(self.drift_root),
+            "drift_root must be an absolute Path.",
+            None,
+        )
+        required_messages = filter(None, (root_abs_err, *check_field_types(self, expected_types)))
+
+        def _check_mask_field(mask_name: str) -> Optional[str]:
+            val = getattr(self, mask_name)
+            if val is None:
+                return None
+            if not isinstance(val, Path):
+                return f"{mask_name} must be a Path or None, got {type(val).__name__}."
+            if not check_is_absolute_path(val):
+                return f"{mask_name} must be an absolute Path when set."
+            return None
+
+        mask_messages = filter(None, map(_check_mask_field, ("render_path_mask", "install_path_mask")))
+        errors = tuple(chain(required_messages, mask_messages))
+        if errors:
+            raise ConfigError("\n".join(errors))
 
     def fetch_secrets(self) -> Dict[str, str]:
         """Fetches and decrypts workspace secrets using this workspace's drift_root and secrets config."""
@@ -519,8 +616,8 @@ class WorkspaceConfig(AlwaysTruthy):
     @staticmethod
     def check_dir_has_package_config(pkg_dir: Path) -> bool:
         """Checks if a package directory contains a readable literal drift_package.toml in .drift/."""
-        cfg_path = pkg_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME
-        return cfg_path.is_file() and os.access(cfg_path, os.R_OK)
+        from .package_loader import check_has_compiled_package_config
+        return check_has_compiled_package_config(pkg_dir)
 
     @classmethod
     def get_package_names_with_config_file_from_dir(cls, custom_dir: Path) -> List[str]:
@@ -550,15 +647,47 @@ class WorkspaceConfig(AlwaysTruthy):
                 )
         return method
 
+    def with_render_sandbox(self, sandbox_render_dir: Path) -> "WorkspaceConfig":
+        """Returns a shallow copy of WorkspaceConfig redirecting render_path to sandbox_render_dir
+        with an isolated RenderCache while preserving canonical render_path_mask and install_path_mask.
+        """
+        assert check_is_absolute_path(sandbox_render_dir), (
+            f"sandbox_render_dir must be an absolute path, got: '{sandbox_render_dir.as_posix()}'."
+        )
+        return replace(
+            self,
+            workspace=replace(
+                self.workspace,
+                render_directory=sandbox_render_dir,
+            ),
+            render_cache=RenderCache(),
+            render_path_mask=when_none(self.render_path_mask, lambda: self.render_path),
+            install_path_mask=when_none(self.install_path_mask, lambda: self.install_path),
+        )
+
+    def with_install_sandbox(self, sandbox_install_dir: Path) -> "WorkspaceConfig":
+        """Returns a shallow copy of WorkspaceConfig redirecting install_path to sandbox_install_dir
+        while preserving canonical install_path_mask.
+        """
+        assert check_is_absolute_path(sandbox_install_dir), (
+            f"sandbox_install_dir must be an absolute path, got: '{sandbox_install_dir.as_posix()}'."
+        )
+        return replace(
+            self,
+            workspace=replace(
+                self.workspace,
+                install_directory=sandbox_install_dir,
+            ),
+            install_path_mask=when_none(self.install_path_mask, lambda: self.install_path),
+        )
+
     def get_drift_package_facts(
         self,
         pkg_name: str,
-        render_dir_override: Optional[Path] = None,
-        install_dir_override: Optional[Path] = None,
         check_symlink: bool = False,
     ) -> Dict[str, str]:
-        render_base = render_dir_override or self.render_path_mask or self.render_path
-        install_base = install_dir_override or self.install_path_mask or self.install_path
+        render_base = when_none(self.render_path_mask, lambda: self.render_path)
+        install_base = when_none(self.install_path_mask, lambda: self.install_path)
         return {
             'drift_package_name': pkg_name,
             'drift_package_source_dir': (self.source_path / pkg_name).as_posix(),
@@ -677,12 +806,12 @@ class WorkspaceConfig(AlwaysTruthy):
             if not missing_ok:
                 if error_context_dir:
                     raise ValueError(
-                        f"Given target packages not found in directory '{error_context_dir}': {remaining_packages}"
+                        f"Given target packages not found in directory '{error_context_dir.as_posix()}': {remaining_packages}"
                     )
                 raise ValueError(f"Given target packages not found: {remaining_packages}")
             for pkg in remaining_packages:
                 if error_context_dir:
-                    logger.info(f"Package '{pkg}' not found in directory '{error_context_dir}'. Skipping.")
+                    logger.info(f"Package '{pkg}' not found in directory '{error_context_dir.as_posix()}'. Skipping.")
                 else:
                     logger.info(f"Package '{pkg}' not found. Skipping.")
 
@@ -697,9 +826,12 @@ class WorkspaceConfig(AlwaysTruthy):
         quiet: bool = False,
     ) -> "WorkspaceConfig":
         """Builds a WorkspaceConfig instance from a parsed TOML dictionary."""
-        root = drift_root
         if not isinstance(data, dict):
             raise ConfigError("Workspace configuration data must be a dictionary.")
+
+        if not isinstance(drift_root, Path) or not check_is_absolute_path(drift_root):
+            raise ConfigError("drift_root must be an absolute Path.")
+        resolved_root = drift_root.resolve()
 
         # Error for unknown top-level sections
         validate_known_keys(
@@ -721,15 +853,30 @@ class WorkspaceConfig(AlwaysTruthy):
             context="workspace configuration",
         )
 
-        packages = {
-            pkg: parse_bool_value(val)
-            for pkg, val in packages_enable_data.items()
-            if pkg != cls.PACKAGES_ENABLE_DEFAULT_KEY
-        }
+        def _parse_enable_entry(pkg: str, val: Any) -> Tuple[Optional[Tuple[str, bool]], Optional[str]]:
+            return capture_config_error(
+                lambda: (pkg, parse_bool_value(val, strict=True, context=f"[packages.enable] '{pkg}'"))
+            )
 
-        packages_enable_default = parse_bool_value(
-            packages_enable_data.get(cls.PACKAGES_ENABLE_DEFAULT_KEY, False)
+        enable_entries, enable_item_errs = partition_config_outcomes(
+            starmap(
+                _parse_enable_entry,
+                star_filter(
+                    lambda pkg, _val: pkg != cls.PACKAGES_ENABLE_DEFAULT_KEY,
+                    packages_enable_data.items(),
+                ),
+            )
         )
+        default_pair, default_err = _parse_enable_entry(
+            cls.PACKAGES_ENABLE_DEFAULT_KEY,
+            packages_enable_data.get(cls.PACKAGES_ENABLE_DEFAULT_KEY, False),
+        )
+        enable_errors: Tuple[str, ...] = tuple(filter(None, (*enable_item_errs, default_err)))
+        if enable_errors:
+            raise ConfigError("\n".join(enable_errors))
+
+        packages: Dict[str, bool] = dict(enable_entries)
+        packages_enable_default = bool(when_not_none(default_pair, lambda pair: pair[1]))
         if not quiet and not packages_enable_default and len(packages) == 0:
             logger.warning("No packages are enabled in the workspace configuration. "
                         + "Consider enabling packages or setting 'DEFAULT = true' under [packages.enable].")
@@ -737,7 +884,7 @@ class WorkspaceConfig(AlwaysTruthy):
         # Parse render engines configurations under [render.*]
         render_engine_configs = RenderEngineRegistry.from_dict(
             data.get("render", {}),
-            base_dir=root.resolve() / CONFIG_DIR_NAME
+            base_dir=resolved_root / CONFIG_DIR_NAME,
         )
 
         # Parse [secrets]
@@ -748,7 +895,7 @@ class WorkspaceConfig(AlwaysTruthy):
             env_res = env_resolve
         else:
             parsed_env = parse_env_dict(data.get("env", {}), context_desc="workspace configuration")
-            secrets_file_dict = fetch_workspace_secrets(root.resolve(), secrets)
+            secrets_file_dict = fetch_workspace_secrets(resolved_root, secrets)
             env_res = resolve_env_configs(
                 parsed_env,
                 lower_layer=branch(
@@ -762,8 +909,8 @@ class WorkspaceConfig(AlwaysTruthy):
         settings_data = data.get("settings", {})
         settings = SettingsConfig.from_dict(settings_data)
 
-        config = cls(
-            drift_root=root.resolve(),
+        return cls(
+            drift_root=resolved_root,
             workspace=workspace_section,
             packages_enable=packages,
             packages_enable_default=packages_enable_default,
@@ -772,8 +919,6 @@ class WorkspaceConfig(AlwaysTruthy):
             env_resolve=env_res,
             settings=settings,
         )
-        config.validate()
-        return config
 
     @classmethod
     def from_workspace_dir(

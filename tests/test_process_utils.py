@@ -13,7 +13,7 @@ from drift.utils.process_utils import (
     assert_can_escalate,
     run_command,
     normalize_windows_drift_env,
-    _resolve_windows_bash_executable,
+    _resolve_windows_shell_executable,
 )
 from drift.core.constants import set_test_mode
 
@@ -234,21 +234,57 @@ class TestProcessUtils(unittest.TestCase):
         self.assertEqual(normalized["PATH"], "C:\\Windows\\System32")
         self.assertEqual(normalized["USER_VAR"], "keep_case")
 
-    def test_resolve_windows_bash_executable(self) -> None:
-        mock_bash = "C:/Program Files/Git/bin/bash.exe"
-        with patch("drift.utils.process_utils._find_windows_bash", return_value=mock_bash):
+    def test_resolve_windows_shell_executable(self) -> None:
+        shell_paths = {
+            "bash": "C:/Program Files/Git/bin/bash.exe",
+            "zsh": "C:/msys64/usr/bin/zsh.exe",
+            "fish": "C:/msys64/usr/bin/fish.exe",
+            "nu": "C:/Users/test_user/AppData/Local/Programs/nu/bin/nu.exe",
+            "pwsh": "C:/Program Files/PowerShell/7/pwsh.exe",
+            "powershell": "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
+        }
+        with patch(
+            "drift.utils.process_utils._find_windows_shell_executable",
+            side_effect=lambda stem, path_env=None: shell_paths.get(stem),
+        ) as mock_find:
             self.assertEqual(
-                _resolve_windows_bash_executable(["bash", "script.sh", "--arg"]),
-                [mock_bash, "script.sh", "--arg"],
+                _resolve_windows_shell_executable(["bash", "script.sh", "--arg"]),
+                [shell_paths["bash"], "script.sh", "--arg"],
             )
             self.assertEqual(
-                _resolve_windows_bash_executable(["bash.exe", "script.sh"]),
-                [mock_bash, "script.sh"],
+                _resolve_windows_shell_executable(["bash.exe", "script.sh"]),
+                [shell_paths["bash"], "script.sh"],
             )
             self.assertEqual(
-                _resolve_windows_bash_executable(["python", "script.py"]),
+                _resolve_windows_shell_executable(["zsh", "script.zsh"]),
+                [shell_paths["zsh"], "script.zsh"],
+            )
+            self.assertEqual(
+                _resolve_windows_shell_executable(["fish", "script.fish"]),
+                [shell_paths["fish"], "script.fish"],
+            )
+            self.assertEqual(
+                _resolve_windows_shell_executable(["nu", "script.nu"], env={"Path": "C:/custom/bin"}),
+                [shell_paths["nu"], "script.nu"],
+            )
+            self.assertEqual(mock_find.call_args.kwargs.get("path_env"), "C:/custom/bin")
+            self.assertEqual(
+                _resolve_windows_shell_executable(["nu.exe", "script.nu"]),
+                [shell_paths["nu"], "script.nu"],
+            )
+            self.assertEqual(
+                _resolve_windows_shell_executable(["pwsh", "-NoProfile", "-File", "script.ps1"]),
+                [shell_paths["pwsh"], "-NoProfile", "-File", "script.ps1"],
+            )
+            self.assertEqual(
+                _resolve_windows_shell_executable(["powershell.exe", "-File", "script.ps1"]),
+                [shell_paths["powershell"], "-File", "script.ps1"],
+            )
+            self.assertEqual(
+                _resolve_windows_shell_executable(["python", "script.py"]),
                 ["python", "script.py"],
             )
+            self.assertEqual(_resolve_windows_shell_executable([]), [])
 
     def test_windows_admin_privilege_error(self) -> None:
         from drift.core.exceptions import AdminPrivilegeError, DriftError
@@ -265,6 +301,15 @@ class TestProcessUtils(unittest.TestCase):
                 assert_can_escalate()
             self.assertIsInstance(ctx2.exception, DriftError)
             self.assertIsInstance(ctx2.exception, PermissionError)
+
+    def test_decode_process_stream(self) -> None:
+        from drift.utils.process_utils import decode_process_stream
+        self.assertEqual(decode_process_stream(None), "")
+        self.assertEqual(decode_process_stream("plain text"), "plain text")
+        self.assertEqual(decode_process_stream("héllo".encode("utf-8")), "héllo")
+        self.assertEqual(decode_process_stream("héllo".encode("latin-1"), encoding="latin-1"), "héllo")
+        # Invalid bytes replace cleanly without raising UnicodeDecodeError
+        self.assertIn("\ufffd", decode_process_stream(b"\xff\xfe", encoding="utf-8"))
 
 
 if __name__ == "__main__":

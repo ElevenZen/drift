@@ -4,40 +4,74 @@ Provides helpers for safely accessing, traversing, setting, validating, and coer
 configuration mappings and values across Drift packages and workspace configs.
 """
 
-import shlex
+from collections import Counter
+import difflib
+from itertools import starmap
 from pathlib import Path
-from typing import Any, Iterable, List, Optional, Mapping, Sequence, Union, cast
+import shlex
+from types import MappingProxyType
+from typing import Any, Callable, Dict, Hashable, Iterable, List, Optional, Mapping, Sequence, Tuple, Type, TypeVar, Union, cast
 
 from ..core.exceptions import ConfigError
 from .func_utils import (
     branch,
+    choose,
+    star_filter,
+    when_none,
     when_not_none,
 )
 from .path_utils import (
+    check_is_absolute_path,
     check_is_partially_anchored_path,
     expand_path,
     is_relative_to,
 )
 
+_T = TypeVar("_T")
+_K = TypeVar("_K", bound=Hashable)
 
-def get_first_from(
-    data: Optional[Mapping[str, Any]],
-    keys: Iterable[str],
-    default: Any = None,
-) -> Any:
-    """Retrieves the first present value from a dictionary using an iterable of alternative key names.
+_COMMON_KEY_SYNONYMS: Mapping[str, str] = MappingProxyType(
+    {
+        "overwrite": "override",
+        "binaries": "binary",
+        "ips": "ip",
+        "ip_address": "ip",
+        "ip_addresses": "ip",
+        "win": "windows",
+        "win32": "windows",
+        "winos": "windows",
+        "target_directory_win": "target_directory_windows",
+        "target_directory_win32": "target_directory_windows",
+        "target_directory_winos": "target_directory_windows",
+        "commands": "command",
+        "preflight_checks": "preflight_check",
+        "allow_symlink_on_windows": "enable_symlink_on_windows",
+        "allow_symlinks_on_windows": "enable_symlink_on_windows",
+        "enable_symlinks_on_windows": "enable_symlink_on_windows",
+        "hook_encoding": "hook_output_encoding",
+        "hooks_encoding": "hook_output_encoding",
+        "hooks_output_encoding": "hook_output_encoding",
+        "inject_hook_non_interactive_envs": "hook_inject_non_interactive_envs",
+        "inject_hook_non_interactive_env": "hook_inject_non_interactive_envs",
+        "hook_inject_non_interactive_env": "hook_inject_non_interactive_envs",
+        "ensure_hook_executable_in_src": "ensure_hooks_executable_in_src",
+        "ensure_hooks_executable_in_source": "ensure_hooks_executable_in_src",
+        "ensure_hook_executable_in_source": "ensure_hooks_executable_in_src",
+    }
+)
 
-    Args:
-        data: Dictionary or mapping to search for keys.
-        keys: Candidate keys in order of precedence (can be a generator, tuple, list, etc.).
-        default: Fallback value if none of the candidate keys are present in data.
 
-    Returns:
-        The value of the first matching key in data, or default if no keys match.
-    """
-    if not isinstance(data, (dict, Mapping)):
-        return default
-    return next((data[key] for key in keys if key in data), default)
+def suggest_closest_key(unknown_key: Any, known_keys: Iterable[str]) -> Optional[str]:
+    """Returns the closest canonical key name for `unknown_key` from `known_keys`, or `None`."""
+    if not isinstance(unknown_key, str) or not unknown_key:
+        return None
+    known_tuple: Tuple[str, ...] = tuple(known_keys)
+    known_set = frozenset(known_tuple)
+    synonym = _COMMON_KEY_SYNONYMS.get(unknown_key)
+    if synonym is not None and synonym in known_set:
+        return synonym
+    matches = difflib.get_close_matches(unknown_key, known_tuple, n=1, cutoff=0.6)
+    return branch(bool(matches), lambda: matches[0], lambda: None)
 
 
 def get_nested_from(
@@ -167,30 +201,106 @@ def validate_known_keys(
     if not data or not isinstance(data, (dict, Mapping)):
         return
 
-    known_set = set(known_keys)
-    unknown_keys = list(filter(lambda k: k not in known_set, data.keys()))
+    known_tuple: Tuple[str, ...] = tuple(known_keys)
+    known_set = frozenset(known_tuple)
+    unknown_keys: Tuple[Any, ...] = tuple(filter(lambda k: k not in known_set, data.keys()))
     if not unknown_keys:
         return
 
-    keys_str = ", ".join(f"'{k}'" for k in unknown_keys)
-    if message_prefix is not None:
-        prefix = message_prefix
-    elif context:
-        prefix = f"Unknown option under {context}"
-    else:
-        prefix = "Unknown option"
+    keys_str = ", ".join(map(lambda k: f"'{k}'", unknown_keys))
+    prefix = branch(
+        message_prefix is not None,
+        lambda: cast(str, message_prefix),
+        bool(context),
+        lambda: f"Unknown option under {context}",
+        lambda: "Unknown option",
+    )
+    hints: Tuple[str, ...] = tuple(
+        filter(
+            None,
+            map(
+                lambda k: when_not_none(
+                    suggest_closest_key(k, known_tuple),
+                    lambda match: choose(
+                        len(unknown_keys) == 1,
+                        f"Did you mean '{match}'?",
+                        f"'{k}' -> '{match}'",
+                    ),
+                ),
+                unknown_keys,
+            ),
+        )
+    )
+    hint_str = branch(
+        not hints,
+        lambda: "",
+        len(unknown_keys) == 1,
+        lambda: f". {hints[0]}",
+        lambda: f". Did you mean: {', '.join(hints)}?",
+    )
+    raise ConfigError(f"{prefix}: {keys_str}{suffix}{hint_str}")
 
-    raise ConfigError(f"{prefix}: {keys_str}{suffix}")
+
+def parse_string_or_list_field(
+    raw_val: Any,
+    field_name: str,
+    *,
+    context: str = "",
+    suffix: str = "",
+) -> Tuple[str, ...]:
+    """Parses an optional scalar string or list/tuple of strings into `Tuple[str, ...]`, rejecting empty strings."""
+    ctx_phrase = branch(bool(context), lambda: f" under {context.strip()}", lambda: "")
+    if raw_val is None:
+        return ()
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if not stripped:
+            raise ConfigError(f"'{field_name}'{ctx_phrase} cannot be an empty string{suffix}.")
+        return (stripped,)
+    if isinstance(raw_val, (list, tuple)):
+        if not all(isinstance(item, str) for item in raw_val):
+            raise ConfigError(f"Items in '{field_name}' must be strings{suffix}.")
+        stripped_items: Tuple[str, ...] = tuple(map(str.strip, raw_val))
+        if not all(bool(item) for item in stripped_items):
+            raise ConfigError(f"Items in '{field_name}'{ctx_phrase} cannot be empty strings{suffix}.")
+        return stripped_items
+    raise ConfigError(f"'{field_name}'{ctx_phrase} must be a string or list of strings{suffix}.")
 
 
-def set_nested_val(data: dict, keys: list, value: Any) -> None:
-    """Sets a value in a nested dictionary given a list of keys."""
-    current = data
-    for key in keys[:-1]:
-        if key not in current or not isinstance(current[key], dict):
-            current[key] = {}
-        current = current[key]
-    current[keys[-1]] = value
+def load_known_table_fields(
+    data: Mapping[str, Any],
+    field_parsers: Mapping[str, Callable[[Any], Any]],
+    *,
+    known_keys: Optional[Iterable[str]] = None,
+    context: str = "",
+    message_prefix: Optional[str] = None,
+    suffix: str = "",
+) -> Dict[str, Any]:
+    """Validates `known_keys` and evaluates all `field_parsers` in a single multi-error pass.
+
+    Aggregates any unknown-key `ConfigError` alongside every independent field parser `ConfigError`,
+    raising one joined `ConfigError` on failure or returning `{field_name: parsed_value}` on success.
+    """
+    effective_known: Iterable[str] = when_none(known_keys, lambda: field_parsers.keys())
+    _, unknown_err = capture_config_error(
+        lambda: validate_known_keys(
+            data,
+            effective_known,
+            context=context,
+            message_prefix=message_prefix,
+            suffix=suffix,
+        )
+    )
+
+    def _run_field(field_name: str, parser: Callable[[Any], Any]) -> Tuple[Optional[Tuple[str, Any]], Optional[str]]:
+        val, err = capture_config_error(lambda: parser(data.get(field_name)))
+        return branch(err is not None, lambda: (None, err), lambda: ((field_name, val), None))
+
+    parsed_pairs, field_errs = partition_config_outcomes(starmap(_run_field, field_parsers.items()))
+    all_errs: Tuple[str, ...] = tuple(filter(None, (unknown_err, *field_errs)))
+    if all_errs:
+        raise ConfigError("\n".join(all_errs))
+    return dict(parsed_pairs)
 
 
 def parse_command_tokens(
@@ -291,17 +401,17 @@ def resolve_path_within_base_dir(
     ctx = branch(bool(context), lambda: f" {context.strip()}", lambda: "")
     if check_is_partially_anchored_path(path):
         raise ConfigError(
-            f"{field_name}{ctx} '{path}' cannot resolve outside base directory '{base_dir}'."
+            f"{field_name}{ctx} '{path.as_posix()}' cannot resolve outside base directory '{base_dir.as_posix()}'."
         )
     resolved_base = base_dir.resolve()
-    resolved_path = branch(bool(path.anchor), lambda: path, lambda: base_dir / path).resolve()
+    resolved_path = branch(check_is_absolute_path(path), lambda: path, lambda: base_dir / path).resolve()
     if not is_relative_to(resolved_path, resolved_base):
         raise ConfigError(
-            f"{field_name}{ctx} '{path}' cannot resolve outside base directory '{base_dir}'."
+            f"{field_name}{ctx} '{path.as_posix()}' cannot resolve outside base directory '{base_dir.as_posix()}'."
         )
     if resolved_path == resolved_base:
         raise ConfigError(
-            f"{field_name}{ctx} '{path}' cannot be the base directory itself."
+            f"{field_name}{ctx} '{path.as_posix()}' cannot be the base directory itself."
         )
     return resolved_path
 
@@ -339,13 +449,95 @@ def parse_optional_config_path(
             return None
         if base_dir is None:
             return path
-        return branch(
-            must_be_inside_base,
-            lambda: resolve_path_within_base_dir(path, base_dir, field_name=field_name, context=context),
-            lambda: branch(bool(path.anchor), lambda: path, lambda: (base_dir / path).resolve()),
-        )
+        resolved_base: Path = base_dir
+        if must_be_inside_base:
+            return resolve_path_within_base_dir(path, resolved_base, field_name=field_name, context=context)
+        if check_is_partially_anchored_path(path):
+            ctx = branch(bool(context), lambda: f" {context.strip()}", lambda: "")
+            raise ConfigError(
+                f"{field_name} must be an absolute Path or relative path{ctx}, got '{path.as_posix()}'."
+            )
+        return branch(check_is_absolute_path(path), lambda: path, lambda: (resolved_base / path).resolve())
 
     return when_not_none(raw_val, _coerce)
+
+
+def capture_config_error(fn: Callable[[], _T]) -> Tuple[Optional[_T], Optional[str]]:
+    """Invokes `fn()`, returning `(result, None)` on success or `(None, str(exc))` on `ConfigError`."""
+    try:
+        return fn(), None
+    except ConfigError as exc:
+        return None, str(exc)
+
+
+def partition_config_outcomes(
+    outcomes: Iterable[Tuple[Optional[_T], Optional[str]]],
+) -> Tuple[Tuple[_T, ...], Tuple[str, ...]]:
+    """Splits `(value, err)` outcomes into `(valid_values, error_messages)` tuples in a single pass."""
+    materialized: Tuple[Tuple[Optional[_T], Optional[str]], ...] = tuple(outcomes)
+    values: Tuple[_T, ...] = tuple(val for val, _err in materialized if val is not None)
+    errors: Tuple[str, ...] = tuple(err for _val, err in materialized if err is not None)
+    return values, errors
+
+
+def check_bool_fields(
+    obj: Any,
+    field_names: Iterable[str],
+    context: str = "",
+    prefix: str = "",
+) -> Tuple[str, ...]:
+    """Validates that every named attribute on `obj` is a strict `bool` instance, returning all error messages."""
+    ctx = branch(bool(context), lambda: f" {context.strip()}", lambda: "")
+    return tuple(
+        f"{prefix}{name} must be a boolean{ctx}, got {type(getattr(obj, name)).__name__}."
+        for name in field_names
+        if not isinstance(getattr(obj, name), bool)
+    )
+
+
+def check_field_types(
+    obj: Any,
+    field_specs: Iterable[Tuple[str, Type[Any]]],
+    context: str = "",
+    allow_none: bool = False,
+    prefix: str = "",
+) -> Tuple[str, ...]:
+    """Validates `(field_name, expected_type)` attributes on `obj` (rejecting `bool` for `int`/`float`),
+    returning all independent error messages.
+    """
+    ctx = branch(bool(context), lambda: f" {context.strip()}", lambda: "")
+
+    def _check_one(name: str, expected: Type[Any]) -> Optional[str]:
+        val = getattr(obj, name)
+        if allow_none and val is None:
+            return None
+        is_bool_leak = expected in (int, float) and isinstance(val, bool)
+        if not isinstance(val, expected) or is_bool_leak:
+            shape = choose(
+                allow_none,
+                f"{expected.__name__} or None",
+                f"{expected.__name__} instance",
+            )
+            return f"{prefix}{name} must be a {shape}{ctx}, got {type(val).__name__}."
+        return None
+
+    return tuple(filter(None, starmap(_check_one, field_specs)))
+
+
+def check_duplicate_keys(
+    items: Iterable[_T],
+    key_fn: Callable[[_T], _K],
+    format_err: Callable[[_K], str],
+) -> Tuple[str, ...]:
+    """Returns formatted error messages for any duplicate keys produced by `key_fn` across `items`."""
+    counts = Counter(map(key_fn, items))
+    return tuple(
+        starmap(
+            lambda key, _count: format_err(key),
+            star_filter(lambda _key, count: count > 1, counts.items()),
+        )
+    )
+
 
 
 

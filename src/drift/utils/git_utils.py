@@ -211,10 +211,18 @@ def commit_repo_changes(
     target_pkgs: Sequence[str] = (),
     repo_name: str = "repository",
 ) -> bool:
-    """
-    Stages and commits changes in a git repository.
+    """Stages and commits changes in a git repository.
+
     Handles pathspec existence and git tracking for scoped commits.
-    Returns True if a commit was made, False otherwise.
+
+    Args:
+        repo_path: Root path of the target Git repository.
+        commit_message: Commit message string.
+        target_pkgs: Package names to scope staging/committing to; an empty sequence ``()`` stages and commits all repository changes.
+        repo_name: Human-readable repository label for error messages.
+
+    Returns:
+        True if a commit was made, False otherwise.
     """
     if not repo_path.exists():
         raise FileNotFoundError(f"{repo_name} directory does not exist: {repo_path}")

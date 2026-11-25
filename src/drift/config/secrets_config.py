@@ -12,8 +12,9 @@ Layer 2: Workspace Secrets Provider Execution
 Layer 1: [secrets] Section Model & Field Parsers
     SecretsConfig (Dataclass)
         - decrypt_command, secrets_file, key_file
-        - validate(): Placeholder (`%i`, `%s`) and 3-state hybrid path validation
-        - from_dict(data): Declarative dictionary constructor
+        - validate(): Multi-error placeholder (`%i`, `%s`) and 3-state hybrid path validation
+        - resolve_secrets_file(drift_root) / resolve_key_file(drift_root) -> _resolve_config_file(...)
+        - create(...) / from_dict(data): Declarative normalization and dictionary constructors
     parse_decrypt_command(raw_cmd)
 ===============================================================================
 """
@@ -21,7 +22,8 @@ Layer 1: [secrets] Section Model & Field Parsers
 from __future__ import annotations
 
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from itertools import chain, starmap
 from pathlib import Path
 from typing import (
     Any,
@@ -38,19 +40,19 @@ from typing import (
 from ..core.constants import CONFIG_DIR_NAME, SECRETS_ENV_FILE_NAME
 from ..core.exceptions import ConfigError
 from ..core.mixins import AlwaysTruthy
+from ..utils.config_utils import (
+    load_known_table_fields,
+    parse_command_tokens,
+    parse_optional_config_path,
+)
+from ..utils.env_utils import parse_env_text, read_plain_secrets_file
 from ..utils.func_utils import (
     branch,
     choose,
     when_none,
     when_not_none,
 )
-from ..utils.config_utils import (
-    parse_command_tokens,
-    parse_optional_config_path,
-    validate_known_keys,
-)
-from ..utils.env_utils import parse_env_text, read_plain_secrets_file
-from ..utils.path_utils import check_is_partially_anchored_path
+from ..utils.path_utils import check_is_partially_anchored_path, resolve_hybrid_path
 from ..utils.process_utils import run_command
 
 
@@ -59,7 +61,29 @@ def parse_decrypt_command(raw_cmd: Any) -> List[str]:
     return parse_command_tokens(raw_cmd, field_name="decrypt_command", context="under [secrets]")
 
 
-@dataclass
+def _parse_secrets_path(raw_val: Optional[Union[Path, str]], field_name: str) -> Optional[Path]:
+    """Normalizes an optional [secrets] path field with tilde/env expansion and '.' -> None."""
+    return parse_optional_config_path(
+        raw_val,
+        field_name=field_name,
+        expand=True,
+        dot_as_none=True,
+        context="under [secrets]",
+    )
+
+
+def _check_secrets_path_field(val: Any, field_name: str) -> Optional[str]:
+    """Returns a validation error message if an optional [secrets] Path field is malformed, else None."""
+    if val is None:
+        return None
+    if not isinstance(val, Path):
+        return f"{field_name} under [secrets] must be a Path, got {type(val).__name__}."
+    if check_is_partially_anchored_path(val):
+        return f"{field_name} '{val.as_posix()}' under [secrets] must be a relative or valid absolute path."
+    return None
+
+
+@dataclass(frozen=True)
 class SecretsConfig(AlwaysTruthy):
     """Represents options defined under the [secrets] section in drift_workspace.toml."""
     KNOWN_KEYS: ClassVar[Tuple[str, ...]] = (
@@ -68,30 +92,25 @@ class SecretsConfig(AlwaysTruthy):
         "key_file",
     )
 
-    decrypt_command: List[str] = field(default_factory=list)
+    decrypt_command: Tuple[str, ...] = ()
     secrets_file: Optional[Path] = None
     key_file: Optional[Path] = None
 
-    def __init__(
-        self,
+    def __post_init__(self) -> None:
+        self.validate()
+
+    @classmethod
+    def create(
+        cls,
         decrypt_command: Union[str, Sequence[str], None] = None,
         secrets_file: Optional[Union[Path, str]] = None,
         key_file: Optional[Union[Path, str]] = None,
-    ) -> None:
-        self.decrypt_command = parse_decrypt_command(decrypt_command)
-        self.secrets_file = parse_optional_config_path(
-            secrets_file,
-            field_name="secrets_file",
-            expand=True,
-            dot_as_none=True,
-            context="under [secrets]",
-        )
-        self.key_file = parse_optional_config_path(
-            key_file,
-            field_name="key_file",
-            expand=True,
-            dot_as_none=True,
-            context="under [secrets]",
+    ) -> "SecretsConfig":
+        """Normalizes raw command/path inputs and constructs a validated SecretsConfig."""
+        return cls(
+            decrypt_command=tuple(parse_decrypt_command(decrypt_command)),
+            secrets_file=_parse_secrets_path(secrets_file, "secrets_file"),
+            key_file=_parse_secrets_path(key_file, "key_file"),
         )
 
     @property
@@ -104,68 +123,101 @@ class SecretsConfig(AlwaysTruthy):
         """Returns True if decrypt_command references the '%i' key file placeholder."""
         return any("%i" in token for token in self.decrypt_command)
 
-    def resolve_secrets_file(self, drift_root: Path) -> Optional[Path]:
-        """Resolves secrets_file against drift_root/config if relative, or returns it directly if absolute."""
+    def _resolve_config_file(
+        self,
+        path: Optional[Path],
+        field_name: str,
+        drift_root: Path,
+    ) -> Optional[Path]:
+        """Resolves an optional [secrets] file path against drift_root/config when relative."""
         base_dir = Path(drift_root).resolve() / CONFIG_DIR_NAME
         return when_not_none(
-            self.secrets_file,
-            lambda p: branch(bool(p.anchor), lambda: p, lambda: base_dir / p),
+            path,
+            lambda p: resolve_hybrid_path(
+                p,
+                base_dir,
+                field_desc=f"{field_name} under [secrets]",
+                error_cls=ConfigError,
+            ),
         )
+
+    def resolve_secrets_file(self, drift_root: Path) -> Optional[Path]:
+        """Resolves secrets_file against drift_root/config if relative, or returns it directly if absolute."""
+        return self._resolve_config_file(self.secrets_file, "secrets_file", drift_root)
 
     def resolve_key_file(self, drift_root: Path) -> Optional[Path]:
         """Resolves key_file against drift_root/config if relative, or returns it directly if absolute."""
-        base_dir = Path(drift_root).resolve() / CONFIG_DIR_NAME
-        return when_not_none(
-            self.key_file,
-            lambda p: branch(bool(p.anchor), lambda: p, lambda: base_dir / p),
-        )
+        return self._resolve_config_file(self.key_file, "key_file", drift_root)
 
     def validate(self) -> None:
-        """Validates [secrets] section configuration values."""
-        if not isinstance(self.decrypt_command, list) or not all(
+        """Validates canonical SecretsConfig invariants:
+        - `decrypt_command` must be a `tuple` of non-empty stripped `str` tokens.
+        - `secrets_file` and `key_file` must each be `None` or a non-partially-anchored `Path`.
+        - `secrets_file` is required when `%s` appears in `decrypt_command`; `key_file` is required when `%i` appears.
+        Collects all independent violations and raises ConfigError.
+        """
+        valid_cmd = isinstance(self.decrypt_command, tuple) and all(
             isinstance(token, str) and bool(token.strip()) for token in self.decrypt_command
-        ):
-            raise ConfigError("decrypt_command under [secrets] must be a list of non-empty strings.")
-        if self.secrets_file is not None:
-            if not isinstance(self.secrets_file, Path):
-                raise ConfigError(
-                    f"secrets_file under [secrets] must be a Path, got {type(self.secrets_file).__name__}."
-                )
-            if check_is_partially_anchored_path(self.secrets_file):
-                raise ConfigError(
-                    f"secrets_file '{self.secrets_file}' under [secrets] must be a relative or valid absolute path."
-                )
-        if self.key_file is not None:
-            if not isinstance(self.key_file, Path):
-                raise ConfigError(
-                    f"key_file under [secrets] must be a Path, got {type(self.key_file).__name__}."
-                )
-            if check_is_partially_anchored_path(self.key_file):
-                raise ConfigError(
-                    f"key_file '{self.key_file}' under [secrets] must be a relative or valid absolute path."
-                )
-        if self.requires_secrets_file and self.secrets_file is None:
-            raise ConfigError("secrets_file must be specified under [secrets] when '%s' is used in decrypt_command.")
-        if self.requires_key_file and self.key_file is None:
-            raise ConfigError("key_file must be specified under [secrets] when '%i' is used in decrypt_command.")
+        )
+        cmd_err = choose(
+            not valid_cmd,
+            "decrypt_command under [secrets] must be a sequence of non-empty strings.",
+            None,
+        )
+        path_errs = starmap(
+            _check_secrets_path_field,
+            (
+                (self.secrets_file, "secrets_file"),
+                (self.key_file, "key_file"),
+            ),
+        )
+        placeholder_errs = branch(
+            valid_cmd,
+            lambda: (
+                choose(
+                    self.requires_secrets_file and self.secrets_file is None,
+                    "secrets_file must be specified under [secrets] when '%s' is used in decrypt_command.",
+                    None,
+                ),
+                choose(
+                    self.requires_key_file and self.key_file is None,
+                    "key_file must be specified under [secrets] when '%i' is used in decrypt_command.",
+                    None,
+                ),
+            ),
+            lambda: (),
+        )
+        errors = tuple(filter(None, chain((cmd_err,), path_errs, placeholder_errs)))
+        if errors:
+            raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(cls, data: Any) -> "SecretsConfig":
-        """Builds a SecretsConfig instance from a parsed TOML dictionary."""
+        """Builds a SecretsConfig instance from a parsed TOML dictionary (aggregating all independent errors)."""
         if data is None:
             return cls()
         if not isinstance(data, dict):
             raise ConfigError("[secrets] must be a TOML table.")
         if not data:
             return cls()
-        validate_known_keys(data, cls.KNOWN_KEYS, context="[secrets]")
-        cfg = cls(
-            decrypt_command=data.get("decrypt_command"),
-            secrets_file=data.get("secrets_file"),
-            key_file=data.get("key_file"),
+        parsed = load_known_table_fields(
+            data,
+            {
+                "decrypt_command": lambda v: tuple(parse_decrypt_command(v)),
+                "secrets_file": lambda v: _parse_secrets_path(v, "secrets_file"),
+                "key_file": lambda v: _parse_secrets_path(v, "key_file"),
+            },
+            known_keys=cls.KNOWN_KEYS,
+            context="[secrets]",
         )
-        cfg.validate()
-        return cfg
+        return cls(**parsed)
+
+
+def _assert_optional_secrets_file_exists(resolved_path: Optional[Path], field_name: str) -> Optional[str]:
+    """Returns an error string if a configured [secrets] file path is missing on disk, else None."""
+    if resolved_path is not None and not resolved_path.is_file():
+        return f"Configured {field_name} '{resolved_path.as_posix()}' under [secrets] does not exist."
+    return None
 
 
 def fetch_workspace_secrets(
@@ -189,7 +241,6 @@ def fetch_workspace_secrets(
         )
     root = Path(drift_root).resolve()
     cfg = when_none(secrets_config, SecretsConfig)
-    cfg.validate()
 
     if not cfg.decrypt_command:
         return branch(
@@ -199,12 +250,21 @@ def fetch_workspace_secrets(
         )
 
     secrets_path = cfg.resolve_secrets_file(root)
-    if secrets_path is not None and not secrets_path.is_file():
-        raise ConfigError(f"Configured secrets_file '{secrets_path}' under [secrets] does not exist.")
-
     key_path = cfg.resolve_key_file(root)
-    if key_path is not None and not key_path.is_file():
-        raise ConfigError(f"Configured key_file '{key_path}' under [secrets] does not exist.")
+    missing_errors = tuple(
+        filter(
+            None,
+            starmap(
+                _assert_optional_secrets_file_exists,
+                (
+                    (secrets_path, "secrets_file"),
+                    (key_path, "key_file"),
+                ),
+            ),
+        )
+    )
+    if missing_errors:
+        raise ConfigError("\n".join(missing_errors))
 
     def _substitute_token(token: str) -> str:
         with_key = branch(

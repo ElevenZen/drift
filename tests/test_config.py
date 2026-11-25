@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 from pathlib import Path
+from types import MappingProxyType
 from typing import cast, Any, Dict, List, Optional
 from drift.core.constants import (
     CONFIG_DIR_NAME,
@@ -13,6 +14,7 @@ from drift.core.constants import (
     DRIFT_INTERNAL_DIR_NAME,
     DEFAULT_HOOK_TIMEOUT,
     InstallMethod,
+    PackageTier,
     set_test_mode,
 )
 from drift.utils.toml_utils import parse_toml
@@ -27,8 +29,10 @@ from drift.utils.func_utils import (
     when_none,
 )
 from drift.utils.config_utils import (
-    get_first_from,
     get_nested_from,
+    load_known_table_fields,
+    parse_string_or_list_field,
+    suggest_closest_key,
     validate_known_keys,
     parse_bool_value,
 )
@@ -43,8 +47,10 @@ from drift.config.workspace_loader import (
 )
 from drift.config.render_engine_config import (
     RenderEngineConfig,
+    RenderEngineOverride,
     RenderEngineRegistry,
     RenderSourceMatch,
+    parse_render_engine_overrides,
 )
 from drift.utils.env_utils import EnvConfig, EnvResolve
 from drift.config.package_config import (
@@ -57,6 +63,10 @@ from drift.config.package_requirements import (
     PackageRequirements,
 )
 from drift.config.package_hooks import (
+    HookCommand,
+    HookCommandKind,
+    PackageContext,
+    HookSpec,
     PackageHooks,
 )
 from drift.config.package_loader import (
@@ -65,7 +75,7 @@ from drift.config.package_loader import (
     load_package_config_from_render_dir,
     load_package_config_for_install,
 )
-from tests.test_utils import add_envst
+from tests.test_utils import add_envst, make_package_hooks, make_test_package_context
 
 package_config_template_name = add_envst(PACKAGE_CONFIG_FILE_NAME)
 
@@ -94,28 +104,38 @@ class TestConfigParser(unittest.TestCase):
         self.assertEqual(trues, [])
         self.assertEqual(falses, [])
 
-    def test_get_first_from(self) -> None:
-        data = {"alias_b": "value_b", "disabled_flag": False}
-        self.assertEqual(get_first_from(data, ["alias_a", "alias_b", "alias_c"]), "value_b")
-        self.assertEqual(get_first_from(data, ["disabled_flag", "other"]), False)
-        self.assertIsNone(get_first_from(data, ["nonexistent_a", "nonexistent_b"]))
-        self.assertEqual(get_first_from(data, ["nonexistent"], default="fallback"), "fallback")
-        self.assertEqual(get_first_from(None, ["key"], default="fallback"), "fallback")
+    def test_suggest_closest_key_and_load_known_table_fields(self) -> None:
+        self.assertEqual(suggest_closest_key("ips", ("os", "ip")), "ip")
+        self.assertEqual(suggest_closest_key("ip_addresses", ("os", "ip")), "ip")
+        self.assertEqual(suggest_closest_key("binaries", ("os", "binary")), "binary")
+        self.assertEqual(suggest_closest_key("commands", ("command", "timeout")), "command")
+        self.assertEqual(suggest_closest_key("preflight_checks", ("preflight_check", "timeout")), "preflight_check")
+        self.assertEqual(suggest_closest_key("win", ("windows", "custom")), "windows")
+        self.assertEqual(suggest_closest_key("overwrite", ("override", "default")), "override")
+        self.assertIsNone(suggest_closest_key("completely_unrelated_xyz", ("os", "arch")))
+        self.assertIsNone(suggest_closest_key(123, ("os", "arch")))
 
-        # Generator expression support (lazy, unmaterialized)
-        key_gen = (k for k in ["missing_1", "alias_b", "unreachable"])
-        self.assertEqual(get_first_from(data, key_gen), "value_b")
+        self.assertEqual(parse_string_or_list_field("linux", "os"), ("linux",))
+        self.assertEqual(parse_string_or_list_field([" linux ", "darwin"], "os"), ("linux", "darwin"))
+        self.assertEqual(parse_string_or_list_field([], "os"), ())
+        for bad_empty in ("", "   ", [""], ["git", "  "]):
+            with self.assertRaises(ConfigError):
+                parse_string_or_list_field(bad_empty, "os", context="requirements")
 
-        # Verify lazy short-circuiting: generator is not consumed past the first match
-        consumed = []
-        def track_gen():
-            for k in ["missing_1", "alias_b", "never_reached"]:
-                consumed.append(k)
-                yield k
-
-        val = get_first_from(data, track_gen())
-        self.assertEqual(val, "value_b")
-        self.assertEqual(consumed, ["missing_1", "alias_b"])
+        with self.assertRaises(ConfigError) as cm_agg:
+            load_known_table_fields(
+                {"ips": "10.0.0.1", "os": "", "arch": 123},
+                {
+                    "os": lambda v: parse_string_or_list_field(v, "os", context="requirements"),
+                    "arch": lambda v: parse_string_or_list_field(v, "arch", context="requirements"),
+                    "ip": lambda v: parse_string_or_list_field(v, "ip", context="requirements"),
+                },
+                context="requirements",
+            )
+        agg_msg = str(cm_agg.exception)
+        self.assertIn("Did you mean 'ip'?", agg_msg)
+        self.assertIn("'os' under requirements cannot be an empty string", agg_msg)
+        self.assertIn("'arch' under requirements must be a string or list of strings", agg_msg)
 
     def test_get_nested_from(self) -> None:
         data = {
@@ -326,8 +346,8 @@ class TestConfigClasses(unittest.TestCase):
             directory = Path(temp_dir).resolve()
             
             # Setup engines
-            engine = RenderEngineConfig(name="envsubst", input_file=Path("env.sh"), suffix="envst", render_command=["cmd"])
-            config = WorkspaceConfig(drift_root=directory, render_engine_configs=RenderEngineRegistry({"envsubst": engine}))
+            engine = RenderEngineConfig(name="envsubst", input_file=Path("env.sh"), suffix="envst", render_command=("cmd",))
+            config = WorkspaceConfig(drift_root=directory, render_engine_configs=RenderEngineRegistry([engine]))
             
             targets = ["config.toml", "settings.json"]
             
@@ -347,11 +367,29 @@ class TestConfigClasses(unittest.TestCase):
             match = config.render_engine_configs.find_source_file_for_rendered_names(directory, targets)
             self.assertEqual(match, RenderSourceMatch(path=p2, engine=engine, target_name="config.toml"))
 
-            # 4. Static exists (takes precedence over template)
+            # 4. Static exists (takes precedence over template for single-match, while multi-match returns both in order)
             p_static = directory / "config.toml"
             p_static.touch()
             match = config.render_engine_configs.find_source_file_for_rendered_names(directory, targets)
             self.assertEqual(match, RenderSourceMatch(path=p_static, engine=None, target_name="config.toml"))
+            all_matches = config.render_engine_configs.find_source_files_for_rendered_names(directory, targets)
+            self.assertEqual(
+                all_matches,
+                (
+                    RenderSourceMatch(path=p_static, engine=None, target_name="config.toml"),
+                    RenderSourceMatch(path=p2, engine=engine, target_name="config.toml"),
+                ),
+            )
+            self.assertEqual(
+                config.render_engine_configs.find_source_paths_for_rendered_names(directory, targets),
+                (p_static, p2),
+            )
+            self.assertEqual(
+                config.render_engine_configs.find_source_files_for_rendered_names(directory / "missing_dir", targets),
+                (),
+            )
+            self.assertEqual(engine.candidate_template_names("Makefile"), ("Makefile.envst",))
+            self.assertEqual(engine.candidate_template_names("config.toml"), ("config.toml.envst", "config.envst.toml"))
 
     def test_find_source_file_for_targets_with_directories(self) -> None:
         """Verifies find_source_file_for_rendered_names ignores directories and matches only files."""
@@ -381,8 +419,8 @@ class TestConfigClasses(unittest.TestCase):
             src_pkg_dir = root / "src" / "pkg"
             src_pkg_dir.mkdir(parents=True)
             
-            engine = RenderEngineConfig(name="envst", input_file=Path("env.sh"), suffix="envst", render_command=["cmd"])
-            config = WorkspaceConfig(drift_root=root, render_engine_configs=RenderEngineRegistry({"envst": engine}))
+            engine = RenderEngineConfig(name="envst", input_file=Path("env.sh"), suffix="envst", render_command=("cmd",))
+            config = WorkspaceConfig(drift_root=root, render_engine_configs=RenderEngineRegistry([engine]))
             
             # 1. Exact match (static file)
             f1 = src_pkg_dir / "dot-bashrc"
@@ -419,114 +457,156 @@ class TestConfigClasses(unittest.TestCase):
 
 
     def test_package_config_from_dict(self) -> None:
-        base_dir = Path("/mock/src/my_pkg").resolve()
+        ws = WorkspaceConfig(Path("/mock").resolve())
+        base_dir = ws.source_path / "my_pkg"
+        render_dir = ws.render_path / "my_pkg"
         data = {
             "package": {
                 "install_method": "symlink"
             },
             "hooks": {
-                "pre_source": "drift_hooks/gen.sh",
+                "prepare_source": "drift_hooks/gen.sh",
                 "timeout": 60
             }
         }
-        config = PackageConfig.from_dict(data, base_dir=base_dir, package_name="my_pkg")
+        config = PackageConfig.from_dict(data, package_name="my_pkg", workspace_config=ws)
         self.assertEqual(config.name, "my_pkg")
-        self.assertEqual(config.hooks.pre_source, base_dir / ".drift/hooks/gen.sh")
-        self.assertEqual(config.hooks.timeout, 60)
+        self.assertEqual(config.tier, PackageTier.SOURCE)
+        self.assertEqual(config.pkg_tier_dir, base_dir)
+        assert config.hooks.prepare_source is not None
+        self.assertEqual(config.hooks.prepare_source.commands[0].source_path, base_dir / "drift_hooks/gen.sh")
+        self.assertEqual(config.hooks.prepare_source.commands[0].render_path, render_dir / ".drift/hooks/gen.sh")
+        self.assertEqual(config.hooks.prepare_source.timeout, 60)
 
-        # Test string casting for timeout
+        # Test string casting and per-hook float timeout sub-table
         data_str_timeout = {
             "package": {
                 "install_method": "symlink"
             },
             "hooks": {
-                "timeout": "45"
+                "prepare_source": "drift_hooks/gen.sh",
+                "post_install": {"command": "drift_hooks/post.sh", "timeout": 12.5},
+                "timeout": "45",
             }
         }
-        config_str = PackageConfig.from_dict(data_str_timeout, package_name="my_pkg", base_dir=base_dir)
-        self.assertEqual(config_str.hooks.timeout, 45)
+        config_str = PackageConfig.from_dict(data_str_timeout, package_name="my_pkg", workspace_config=ws)
+        assert config_str.hooks.prepare_source is not None
+        assert config_str.hooks.post_install is not None
+        self.assertEqual(config_str.hooks.prepare_source.timeout, 45)
+        self.assertEqual(config_str.hooks.post_install.timeout, 12.5)
 
         data_no_name = {
             "package": {
                 "install_method": "symlink"
             }
         }
-        config = PackageConfig.from_dict(data_no_name, package_name="fallback_name", base_dir=base_dir)
+        config = PackageConfig.from_dict(data_no_name, package_name="fallback_name", workspace_config=ws)
         self.assertEqual(config.name, "fallback_name")
-        self.assertEqual(config.hooks.timeout, DEFAULT_HOOK_TIMEOUT)
+        self.assertEqual(config.hooks.specs, {})
 
-        # base_dir is required in PackageConfig.from_dict
+        # workspace_config is required in PackageConfig.from_dict
         with self.assertRaises(ConfigError):
-            PackageConfig.from_dict(data_no_name, package_name="fallback_name", base_dir=None)  # type: ignore
-
-        # base_dir must be an absolute path
-        with self.assertRaises(AssertionError):
-            PackageConfig.from_dict(data_no_name, package_name="fallback_name", base_dir=Path("relative/path"))
+            PackageConfig.from_dict(data_no_name, package_name="fallback_name", workspace_config=None)  # type: ignore
 
     def test_package_config_validation(self) -> None:
+        ctx_foo = make_test_package_context("foo")
         with self.assertRaises(ConfigError):
-            PackageConfig("not_a_pkg_section") # type: ignore
+            PackageConfig.create("not_a_pkg_section", ctx=ctx_foo)  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            PackageConfig.create(PackageSectionConfig(name="foo"), ctx="not_a_ctx")  # type: ignore[arg-type]
         with self.assertRaises(ConfigError):
             PackageSectionConfig(name="").validate()
         with self.assertRaises(ConfigError):
-            PackageSectionConfig(name="foo", install_method="invalid").validate() # type: ignore
+            PackageSectionConfig(name="foo", install_method="invalid").validate()  # type: ignore[arg-type]
         with self.assertRaises(ConfigError):
-            PackageSectionConfig(name="foo", enable_render="yes").validate() # type: ignore
+            PackageSectionConfig(name="foo", enable_render="yes").validate()  # type: ignore[arg-type]
         with self.assertRaises(ConfigError):
-            PackageConfig(PackageSectionConfig(name="foo"), hooks=PackageHooks(timeout="not_an_int")).validate() # type: ignore
+            PackageHooks.create(specs={"prepare_source": HookSpec.create(hook_name="prepare_source", commands=(), tier=PackageTier.SOURCE, timeout="not_an_int", is_fatal=False, preflight_check=True, ctx=ctx_foo)}, ctx=ctx_foo)  # type: ignore[arg-type]
         with self.assertRaises(ConfigError):
-            PackageConfig(PackageSectionConfig(name="foo"), hooks=PackageHooks(timeout=0)).validate()
+            PackageHooks.create(specs={"prepare_source": HookSpec.create(hook_name="prepare_source", commands=(), tier=PackageTier.SOURCE, timeout=0, is_fatal=False, preflight_check=True, ctx=ctx_foo)}, ctx=ctx_foo)
         with self.assertRaises(ConfigError):
-            PackageConfig(PackageSectionConfig(name="foo"), hooks=PackageHooks(timeout=-10)).validate()
+            PackageHooks.create(specs={"prepare_source": HookSpec.create(hook_name="prepare_source", commands=(), tier=PackageTier.SOURCE, timeout=-10, is_fatal=False, preflight_check=True, ctx=ctx_foo)}, ctx=ctx_foo)
         with self.assertRaises(ConfigError):
-            PackageConfig(PackageSectionConfig(name="foo"), hooks=PackageHooks(pre_source=123)).validate() # type: ignore
+            PackageHooks.create(specs={"prepare_source": 123}, ctx=ctx_foo)  # type: ignore[dict-item]
         with self.assertRaises(ConfigError):
-            PackageSectionConfig(name="foo", hook_file=123).validate() # type: ignore
+            PackageSectionConfig(name="foo", hook_file=123).validate()  # type: ignore[arg-type]
 
     def test_package_hooks_dataclass(self) -> None:
-        base = Path("/workspace/test_pkg").resolve()
-        hooks = PackageHooks(
-            pre_source=base / ".drift/hooks/gen.sh",
-            pre_install=base / ".drift/hooks/pre.sh",
-            post_install=base / ".drift/hooks/post.sh",
-            timeout=30
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        base = ws.install_path / "test_pkg"
+        hooks = make_package_hooks(
+            {
+                "prepare_source": "drift_hooks/gen.sh",
+                "pre_install": "drift_hooks/pre.sh",
+                "post_install": "drift_hooks/post.sh",
+                "timeout": 30,
+            },
+            package_name="test_pkg",
+            workspace_config=ws,
+            tier=PackageTier.INSTALL,
         )
-        config = PackageConfig(PackageSectionConfig(name="test_pkg"), hooks=hooks)
-        self.assertEqual(config.hooks.pre_source, base / ".drift/hooks/gen.sh")
-        self.assertEqual(config.hooks.timeout, 30)
-        self.assertIs(config.hooks.package_config, config)
+        config = PackageConfig(PackageSectionConfig(name="test_pkg"), hooks=hooks, ctx=hooks.ctx, tier=PackageTier.INSTALL)
+        assert config.hooks.prepare_source is not None
+        assert config.hooks.pre_install is not None
+        assert config.hooks.post_install is not None
+        self.assertEqual(config.hooks.prepare_source.commands[0].script_path, base / ".drift/hooks/gen.sh")
+        self.assertEqual(config.hooks.pre_install.commands[0].script_path, base / ".drift/hooks/pre.sh")
+        self.assertEqual(config.hooks.post_install.commands[0].script_path, base / ".drift/hooks/post.sh")
+        self.assertEqual(config.hooks.prepare_source.timeout, 30)
+        self.assertEqual(config.hooks.pre_install.timeout, 30)
+        self.assertEqual(config.hooks.post_install.timeout, 30)
+        self.assertEqual(config.hooks.ctx, config.ctx)
+        self.assertFalse(hasattr(config.hooks, "package_config"))
+        self.assertFalse(hasattr(config.hooks, "_package_config"))
+        self.assertIs(config.env_resolve, config.ctx.env_resolve)
+        self.assertIs(config.hooks.ctx.env_resolve, config.ctx.env_resolve)
+        self.assertIs(config.hooks.get("prepare_source"), config.hooks.prepare_source)
+        self.assertIsNone(config.hooks.get("nonexistent"))
 
-        # Direct property modification on hooks
-        config.hooks.post_render = base / ".drift/hooks/render.sh"
-        self.assertEqual(config.hooks.post_render, base / ".drift/hooks/render.sh")
+        # Verify with_env_resolve immutably updates both config.ctx and config.hooks.ctx
+        from dataclasses import FrozenInstanceError
+        updated_env = EnvResolve(effective=EnvConfig(override={"CUSTOM_KEY": "custom_val"}))
+        with self.assertRaises((FrozenInstanceError, AttributeError)):
+            config.env_resolve = updated_env  # type: ignore[misc]
+        config = config.with_env_resolve(updated_env)
+        self.assertIs(config.ctx.env_resolve, updated_env)
+        self.assertIs(config.hooks.ctx.env_resolve, updated_env)
+        self.assertEqual(config.ctx.override_env_keys, frozenset({"CUSTOM_KEY"}))
+        self.assertIs(config.with_env_resolve(updated_env), config)
 
     def test_package_hooks_from_dict_and_validation(self) -> None:
         """Verifies PackageHooks.from_dict method, validation, and error handling."""
         # 1. Valid dict parsing
         raw = {
-            "pre_source": "drift_hooks/gen.sh",
+            "prepare_source": "drift_hooks/gen.sh",
             "post_install": "drift_hooks/post.sh",
             "timeout": "60"
         }
-        base = Path("/workspace/my_pkg").resolve()
-        hooks = PackageHooks.from_dict(raw, package_name="my_pkg", base_dir=base)
-        self.assertEqual(hooks.pre_source, base / ".drift/hooks/gen.sh")
-        self.assertEqual(hooks.post_install, base / ".drift/hooks/post.sh")
-        self.assertEqual(hooks.timeout, 60)
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        base = ws.install_path / "my_pkg"
+        hooks = make_package_hooks(raw, package_name="my_pkg", workspace_config=ws, tier=PackageTier.INSTALL)
+        assert hooks.prepare_source is not None
+        assert hooks.post_install is not None
+        self.assertEqual(hooks.prepare_source.commands[0].script_path, base / ".drift/hooks/gen.sh")
+        self.assertEqual(hooks.post_install.commands[0].script_path, base / ".drift/hooks/post.sh")
+        self.assertEqual(hooks.prepare_source.timeout, 60)
+        self.assertEqual(hooks.post_install.timeout, 60)
 
         # 2. Non-string hook value raises ConfigError
         with self.assertRaises(ConfigError):
-            PackageHooks.from_dict({"pre_source": 12345}, package_name="bad_pkg", base_dir=base)
+            make_package_hooks({"prepare_source": 12345}, package_name="bad_pkg", workspace_config=ws)
 
-        # 3. Non-dict Windows subtable raises ConfigError
-        with self.assertRaises(ConfigError):
-            PackageHooks.from_dict({"windows": "not_a_dict"}, package_name="bad_pkg", base_dir=base)
+        # 3. Non-dict Windows subtable raises ConfigError on every OS
+        for platform in ("linux", "win32"):
+            with patch("sys.platform", platform):
+                with self.assertRaises(ConfigError):
+                    make_package_hooks({"windows": "not_a_dict"}, package_name="bad_pkg", workspace_config=ws)
 
         # 4. Invalid timeout raises ConfigError
         with self.assertRaises(ConfigError):
-            PackageHooks.from_dict({"timeout": "abc"}, package_name="bad_pkg", base_dir=base)
+            make_package_hooks({"timeout": "abc"}, package_name="bad_pkg", workspace_config=ws)
         with self.assertRaises(ConfigError):
-            PackageHooks.from_dict({"timeout": -10}, package_name="bad_pkg", base_dir=base)
+            make_package_hooks({"timeout": -10}, package_name="bad_pkg", workspace_config=ws)
 
     def test_load_package_config_with_hooks_table(self) -> None:
         """Verifies parsing package configuration with dedicated [hooks] table."""
@@ -536,7 +616,7 @@ class TestConfigClasses(unittest.TestCase):
                 "target_directory": "~/.config/test"
             },
             "hooks": {
-                "pre_source": "drift_hooks/gen.sh",
+                "prepare_source": "drift_hooks/gen.sh",
                 "pre_install": "drift_hooks/pre_install.sh",
                 "post_install": "drift_hooks/post_install.sh",
                 "pre_update": "drift_hooks/pre_update.sh",
@@ -548,79 +628,109 @@ class TestConfigClasses(unittest.TestCase):
                 "timeout": 45
             }
         }
-        base = Path("/workspace/pkg_with_hooks").resolve()
-        config = PackageConfig.from_dict(toml_dict, package_name="pkg_with_hooks", base_dir=base)
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        base = ws.install_path / "pkg_with_hooks"
+        config = PackageConfig.from_dict(
+            toml_dict,
+            package_name="pkg_with_hooks",
+            workspace_config=ws,
+            tier=PackageTier.INSTALL,
+        )
         self.assertEqual(config.name, "pkg_with_hooks")
         self.assertEqual(config.package.install_method, "copy")
-        self.assertEqual(config.hooks.pre_source, base / ".drift/hooks/gen.sh")
-        self.assertEqual(config.hooks.pre_install, base / ".drift/hooks/pre_install.sh")
-        self.assertEqual(config.hooks.post_install, base / ".drift/hooks/post_install.sh")
-        self.assertEqual(config.hooks.pre_update, base / ".drift/hooks/pre_update.sh")
-        self.assertEqual(config.hooks.post_update, base / ".drift/hooks/post_update.sh")
-        self.assertEqual(config.hooks.pre_uninstall, base / ".drift/hooks/pre_uninstall.sh")
-        self.assertEqual(config.hooks.post_uninstall, base / ".drift/hooks/post_uninstall.sh")
-        self.assertEqual(config.hooks.post_render, base / ".drift/hooks/post_render.sh")
-        self.assertEqual(config.hooks.health, base / ".drift/hooks/health_check.sh")
-        self.assertEqual(config.hooks.timeout, 45)
+        for h_name, script in (
+            ("prepare_source", "gen.sh"),
+            ("pre_install", "pre_install.sh"),
+            ("post_install", "post_install.sh"),
+            ("pre_update", "pre_update.sh"),
+            ("post_update", "post_update.sh"),
+            ("pre_uninstall", "pre_uninstall.sh"),
+            ("post_uninstall", "post_uninstall.sh"),
+            ("post_render", "post_render.sh"),
+            ("health", "health_check.sh"),
+        ):
+            spec = config.hooks.get(h_name)
+            assert spec is not None
+            self.assertEqual(spec.commands[0].script_path, base / f".drift/hooks/{script}")
+            self.assertEqual(spec.timeout, 45)
 
     def test_load_package_config_with_hooks_windows_and_aliases(self) -> None:
-        """Verifies [hooks.windows] and alias sub-tables (win32, winos, win) override default hooks on Windows."""
-        for alias in ["windows", "win32", "winos", "win"]:
-            toml_dict = {
-                "package": {
-                    "install_method": "copy",
-                },
-                "hooks": {
-                    "pre_install": "drift_hooks/bootstrap.sh",
-                    "post_install": "drift_hooks/setup.sh",
-                    alias: {
-                        "pre_install": "drift_hooks/bootstrap.ps1",
-                        "post_install": "drift_hooks/setup.ps1",
-                        "post_update": "drift_hooks/update.bat",
-                    }
-                }
-            }
-            base = Path("/workspace/my_pkg").resolve()
-            # On POSIX (Linux/macOS), windows subtable is ignored
-            with patch("sys.platform", "linux"):
-                config_linux = PackageConfig.from_dict(toml_dict, package_name="my_pkg", base_dir=base)
-                self.assertEqual(config_linux.hooks.pre_install, base / ".drift/hooks/bootstrap.sh")
-                self.assertEqual(config_linux.hooks.post_install, base / ".drift/hooks/setup.sh")
-                self.assertIsNone(config_linux.hooks.post_update)
-
-            # On Windows, windows subtable overrides default hooks
-            with patch("sys.platform", "win32"):
-                config_win = PackageConfig.from_dict(toml_dict, package_name="my_pkg", base_dir=base)
-                self.assertEqual(config_win.hooks.pre_install, base / ".drift/hooks/bootstrap.ps1")
-                self.assertEqual(config_win.hooks.post_install, base / ".drift/hooks/setup.ps1")
-                self.assertEqual(config_win.hooks.post_update, base / ".drift/hooks/update.bat")
-
-    def test_package_hooks_disabled_values_in_base_and_subtables(self) -> None:
-        """Verifies that 'disable' and 'disabled' (case-insensitive) in base [hooks] or platform tables turn off hooks."""
-        # 1. Base [hooks] with "disable" and "disabled"
+        """Verifies canonical [hooks.windows] overrides default hooks on Windows while legacy aliases suggest 'windows'."""
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        base = ws.install_path / "my_pkg"
         toml_dict = {
             "package": {
                 "install_method": "copy",
             },
             "hooks": {
-                "pre_source": "disable",
+                "pre_install": "drift_hooks/bootstrap.sh",
+                "post_install": "drift_hooks/setup.sh",
+                "windows": {
+                    "pre_install": "drift_hooks/bootstrap.ps1",
+                    "post_install": "drift_hooks/setup.ps1",
+                    "post_update": "drift_hooks/update.bat",
+                }
+            }
+        }
+        # On POSIX (Linux/macOS), windows subtable is validated but ignored at runtime
+        with patch("sys.platform", "linux"):
+            config_linux = PackageConfig.from_dict(toml_dict, package_name="my_pkg", workspace_config=ws, tier=PackageTier.INSTALL)
+            assert config_linux.hooks.pre_install is not None
+            assert config_linux.hooks.post_install is not None
+            self.assertEqual(config_linux.hooks.pre_install.commands[0].script_path, base / ".drift/hooks/bootstrap.sh")
+            self.assertEqual(config_linux.hooks.post_install.commands[0].script_path, base / ".drift/hooks/setup.sh")
+            self.assertIsNone(config_linux.hooks.post_update)
+
+        # On Windows, windows subtable overrides default hooks
+        with patch("sys.platform", "win32"):
+            config_win = PackageConfig.from_dict(toml_dict, package_name="my_pkg", workspace_config=ws, tier=PackageTier.INSTALL)
+            assert config_win.hooks.pre_install is not None
+            assert config_win.hooks.post_install is not None
+            assert config_win.hooks.post_update is not None
+            self.assertEqual(config_win.hooks.pre_install.commands[0].script_path, base / ".drift/hooks/bootstrap.ps1")
+            self.assertEqual(config_win.hooks.post_install.commands[0].script_path, base / ".drift/hooks/setup.ps1")
+            self.assertEqual(config_win.hooks.post_update.commands[0].script_path, base / ".drift/hooks/update.bat")
+
+        # Removed aliases ('win', 'win32', 'winos') are rejected with 'Did you mean' guidance
+        for removed_alias in ("win", "win32", "winos"):
+            with self.assertRaises(ConfigError) as cm_alias:
+                PackageConfig.from_dict(
+                    {"package": {}, "hooks": {removed_alias: {"post_install": "drift_hooks/setup.ps1"}}},
+                    package_name="my_pkg",
+                    workspace_config=ws,
+                )
+            self.assertIn("Did you mean 'windows'?", str(cm_alias.exception))
+
+    def test_package_hooks_disabled_values_in_base_and_subtables(self) -> None:
+        """Verifies that 'disable' and 'disabled' (case-insensitive) in base [hooks] or platform tables turn off hooks."""
+        # 1. Base [hooks] with "disable", "disabled", and empty list
+        toml_dict = {
+            "package": {
+                "install_method": "copy",
+            },
+            "hooks": {
+                "prepare_source": "disable",
                 "pre_install": "disabled",
                 "post_install": "Disabled",
                 "pre_update": "DISABLE",
                 "post_update": "",
                 "pre_uninstall": "   ",
+                "probe": [],
                 "post_uninstall": "drift_hooks/uninstall.sh",
             }
         }
-        base = Path("/workspace/pkg_disabled").resolve()
-        config = PackageConfig.from_dict(toml_dict, package_name="pkg_disabled", base_dir=base)
-        self.assertIsNone(config.hooks.pre_source)
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        base = ws.install_path / "pkg_disabled"
+        config = PackageConfig.from_dict(toml_dict, package_name="pkg_disabled", workspace_config=ws, tier=PackageTier.INSTALL)
+        self.assertIsNone(config.hooks.prepare_source)
         self.assertIsNone(config.hooks.pre_install)
         self.assertIsNone(config.hooks.post_install)
         self.assertIsNone(config.hooks.pre_update)
         self.assertIsNone(config.hooks.post_update)
         self.assertIsNone(config.hooks.pre_uninstall)
-        self.assertEqual(config.hooks.post_uninstall, base / ".drift/hooks/uninstall.sh")
+        self.assertIsNone(config.hooks.probe)
+        assert config.hooks.post_uninstall is not None
+        self.assertEqual(config.hooks.post_uninstall.commands[0].script_path, base / ".drift/hooks/uninstall.sh")
 
         # 2. [hooks.windows] disabling a base hook on Windows
         override_dict = {
@@ -634,79 +744,86 @@ class TestConfigClasses(unittest.TestCase):
                 }
             }
         }
+        base_override = ws.install_path / "pkg_override"
         with patch("sys.platform", "linux"):
-            config_linux = PackageConfig.from_dict(override_dict, package_name="pkg_override", base_dir=base)
-            self.assertEqual(config_linux.hooks.post_install, base / ".drift/hooks/posix_post.sh")
+            config_linux = PackageConfig.from_dict(override_dict, package_name="pkg_override", workspace_config=ws, tier=PackageTier.INSTALL)
+            assert config_linux.hooks.post_install is not None
+            self.assertEqual(config_linux.hooks.post_install.commands[0].script_path, base_override / ".drift/hooks/posix_post.sh")
 
         with patch("sys.platform", "win32"):
-            config_win = PackageConfig.from_dict(override_dict, package_name="pkg_override", base_dir=base)
+            config_win = PackageConfig.from_dict(override_dict, package_name="pkg_override", workspace_config=ws, tier=PackageTier.INSTALL)
             self.assertIsNone(config_win.hooks.post_install)
 
-    def test_package_hooks_property_setters_with_disabled(self) -> None:
-        """Verifies that setting a hook property to 'disable' or 'disabled' normalizes to None."""
-        base = Path("/workspace/my_pkg").resolve()
-        hooks = PackageHooks(post_install=base / ".drift/hooks/post.sh")
-        self.assertEqual(hooks.post_install, base / ".drift/hooks/post.sh")
-
-        hooks.post_install = Path("disabled")
-        self.assertIsNone(hooks.post_install)
-
-        hooks.pre_install = Path("disable")
-        self.assertIsNone(hooks.pre_install)
+    def test_package_hooks_disabled_keywords_rejected_in_list(self) -> None:
+        """Verifies that 'disable', 'disabled', or empty strings inside a command list raise ConfigError."""
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        for bad_item in ("disable", "disabled", "DISABLED", "", "   "):
+            with self.subTest(bad_item=bad_item):
+                with self.assertRaises(ConfigError):
+                    make_package_hooks(
+                        {"post_install": ["drift_hooks/post.sh", bad_item]},
+                        package_name="my_pkg",
+                        workspace_config=ws,
+                    )
 
     def test_package_source_directory_parsing_and_validation(self) -> None:
         """Verifies parsing, normalization, and validation of package source_directory."""
-        base = Path("/workspace/my_pkg").resolve()
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        base = ws.source_path / "my_pkg"
 
         # 1. Default (omitted) defaults to Path(".")
-        cfg_default = PackageConfig.from_dict({"package": {"install_method": "symlink"}}, base_dir=base, package_name="my_pkg")
+        cfg_default = PackageConfig.from_dict({"package": {"install_method": "symlink"}}, workspace_config=ws, package_name="my_pkg")
         self.assertEqual(cfg_default.package.source_directory, Path("."))
-        self.assertEqual(cfg_default.get_source_directory_to_render(base), base)
+        self.assertEqual(cfg_default.get_source_directory_to_render(), base)
 
         # 2. Valid relative subfolder
-        cfg_sub = PackageConfig.from_dict({"package": {"source_directory": "dotfiles"}}, base_dir=base, package_name="my_pkg")
+        cfg_sub = PackageConfig.from_dict({"package": {"source_directory": "dotfiles"}}, workspace_config=ws, package_name="my_pkg")
         self.assertEqual(cfg_sub.package.source_directory, Path("dotfiles"))
-        self.assertEqual(cfg_sub.get_source_directory_to_render(base), base / "dotfiles")
+        self.assertEqual(cfg_sub.get_source_directory_to_render(), base / "dotfiles")
 
         # 3. Nested subfolder with trailing slash normalization
-        cfg_nested = PackageConfig.from_dict({"package": {"source_directory": "src/nested/"}}, base_dir=base, package_name="my_pkg")
+        cfg_nested = PackageConfig.from_dict({"package": {"source_directory": "src/nested/"}}, workspace_config=ws, package_name="my_pkg")
         self.assertEqual(cfg_nested.package.source_directory, Path("src/nested"))
-        self.assertEqual(cfg_nested.get_source_directory_to_render(base), base / "src/nested")
+        self.assertEqual(cfg_nested.get_source_directory_to_render(), base / "src/nested")
 
         # 4. Dot or empty string resolves to Path(".")
-        cfg_dot = PackageConfig.from_dict({"package": {"source_directory": "."}}, base_dir=base, package_name="my_pkg")
+        cfg_dot = PackageConfig.from_dict({"package": {"source_directory": "."}}, workspace_config=ws, package_name="my_pkg")
         self.assertEqual(cfg_dot.package.source_directory, Path("."))
 
         # 5. Escaping package root raises ConfigError
         with self.assertRaises(ConfigError):
-            PackageConfig.from_dict({"package": {"source_directory": "../outside"}}, base_dir=base, package_name="my_pkg")
+            PackageConfig.from_dict({"package": {"source_directory": "../outside"}}, workspace_config=ws, package_name="my_pkg")
 
         # 6. Absolute path raises ConfigError
         with self.assertRaises(ConfigError):
-            PackageConfig.from_dict({"package": {"source_directory": "/etc/shadow"}}, base_dir=base, package_name="my_pkg")
+            PackageConfig.from_dict({"package": {"source_directory": "/etc/shadow"}}, workspace_config=ws, package_name="my_pkg")
 
     def test_package_hooks_drift_hooks_isolation_and_symlink_guidance(self) -> None:
         """Verifies hook path resolution enforcing drift_hooks/ and error advice."""
-        base = Path("/workspace/my_pkg").resolve()
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        base = ws.source_path / "my_pkg"
 
         # 1. Hook outside drift_hooks/ raises ConfigError with symlink guidance
         with self.assertRaises(ConfigError) as ctx:
-            PackageHooks.from_dict({"pre_install": "scripts/install.sh"}, package_name="my_pkg", base_dir=base)
+            make_package_hooks({"pre_install": "scripts/install.sh"}, package_name="my_pkg", workspace_config=ws)
         self.assertIn("must be located within 'drift_hooks/' directory", str(ctx.exception))
         self.assertIn("hooks inside package directory are restricted", str(ctx.exception))
         self.assertIn("create a symlink inside 'drift_hooks/'", str(ctx.exception))
 
         # 2. Absolute hook path pointing inside package directory outside drift_hooks/ also raises ConfigError
         with self.assertRaises(ConfigError) as ctx_abs:
-            PackageHooks.from_dict({"pre_install": (base / "scripts/install.sh").as_posix()}, package_name="my_pkg", base_dir=base)
+            make_package_hooks({"pre_install": (base / "scripts/install.sh").as_posix()}, package_name="my_pkg", workspace_config=ws)
         self.assertIn("must be located within 'drift_hooks/' directory", str(ctx_abs.exception))
         self.assertIn("hooks inside package directory are restricted", str(ctx_abs.exception))
 
         # 3. External absolute hook executable is allowed without drift_hooks/ restriction
         ext_path = Path("/usr/local/bin/my_hook").resolve()
-        hooks_ext = PackageHooks.from_dict({"post_install": ext_path.as_posix()}, package_name="my_pkg", base_dir=base)
-        self.assertEqual(hooks_ext.post_install, ext_path)
-        self.assertIsNone(hooks_ext.get_relative_path("post_install"))
+        hooks_ext = make_package_hooks({"post_install": ext_path.as_posix()}, package_name="my_pkg", workspace_config=ws)
+        assert hooks_ext.post_install is not None
+        self.assertEqual(hooks_ext.post_install.commands[0].script_path, ext_path)
+        self.assertEqual(hooks_ext.post_install.commands[0].kind, HookCommandKind.EXTERNAL_SCRIPT)
+        self.assertIsNone(hooks_ext.post_install.commands[0].internal_script_relpath)
+        self.assertIsNone(hooks_ext.post_install.commands[0].binary_name)
 
     def test_build_hook_execution_command(self) -> None:
         """Verifies cross-platform command building for lifecycle hook dispatch."""
@@ -737,6 +854,18 @@ class TestConfigClasses(unittest.TestCase):
             ["bash.exe", "C:/scripts/install.sh"]
         )
         self.assertEqual(
+            build_hook_execution_command_win32(Path(r"C:\scripts\install.zsh")),
+            ["zsh.exe", "C:/scripts/install.zsh"]
+        )
+        self.assertEqual(
+            build_hook_execution_command_win32(Path(r"C:\scripts\install.fish")),
+            ["fish.exe", "C:/scripts/install.fish"]
+        )
+        self.assertEqual(
+            build_hook_execution_command_win32(Path(r"C:\scripts\install.nu")),
+            ["nu.exe", r"C:\scripts\install.nu"]
+        )
+        self.assertEqual(
             build_hook_execution_command_win32(Path(r"C:\scripts\install.exe")),
             [r"C:\scripts\install.exe"]
         )
@@ -756,29 +885,78 @@ class TestConfigClasses(unittest.TestCase):
                 exec_file.chmod(0o755)
                 self.assertEqual(build_hook_execution_command_posix(exec_file), [exec_file.as_posix()])
 
-            # Non-executable .sh
+            # Non-executable .sh and .bash without shebang -> extension map
             non_exec_sh = tmppath / "hook.sh"
             non_exec_sh.write_text("echo ok\n", encoding="utf-8")
             non_exec_sh.chmod(0o644)
             self.assertEqual(build_hook_execution_command_posix(non_exec_sh), ["/bin/bash", non_exec_sh.as_posix()])
 
-            # Non-executable .py
+            non_exec_bash = tmppath / "hook.bash"
+            non_exec_bash.write_text("echo ok\n", encoding="utf-8")
+            non_exec_bash.chmod(0o644)
+            self.assertEqual(build_hook_execution_command_posix(non_exec_bash), ["/bin/bash", non_exec_bash.as_posix()])
+
+            # Non-executable .zsh, .fish, .nu without shebang -> portable /usr/bin/env <shell>
+            non_exec_zsh = tmppath / "hook.zsh"
+            non_exec_zsh.write_text("echo ok\n", encoding="utf-8")
+            non_exec_zsh.chmod(0o644)
+            self.assertEqual(build_hook_execution_command_posix(non_exec_zsh), ["/usr/bin/env", "zsh", non_exec_zsh.as_posix()])
+
+            non_exec_fish = tmppath / "hook.fish"
+            non_exec_fish.write_text("echo fish\n", encoding="utf-8")
+            non_exec_fish.chmod(0o644)
+            self.assertEqual(build_hook_execution_command_posix(non_exec_fish), ["/usr/bin/env", "fish", non_exec_fish.as_posix()])
+
+            non_exec_nu = tmppath / "hook.nu"
+            non_exec_nu.write_text("print nu\n", encoding="utf-8")
+            non_exec_nu.chmod(0o644)
+            self.assertEqual(build_hook_execution_command_posix(non_exec_nu), ["/usr/bin/env", "nu", non_exec_nu.as_posix()])
+
+            # Non-executable .py without shebang -> sys.executable
             non_exec_py = tmppath / "hook.py"
             non_exec_py.write_text("print('ok')\n", encoding="utf-8")
             non_exec_py.chmod(0o644)
             self.assertEqual(build_hook_execution_command_posix(non_exec_py), [sys.executable, non_exec_py.as_posix()])
 
-            # Non-executable with custom shebang
+            # Executable (+x) .py WITHOUT shebang -> falls back to sys.executable instead of ENOEXEC
+            if sys.platform != "win32":
+                exec_py_no_shebang = tmppath / "exec_no_shebang.py"
+                exec_py_no_shebang.write_text("print('ok')\n", encoding="utf-8")
+                exec_py_no_shebang.chmod(0o755)
+                self.assertEqual(
+                    build_hook_execution_command_posix(exec_py_no_shebang),
+                    [sys.executable, exec_py_no_shebang.as_posix()],
+                )
+
+            # Non-executable with explicit shebang -> shebang takes precedence even over .sh/.py extension
+            shebang_sh = tmppath / "shebang_override.sh"
+            shebang_sh.write_text("#!/usr/bin/env zsh\necho ok\n", encoding="utf-8")
+            shebang_sh.chmod(0o644)
+            self.assertEqual(build_hook_execution_command_posix(shebang_sh), ["/usr/bin/env", "zsh", shebang_sh.as_posix()])
+
+            # Non-executable custom extension with shebang
             shebang_file = tmppath / "hook.custom"
             shebang_file.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
             shebang_file.chmod(0o644)
             self.assertEqual(build_hook_execution_command_posix(shebang_file), ["/usr/bin/env", "python3", shebang_file.as_posix()])
 
-            # Non-executable without extension or shebang -> fallback to /bin/bash
+            # Non-executable without recognized extension or shebang -> raises HookExecutionError
+            from drift.core.exceptions import HookExecutionError
             plain_file = tmppath / "plain"
             plain_file.write_text("echo plain\n", encoding="utf-8")
             plain_file.chmod(0o644)
-            self.assertEqual(build_hook_execution_command_posix(plain_file), ["/bin/bash", plain_file.as_posix()])
+            with self.assertRaises(HookExecutionError) as cm_plain:
+                build_hook_execution_command_posix(plain_file, package_name="pkg_a", hook_name="post_install")
+            self.assertEqual(cm_plain.exception.package, "pkg_a")
+            self.assertEqual(cm_plain.exception.hook_name, "post_install")
+            self.assertIn("missing executable permissions (+x)", str(cm_plain.exception))
+            self.assertIn("shebang", str(cm_plain.exception))
+
+            unknown_ext_file = tmppath / "hook.rb"
+            unknown_ext_file.write_text("puts 'rb'\n", encoding="utf-8")
+            unknown_ext_file.chmod(0o644)
+            with self.assertRaises(HookExecutionError):
+                build_hook_execution_command_posix(unknown_ext_file)
 
         # 3. Cross-platform dispatcher
         with patch("sys.platform", "win32"):
@@ -845,64 +1023,96 @@ class TestConfigClasses(unittest.TestCase):
     def test_package_hooks_assert_hooks_exist(self) -> None:
         """Verifies assert_hooks_exist validates existence and regular file status of configured hook files."""
         with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            scripts_dir = base / "scripts"
+            base = Path(td).resolve()
+            ws = WorkspaceConfig(base)
+            scripts_dir = base / "ext_scripts"
             scripts_dir.mkdir()
             (scripts_dir / "pre_install.sh").write_text("#!/bin/bash\n", encoding="utf-8")
             (scripts_dir / "post_install.sh").write_text("#!/bin/bash\n", encoding="utf-8")
 
-            hooks = PackageHooks(
-                pre_install=base / "scripts/pre_install.sh",
-                post_install=base / "scripts/post_install.sh"
+            hooks = make_package_hooks(
+                {
+                    "pre_install": (scripts_dir / "pre_install.sh").as_posix(),
+                    "post_install": (scripts_dir / "post_install.sh").as_posix(),
+                },
+                package_name="test_pkg",
+                workspace_config=ws,
+                tier=PackageTier.INSTALL,
             )
             # 1. Valid hook files pass
-            hooks.assert_hooks_exist(base, is_source=False)
+            hooks.assert_hooks_exist()
 
-            # 2. Missing hook file raises FileNotFoundError
-            hooks.post_update = base / "scripts/missing.sh"
-            with self.assertRaises(FileNotFoundError) as cm:
-                hooks.assert_hooks_exist(base, is_source=False)
+            # 2. Missing hook file raises HookMissingError
+            hooks_missing = make_package_hooks(
+                {"post_update": (scripts_dir / "missing.sh").as_posix()},
+                package_name="test_pkg",
+                workspace_config=ws,
+                tier=PackageTier.INSTALL,
+            )
+            with self.assertRaises(HookMissingError) as cm:
+                hooks_missing.assert_hooks_exist()
             self.assertIn("missing.sh", str(cm.exception))
 
             # 3. Hook path pointing to directory raises HookMissingError
             (scripts_dir / "dir_hook").mkdir()
-            hooks.post_update = base / "scripts/dir_hook"
+            hooks_dir = make_package_hooks(
+                {"post_update": (scripts_dir / "dir_hook").as_posix()},
+                package_name="test_pkg",
+                workspace_config=ws,
+                tier=PackageTier.INSTALL,
+            )
             with self.assertRaises(HookMissingError) as cm:
-                hooks.assert_hooks_exist(base, is_source=False)
+                hooks_dir.assert_hooks_exist()
             self.assertIn("not a regular file", str(cm.exception))
 
             # 4. Filtered hook_names ignores unrequested broken hooks
             (scripts_dir / "pre_uninstall.sh").write_text("#!/bin/bash\n", encoding="utf-8")
-            hooks.pre_uninstall = base / "scripts/pre_uninstall.sh"
-            # Checking only pre_uninstall passes even though post_update is broken
-            hooks.assert_hooks_exist(base, is_source=False, hook_names=["pre_uninstall"])
+            hooks_filtered = make_package_hooks(
+                {
+                    "post_update": (scripts_dir / "dir_hook").as_posix(),
+                    "pre_uninstall": (scripts_dir / "pre_uninstall.sh").as_posix(),
+                },
+                package_name="test_pkg",
+                workspace_config=ws,
+                tier=PackageTier.INSTALL,
+            )
+            hooks_filtered.assert_hooks_exist(hook_names=["pre_uninstall"])
 
-            # 5. Check drift_hooks/ routing for is_source=True vs is_source=False
-            drift_hooks_src = base / "src_pkg" / "drift_hooks"
+            # 5. Check drift_hooks/ routing for SOURCE vs INSTALL tiers
+            drift_hooks_src = ws.source_path / "test_pkg" / "drift_hooks"
             drift_hooks_src.mkdir(parents=True)
             (drift_hooks_src / "post_install.sh").write_text("#!/bin/bash\n", encoding="utf-8")
 
-            drift_hooks_rendered = base / "install_pkg" / ".drift" / "hooks"
+            drift_hooks_rendered = ws.install_path / "test_pkg" / ".drift" / "hooks"
             drift_hooks_rendered.mkdir(parents=True)
             (drift_hooks_rendered / "post_install.sh").write_text("#!/bin/bash\n", encoding="utf-8")
 
-            hooks_dh = PackageHooks.from_dict(
+            hooks_src = make_package_hooks(
                 {"post_install": "drift_hooks/post_install.sh"},
                 package_name="test_pkg",
-                base_dir=base / "src_pkg"
+                workspace_config=ws,
+                tier=PackageTier.SOURCE,
             )
-            # is_source=True checks src_pkg/drift_hooks/post_install.sh
-            hooks_dh.assert_hooks_exist(base / "src_pkg", is_source=True)
-            # is_source=False checks install_pkg/.drift/hooks/post_install.sh
-            hooks_dh.assert_hooks_exist(base / "install_pkg", is_source=False)
+            hooks_src.assert_hooks_exist()
+
+            hooks_inst = make_package_hooks(
+                {"post_install": "drift_hooks/post_install.sh"},
+                package_name="test_pkg",
+                workspace_config=ws,
+                tier=PackageTier.INSTALL,
+            )
+            hooks_inst.assert_hooks_exist()
 
     def test_is_package_config_file(self) -> None:
         """Verifies PackageConfig.is_package_config_file checks template or rendered path correctly."""
-        config = PackageConfig(PackageSectionConfig(name="my_pkg"),
-                               source_files=[
-                                   Path("/src/my_pkg/drift_package.toml"),
-                                   Path("/src/my_pkg/drift_package.local.toml"),
-                               ])
+        config = PackageConfig.create(
+            PackageSectionConfig(name="my_pkg"),
+            ctx=make_test_package_context("my_pkg"),
+            source_files=[
+                Path("/src/my_pkg/drift_package.toml"),
+                Path("/src/my_pkg/drift_package.local.toml"),
+            ],
+        )
         self.assertTrue(config.is_package_config_file(Path("/src/my_pkg/drift_package.toml")))
         self.assertFalse(config.is_package_config_file(Path("/render/my_pkg/package.toml")))
         self.assertTrue(config.is_package_config_file(Path("/src/my_pkg/drift_package.local.toml")))
@@ -1050,12 +1260,13 @@ class TestConfigClasses(unittest.TestCase):
         self.assertIn("Unknown option under render.mustache: 'unknown_render_opt'", str(ctx.exception))
 
         # 4. PackageConfig unknown top-level section
+        ws_dummy = WorkspaceConfig(Path("/test").resolve())
         pkg_data_unknown_top = {
             "package": {"name": "my_pkg"},
             "another_unknown_top_section": {"baz": "qux"}
         }
         with self.assertRaises(ConfigError) as ctx:
-            PackageConfig.from_dict(pkg_data_unknown_top, package_name="my_pkg", base_dir=Path("/test/pkg").resolve())
+            PackageConfig.from_dict(pkg_data_unknown_top, package_name="my_pkg", workspace_config=ws_dummy)
         self.assertIn("Unknown top-level package config section: 'another_unknown_top_section'", str(ctx.exception))
 
         # 5. PackageConfig unknown package option
@@ -1066,7 +1277,7 @@ class TestConfigClasses(unittest.TestCase):
             }
         }
         with self.assertRaises(ConfigError) as ctx:
-            PackageConfig.from_dict(pkg_data_unknown_opt, package_name="my_pkg", base_dir=Path("/test/pkg").resolve())
+            PackageConfig.from_dict(pkg_data_unknown_opt, package_name="my_pkg", workspace_config=ws_dummy)
         self.assertIn("Unknown package option: 'unknown_pkg_opt'", str(ctx.exception))
 
         # 6. PackageHooks unknown hook option
@@ -1077,7 +1288,7 @@ class TestConfigClasses(unittest.TestCase):
             }
         }
         with self.assertRaises(ConfigError) as ctx:
-            PackageConfig.from_dict(pkg_data_unknown_hook, package_name="my_pkg", base_dir=Path("/test/pkg").resolve())
+            PackageConfig.from_dict(pkg_data_unknown_hook, package_name="my_pkg", workspace_config=ws_dummy)
         self.assertIn("Unknown hook option in package [hooks]: 'unknown_hook_opt'", str(ctx.exception))
 
         # 7. PackageHooks unknown platform sub-table hook option
@@ -1090,8 +1301,8 @@ class TestConfigClasses(unittest.TestCase):
             }
         }
         with self.assertRaises(ConfigError) as ctx:
-            PackageConfig.from_dict(pkg_data_unknown_subtable_hook, package_name="my_pkg", base_dir=Path("/test/pkg").resolve())
-        self.assertIn("Unknown hook option in platform hooks sub-table: 'unknown_win_hook'", str(ctx.exception))
+            PackageConfig.from_dict(pkg_data_unknown_subtable_hook, package_name="my_pkg", workspace_config=ws_dummy)
+        self.assertIn("Unknown hook option in [hooks.windows]: 'unknown_win_hook'", str(ctx.exception))
 
     def test_package_config_get_install_method(self) -> None:
         ws_config = WorkspaceConfig(
@@ -1104,58 +1315,115 @@ class TestConfigClasses(unittest.TestCase):
             workspace=WorkspaceSectionConfig(default_install_method=InstallMethod.SYMLINK),
             settings=SettingsConfig(enable_symlink_on_windows=True),
         )
-        pkg_config = PackageConfig(PackageSectionConfig(name="test_pkg", install_method=InstallMethod.SYMLINK))
-        pkg_config_copy = PackageConfig(PackageSectionConfig(name="test_pkg", install_method=InstallMethod.COPY))
-        pkg_config_none = PackageConfig(PackageSectionConfig(name="test_pkg", install_method=None))
 
         # 1. On non-Windows platforms (e.g. Linux), symlink is always preserved
         with patch("sys.platform", "linux"):
-            self.assertEqual(pkg_config.get_install_method(ws_config), InstallMethod.SYMLINK)
-            self.assertEqual(pkg_config_copy.get_install_method(ws_config), InstallMethod.COPY)
-            self.assertEqual(pkg_config_none.get_install_method(ws_config), InstallMethod.SYMLINK)
+            pkg_config = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg", "install_method": "symlink"}},
+                package_name="test_pkg",
+                workspace_config=ws_config,
+            )
+            pkg_config_copy = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg", "install_method": "copy"}},
+                package_name="test_pkg",
+                workspace_config=ws_config,
+            )
+            pkg_config_none = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg"}},
+                package_name="test_pkg",
+                workspace_config=ws_config,
+            )
+            self.assertEqual(pkg_config.get_install_method(), InstallMethod.SYMLINK)
+            self.assertEqual(pkg_config_copy.get_install_method(), InstallMethod.COPY)
+            self.assertEqual(pkg_config_none.get_install_method(), InstallMethod.SYMLINK)
 
-        # 2. On Windows with enable_symlink_on_windows = False (default): demotes symlink to copy
+        # 2. On Windows with enable_symlink_on_windows = False (default): demotes symlink to copy on loading
         with patch("sys.platform", "win32"):
-            self.assertEqual(pkg_config.get_install_method(ws_config), InstallMethod.COPY)
-            self.assertEqual(pkg_config_copy.get_install_method(ws_config), InstallMethod.COPY)
-            self.assertEqual(pkg_config_none.get_install_method(ws_config), InstallMethod.COPY)
+            pkg_config_win_no_sym = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg", "install_method": "symlink"}},
+                package_name="test_pkg",
+                workspace_config=ws_config,
+            )
+            pkg_config_copy_win = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg", "install_method": "copy"}},
+                package_name="test_pkg",
+                workspace_config=ws_config,
+            )
+            pkg_config_none_win_no_sym = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg"}},
+                package_name="test_pkg",
+                workspace_config=ws_config,
+            )
+            self.assertEqual(pkg_config_win_no_sym.get_install_method(), InstallMethod.COPY)
+            self.assertEqual(pkg_config_copy_win.get_install_method(), InstallMethod.COPY)
+            self.assertEqual(pkg_config_none_win_no_sym.get_install_method(), InstallMethod.COPY)
 
         # 3. On Windows with enable_symlink_on_windows = True and check_can_symlink() = True: honors symlink
         with patch("sys.platform", "win32"), patch("drift.config.package_config.check_can_symlink", return_value=True), patch("drift.config.workspace_config.check_can_symlink", return_value=True):
-            self.assertEqual(pkg_config.get_install_method(ws_config_win_symlink), InstallMethod.SYMLINK)
-            self.assertEqual(pkg_config_copy.get_install_method(ws_config_win_symlink), InstallMethod.COPY)
-            self.assertEqual(pkg_config_none.get_install_method(ws_config_win_symlink), InstallMethod.SYMLINK)
+            pkg_config_win_sym = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg", "install_method": "symlink"}},
+                package_name="test_pkg",
+                workspace_config=ws_config_win_symlink,
+            )
+            pkg_config_copy_win_sym = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg", "install_method": "copy"}},
+                package_name="test_pkg",
+                workspace_config=ws_config_win_symlink,
+            )
+            pkg_config_none_win_sym = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg"}},
+                package_name="test_pkg",
+                workspace_config=ws_config_win_symlink,
+            )
+            self.assertEqual(pkg_config_win_sym.get_install_method(), InstallMethod.SYMLINK)
+            self.assertEqual(pkg_config_copy_win_sym.get_install_method(), InstallMethod.COPY)
+            self.assertEqual(pkg_config_none_win_sym.get_install_method(), InstallMethod.SYMLINK)
             self.assertEqual(ws_config_win_symlink.get_default_install_method(), InstallMethod.SYMLINK)
 
         # 4. On Windows with enable_symlink_on_windows = True and check_can_symlink() = False: raises ConfigError
         with patch("sys.platform", "win32"), patch("drift.config.package_config.check_can_symlink", return_value=False), patch("drift.config.workspace_config.check_can_symlink", return_value=False):
+            pkg_config_win_sym = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg", "install_method": "symlink"}},
+                package_name="test_pkg",
+                workspace_config=ws_config_win_symlink,
+            )
+            pkg_config_copy_win_sym = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg", "install_method": "copy"}},
+                package_name="test_pkg",
+                workspace_config=ws_config_win_symlink,
+            )
+            pkg_config_none_win_sym = PackageConfig.from_dict(
+                {"package": {"name": "test_pkg"}},
+                package_name="test_pkg",
+                workspace_config=ws_config_win_symlink,
+            )
             with self.assertRaises(ConfigError) as ctx:
-                pkg_config.get_install_method(ws_config_win_symlink)
+                pkg_config_win_sym.get_install_method()
             self.assertIn("enable_symlink_on_windows = true", str(ctx.exception))
             self.assertEqual(ctx.exception.packages, ["test_pkg"])
 
             # copy install_method and its package facts still succeed even if check_can_symlink() is False
-            self.assertEqual(pkg_config_copy.get_install_method(ws_config_win_symlink), InstallMethod.COPY)
-            copy_facts = pkg_config_copy.get_drift_package_facts(ws_config_win_symlink)
+            self.assertEqual(pkg_config_copy_win_sym.get_install_method(), InstallMethod.COPY)
+            copy_facts = pkg_config_copy_win_sym.get_drift_package_facts(ws_config_win_symlink)
             self.assertEqual(copy_facts["drift_package_install_method"], "copy")
 
             # check_symlink=False bypasses privilege check when querying nominal install_method or facts
             self.assertEqual(ws_config_win_symlink.get_default_install_method(check_symlink=False), InstallMethod.SYMLINK)
-            self.assertEqual(pkg_config.get_install_method(ws_config_win_symlink, check_symlink=False), InstallMethod.SYMLINK)
+            self.assertEqual(pkg_config_win_sym.get_install_method(check_symlink=False), InstallMethod.SYMLINK)
             self.assertEqual(
                 ws_config_win_symlink.get_drift_package_facts("test_pkg")["drift_package_install_method"],
                 "symlink",
             )
             self.assertEqual(
-                pkg_config.get_drift_package_facts(ws_config_win_symlink, check_symlink=False)["drift_package_install_method"],
+                pkg_config_win_sym.get_drift_package_facts(ws_config_win_symlink, check_symlink=False)["drift_package_install_method"],
                 "symlink",
             )
 
             with self.assertRaises(ConfigError):
-                pkg_config.get_drift_package_facts(ws_config_win_symlink)
+                pkg_config_win_sym.get_drift_package_facts(ws_config_win_symlink)
 
             with self.assertRaises(ConfigError):
-                pkg_config_none.get_install_method(ws_config_win_symlink)
+                pkg_config_none_win_sym.get_install_method()
 
             with self.assertRaises(ConfigError) as ws_ctx:
                 ws_config_win_symlink.get_default_install_method()
@@ -1184,24 +1452,45 @@ class TestConfigClasses(unittest.TestCase):
             workspace=WorkspaceSectionConfig(default_target_directory=Path("/default/target").resolve()),
         )
 
-        for alias in ["windows", "win32", "winos", "win"]:
-            data = {
-                "package": {
-                    "name": "nvim",
-                    "target_directory": "~/.config/nvim",
-                    f"target_directory_{alias}": "%LOCALAPPDATA%/nvim"
-                }
+        data = {
+            "package": {
+                "name": "nvim",
+                "target_directory": "~/.config/nvim",
+                "target_directory_windows": "%LOCALAPPDATA%/nvim",
             }
-            # On Linux/POSIX, returns standard target_directory
-            with patch("sys.platform", "linux"):
-                pkg_config = PackageConfig.from_dict(data, package_name="nvim", base_dir=Path("/test/nvim").resolve())
-                self.assertEqual(pkg_config.get_target_directory(ws_config), Path.home() / ".config" / "nvim")
+        }
+        # On Linux/POSIX, returns standard target_directory while still validating target_directory_windows
+        with patch("sys.platform", "linux"):
+            pkg_config = PackageConfig.from_dict(
+                data, package_name="nvim", workspace_config=ws_config
+            )
+            self.assertEqual(pkg_config.get_target_directory(), Path.home() / ".config" / "nvim")
 
-            # On Windows, returns target_directory_<alias> expanded
-            with patch("sys.platform", "win32"):
-                with patch.dict(os.environ, {"LOCALAPPDATA": "C:/Users/testuser/AppData/Local"}):
-                    pkg_config = PackageConfig.from_dict(data, package_name="nvim", base_dir=Path("/test/nvim").resolve())
-                    self.assertEqual(pkg_config.get_target_directory(ws_config), Path("C:/Users/testuser/AppData/Local/nvim"))
+        # On Windows, returns target_directory_windows expanded
+        with patch("sys.platform", "win32"):
+            with patch.dict(os.environ, {"LOCALAPPDATA": "C:/Users/testuser/AppData/Local"}):
+                pkg_config = PackageConfig.from_dict(
+                    data, package_name="nvim", workspace_config=ws_config
+                )
+                self.assertEqual(pkg_config.get_target_directory(), Path("C:/Users/testuser/AppData/Local/nvim"))
+
+        # Removed aliases suggest canonical 'target_directory_windows'; invalid Windows paths fail on every OS
+        for removed_alias in ("win", "win32", "winos"):
+            with self.assertRaises(ConfigError) as cm_win_alias:
+                PackageConfig.from_dict(
+                    {"package": {"name": "nvim", f"target_directory_{removed_alias}": "%LOCALAPPDATA%/nvim"}},
+                    package_name="nvim",
+                    workspace_config=ws_config,
+                )
+            self.assertIn("Did you mean 'target_directory_windows'?", str(cm_win_alias.exception))
+
+        for bad_win_dir in (123, "", "   ", "C:relative", "\\partially_anchored"):
+            with patch("sys.platform", "linux"), self.assertRaises(ConfigError):
+                PackageConfig.from_dict(
+                    {"package": {"name": "nvim", "target_directory_windows": bad_win_dir}},
+                    package_name="nvim",
+                    workspace_config=ws_config,
+                )
 
     def test_target_directory_windows_forward_and_mixed_slashes(self) -> None:
         """Verifies that forward slashes '/' and mixed slashes in target_directory_windows are supported and parsed correctly."""
@@ -1223,8 +1512,10 @@ class TestConfigClasses(unittest.TestCase):
                         "target_directory_windows": "%LOCALAPPDATA%/my_app/config"
                     }
                 }
-                cfg1 = PackageConfig.from_dict(data1, package_name="pkg1", base_dir=Path("/test/pkg1").resolve())
-                self.assertEqual(cfg1.get_target_directory(ws_config), Path("C:/Users/testuser/AppData/Local/my_app/config"))
+                cfg1 = PackageConfig.from_dict(
+                    data1, package_name="pkg1", workspace_config=ws_config
+                )
+                self.assertEqual(cfg1.get_target_directory(), Path("C:/Users/testuser/AppData/Local/my_app/config"))
 
                 # 2. Pure forward slashes with drive letter
                 data2 = {
@@ -1233,8 +1524,10 @@ class TestConfigClasses(unittest.TestCase):
                         "target_directory_windows": "C:/Custom/Path/To/App"
                     }
                 }
-                cfg2 = PackageConfig.from_dict(data2, package_name="pkg2", base_dir=Path("/test/pkg2").resolve())
-                self.assertEqual(cfg2.get_target_directory(ws_config), Path("C:/Custom/Path/To/App"))
+                cfg2 = PackageConfig.from_dict(
+                    data2, package_name="pkg2", workspace_config=ws_config
+                )
+                self.assertEqual(cfg2.get_target_directory(), Path("C:/Custom/Path/To/App"))
 
                 # 3. Pure forward slashes with ~ (tilde)
                 data3 = {
@@ -1243,8 +1536,10 @@ class TestConfigClasses(unittest.TestCase):
                         "target_directory_windows": "~/AppData/Local/nvim"
                     }
                 }
-                cfg3 = PackageConfig.from_dict(data3, package_name="pkg3", base_dir=Path("/test/pkg3").resolve())
-                self.assertEqual(cfg3.get_target_directory(ws_config), Path.home() / "AppData" / "Local" / "nvim")
+                cfg3 = PackageConfig.from_dict(
+                    data3, package_name="pkg3", workspace_config=ws_config
+                )
+                self.assertEqual(cfg3.get_target_directory(), Path.home() / "AppData" / "Local" / "nvim")
 
                 # 4. Mixed slashes
                 data4 = {
@@ -1253,8 +1548,10 @@ class TestConfigClasses(unittest.TestCase):
                         "target_directory_windows": "%USERPROFILE%\\AppData/Roaming\\alacritty/nested"
                     }
                 }
-                cfg4 = PackageConfig.from_dict(data4, package_name="pkg4", base_dir=Path("/test/pkg4").resolve())
-                self.assertEqual(cfg4.get_target_directory(ws_config), Path("C:/Users/testuser/AppData/Roaming/alacritty/nested"))
+                cfg4 = PackageConfig.from_dict(
+                    data4, package_name="pkg4", workspace_config=ws_config
+                )
+                self.assertEqual(cfg4.get_target_directory(), Path("C:/Users/testuser/AppData/Roaming/alacritty/nested"))
 
 
 class TestConfigLoaders(unittest.TestCase):
@@ -1298,18 +1595,19 @@ class TestConfigLoaders(unittest.TestCase):
             load_workspace_config(self.drift_root)
 
     def test_load_package_config(self) -> None:
+        ws = WorkspaceConfig(self.drift_root)
         pkg_config_path = self.drift_root / PACKAGE_CONFIG_FILE_NAME
 
         # Nonexistent file raises FileNotFoundError
         with self.assertRaises(FileNotFoundError):
-            PackageConfig.from_rendered_file(pkg_config_path, package_name="my_default", package_dir=self.drift_root)
+            PackageConfig.from_rendered_file(pkg_config_path, package_name="my_default", workspace_config=ws)
 
         # Valid file without name field (derived from package_name parameter)
         pkg_config_path.write_text("""
             [package]
             install_method = "copy"
             """, encoding="utf-8")
-        config = PackageConfig.from_rendered_file(pkg_config_path, package_name="my_actual_package", package_dir=self.drift_root)
+        config = PackageConfig.from_rendered_file(pkg_config_path, package_name="my_actual_package", workspace_config=ws)
         self.assertEqual(config.name, "my_actual_package")
         self.assertEqual(config.package.install_method, "copy")
 
@@ -1318,18 +1616,19 @@ class TestConfigLoaders(unittest.TestCase):
             [package]
             install_method = "copy"
             [hooks]
-            pre_source = 12345
+            prepare_source = 12345
             """, encoding="utf-8")
         with self.assertRaises(ConfigError):
-            PackageConfig.from_rendered_file(pkg_config_path, package_name="my_actual_package", package_dir=self.drift_root)
+            PackageConfig.from_rendered_file(pkg_config_path, package_name="my_actual_package", workspace_config=ws)
 
     def test_locate_package_config_file_and_load_from_dir(self) -> None:
-        pkg_dir = self.drift_root / "my_pkg_folder"
+        ws = WorkspaceConfig(self.drift_root)
+        pkg_dir = ws.source_path / "my_pkg_folder"
         pkg_dir.mkdir(parents=True, exist_ok=True)
 
         # No config file exists yet (raises FileNotFoundError)
         with self.assertRaises(FileNotFoundError):
-            PackageConfig.from_source_dir(pkg_dir)
+            PackageConfig.from_source_dir(pkg_dir, ws)
 
         # Creating drift_package.toml
         alt_config_path = pkg_dir / PACKAGE_CONFIG_FILE_NAME
@@ -1338,7 +1637,7 @@ class TestConfigLoaders(unittest.TestCase):
             install_method = "copy"
             """, encoding="utf-8")
         
-        config = PackageConfig.from_source_dir(pkg_dir)
+        config = PackageConfig.from_source_dir(pkg_dir, ws)
         self.assertEqual(config.name, "my_pkg_folder")
         self.assertEqual(config.package.install_method, "copy")
 
@@ -1350,7 +1649,7 @@ class TestConfigLoaders(unittest.TestCase):
             timeout = "not_an_int"
             """, encoding="utf-8")
         with self.assertRaises(ConfigError):
-            PackageConfig.from_source_dir(pkg_dir)
+            PackageConfig.from_source_dir(pkg_dir, ws)
 
     def test_package_toml_template_rendering(self) -> None:
         # 1. Create config/drift_workspace.toml
@@ -1425,8 +1724,9 @@ class TestConfigLoaders(unittest.TestCase):
         self.assertEqual(config.workspace.render_directory, Path("my_render"))
         self.assertEqual(config.workspace.install_directory, Path("overridden_install"))
 
-    def test_package_local_config_merge_without_workspace(self) -> None:
-        pkg_dir = self.drift_root / "my_pkg_merge"
+    def test_package_local_config_merge_default_workspace(self) -> None:
+        ws = WorkspaceConfig(self.drift_root)
+        pkg_dir = ws.source_path / "my_pkg_merge"
         pkg_dir.mkdir(parents=True, exist_ok=True)
 
         base_config_path = pkg_dir / "drift_package.toml"
@@ -1444,8 +1744,7 @@ class TestConfigLoaders(unittest.TestCase):
             sudo = true
             """, encoding="utf-8")
 
-        # Passing workspace_config=None triggers static loading path
-        pkg_config = PackageConfig.from_source_dir(pkg_dir)
+        pkg_config = PackageConfig.from_source_dir(pkg_dir, ws)
         self.assertEqual(pkg_config.name, "my_pkg_merge")
         self.assertEqual(pkg_config.package.install_method, "symlink")
         self.assertEqual(pkg_config.package.sudo, True)
@@ -1553,7 +1852,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             name="envsubst",
             input_file=Path("envsubst.bash"),
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"]
+            render_command=("bash", "-c", "source %i && envsubst < %s")
         )
         config.validate()
         self.assertTrue(config.requires_input_file)
@@ -1563,21 +1862,19 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             name="envsubst_direct",
             input_file=None,
             suffix="envst",
-            render_command=["bash", "-c", "envsubst < %s"],
+            render_command=("bash", "-c", "envsubst < %s"),
         )
         no_input_engine.validate()
         self.assertFalse(no_input_engine.requires_input_file)
 
-        # Engine with %i requires input_file
-        missing_input_engine = RenderEngineConfig(
-            name="mustache",
-            input_file=None,
-            suffix="mustache",
-            render_command=["mustache", "%i", "%s"],
-        )
-        self.assertTrue(missing_input_engine.requires_input_file)
+        # Engine with %i requires input_file at construction
         with self.assertRaises(ConfigError):
-            missing_input_engine.validate()
+            RenderEngineConfig(
+                name="mustache",
+                input_file=None,
+                suffix="mustache",
+                render_command=("mustache", "%i", "%s"),
+            )
 
         # branch() utility tests (boolean and callable predicates, lazy evaluation)
         calls: List[str] = []
@@ -1744,10 +2041,10 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             parse_render_command(123, engine_name="bad_type")
 
         with self.assertRaises(ConfigError):
-            RenderEngineConfig(name="", input_file=Path("a"), suffix="b", render_command=["c"]).validate()
+            RenderEngineConfig(name="", input_file=Path("a"), suffix="b", render_command=("c",))
 
         with self.assertRaises(ConfigError):
-            RenderEngineConfig(name="bad_cmd", input_file=Path("a"), suffix="b", render_command="not_a_list").validate()  # type: ignore[arg-type]
+            RenderEngineConfig(name="bad_cmd", input_file=Path("a"), suffix="b", render_command="not_a_list")  # type: ignore[arg-type]
 
         # Suffix cannot contain dots ('.')
         with self.assertRaises(ConfigError) as ctx:
@@ -1755,8 +2052,8 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
                 name="invalid_suffix",
                 input_file=Path("envsubst.bash"),
                 suffix="envst.sh",
-                render_command=["bash", "-c", "source %i && envsubst < %s"]
-            ).validate()
+                render_command=("bash", "-c", "source %i && envsubst < %s")
+            )
         self.assertIn("cannot contain dots", str(ctx.exception))
 
     def test_workspace_config_with_render_engines(self) -> None:
@@ -1785,17 +2082,17 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
                 }
             }
         }
-        dummy_root = Path("/workspace_test")
+        dummy_root = Path("/workspace_test").resolve()
         config = WorkspaceConfig.from_dict(data, drift_root=dummy_root)
         self.assertIn("envsubst", config.render_engine_configs)
         self.assertEqual(config.render_engine_configs["envsubst"].suffix, "envst")
         self.assertEqual(
             config.render_engine_configs["envsubst"].render_command,
-            ["bash", "-c", "source %i && envsubst < %s"],
+            ("bash", "-c", "source %i && envsubst < %s"),
         )
         self.assertIn("mustache", config.render_engine_configs)
         self.assertEqual(config.render_engine_configs["mustache"].input_file, (dummy_root / "config" / "mustache.envst.json").resolve())
-        self.assertEqual(config.render_engine_configs["mustache"].render_command, ["mustache", "%i", "%s"])
+        self.assertEqual(config.render_engine_configs["mustache"].render_command, ("mustache", "%i", "%s"))
         self.assertIn("var", config.render_engine_configs)
         self.assertTrue(config.render_engine_configs["var"].is_internal)
         self.assertIsNone(config.render_engine_configs["var"].input_file)
@@ -1804,7 +2101,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry, RenderSourceMatch
         from drift.core.exceptions import ConfigError
 
-        dummy_base = Path("/workspace_test/config")
+        dummy_base = Path("/workspace_test/config").resolve()
         # Test from_dict empty / non-dict
         self.assertEqual(len(RenderEngineRegistry.from_dict({}, base_dir=dummy_base)), 0)
         with self.assertRaises(ConfigError):
@@ -1858,13 +2155,15 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         with self.assertRaises(ConfigError):
             RenderEngineConfig.from_dict("bad", "not_a_dict", base_dir=dummy_base)
 
-        # RenderEngineConfig.__post_init__ preserves Path identity and normalizes empty/dot to None
+        # RenderEngineConfig preserves Path identity; RenderEngineConfig.create normalizes empty/dot/list inputs
         explicit_path = Path("input.env")
-        eng_with_path = RenderEngineConfig(name="p", input_file=explicit_path, suffix="p", render_command=["cmd"])
+        eng_with_path = RenderEngineConfig(name="p", input_file=explicit_path, suffix="p", render_command=("cmd",))
         self.assertIs(eng_with_path.input_file, explicit_path)
-        self.assertIsNone(RenderEngineConfig(name="p", input_file=Path("."), suffix="p", render_command=["cmd"]).input_file)
-        self.assertIsNone(RenderEngineConfig(name="p", input_file="", suffix="p", render_command=["cmd"]).input_file)  # type: ignore[arg-type]
-        self.assertIsNone(RenderEngineConfig(name="p", input_file="  .  ", suffix="p", render_command=["cmd"]).input_file)  # type: ignore[arg-type]
+        self.assertIsNone(RenderEngineConfig.create(name="p", input_file=Path("."), suffix="p", render_command=["cmd"]).input_file)
+        self.assertIsNone(RenderEngineConfig.create(name="p", input_file="", suffix="p", render_command=["cmd"]).input_file)
+        self.assertIsNone(RenderEngineConfig.create(name="p", input_file="  .  ", suffix="p", render_command=["cmd"]).input_file)
+        with self.assertRaises(ConfigError):
+            RenderEngineConfig(name="p", input_file="", suffix="p", render_command=("cmd",))  # type: ignore[arg-type]
 
 
         # Test valid instantiation and mapping operations
@@ -1872,9 +2171,9 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             name="envst",
             input_file=Path("input.env"),
             suffix="envst",
-            render_command=["render", "%i", "%s"]
+            render_command=("render", "%i", "%s")
         )
-        registry = RenderEngineRegistry({"envst": engine})
+        registry = RenderEngineRegistry([engine])
         registry.validate()
 
         # Test mapping protocol: getitem, setitem, delitem, len, contains, iter, keys, values, items, get, repr, eq
@@ -1890,42 +2189,35 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         self.assertEqual(list(iter(registry)), ["envst"])
         self.assertIn("RenderEngineRegistry", repr(registry))
         self.assertEqual(registry, {"envst": engine})
-        self.assertEqual(registry, RenderEngineRegistry({"envst": engine}))
+        self.assertEqual(registry, RenderEngineRegistry([engine]))
         self.assertNotEqual(registry, "not_a_registry")
 
-        # Test copy
+        # Test copy (returns self since RenderEngineRegistry is deeply immutable)
         copied = registry.copy()
         self.assertEqual(copied, registry)
-        self.assertIsNot(copied, registry)
+        self.assertIs(copied, registry)
 
-        # Test overlay (field-level inheritance)
-        pkg_engine_override = RenderEngineConfig(
+        # Test overlay (field-level inheritance via RenderEngineOverride)
+        pkg_engine_override = RenderEngineOverride(
             name="envst",
             input_file=Path("/pkg/input.env").resolve(),
-            suffix="",
-            render_command=[]
         )
-        pkg_registry = RenderEngineRegistry({"envst": pkg_engine_override})
-        merged = registry.overlay(pkg_registry)
+        merged = registry.overlay([pkg_engine_override])
         self.assertEqual(merged["envst"].input_file, Path("/pkg/input.env").resolve())
         self.assertEqual(merged["envst"].suffix, "envst")  # Inherited
-        self.assertEqual(merged["envst"].render_command, ["render", "%i", "%s"])  # Inherited
+        self.assertEqual(merged["envst"].render_command, ("render", "%i", "%s"))  # Inherited
 
-        # Test __setitem__ type validation
-        with self.assertRaises(ConfigError):
-            registry["bad"] = "not_an_engine"  # type: ignore
+        # Test immutable Mapping enforcement: item assignment and deletion raise TypeError
+        with self.assertRaises(TypeError):
+            registry["envst"] = engine  # type: ignore[index]
+        with self.assertRaises(TypeError):
+            del registry["envst"]  # type: ignore[attr-defined]
 
-        # Test __delitem__
-        del registry["envst"]
-        self.assertEqual(len(registry), 0)
-        self.assertNotIn("envst", registry)
-
-        # Re-add engine
-        registry["envst"] = engine
-
-        # Test make_new_template_name
+        # Test make_new_template_name (including leading-dot dotfiles)
         self.assertEqual(registry.make_new_template_name("file.envst", "new_file"), "new_file.envst")
         self.assertEqual(registry.make_new_template_name("dot-old.envst.sh", "dot-new.sh"), "dot-new.envst.sh")
+        self.assertEqual(registry.make_new_template_name(".oldrc.envst", ".bashrc"), ".bashrc.envst")
+        self.assertEqual(registry.make_new_template_name(".old.envst.toml", ".new.toml"), ".new.envst.toml")
         self.assertEqual(registry.make_new_template_name("plain.txt", "target.txt"), "target.txt")
 
         # Test find_source_file_for_rendered_names & find_conflict_in_source_dir
@@ -2112,7 +2404,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
     def test_load_workspace_config_layered_functions(self) -> None:
         """Verifies load_workspace_config_file_with_render and load_workspace_config_files_layered functions."""
         from drift.config.workspace_loader import (
-            render_workspace_config,
+            render_workspace_config_content,
             load_workspace_config_file_with_render,
             load_workspace_config_files_layered,
         )
@@ -2128,13 +2420,16 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             # 1. Test load_workspace_config_file_with_render on non-existent file returns None
             self.assertIsNone(load_workspace_config_file_with_render(base_file))
 
-            # 2. Test render_workspace_config and template loading
+            # 2. Test render_workspace_config_content and template loading
             tmpl_file.write_text("""
             [workspace]
             source_directory = "$TEST_SRC_DIR"
             """, encoding="utf-8")
             with patch.dict(os.environ, {"TEST_SRC_DIR": "my_src"}):
-                rendered_str = render_workspace_config(tmpl_file)
+                rendered_str = render_workspace_config_content(
+                    tmpl_file.read_text(encoding="utf-8"),
+                    source_desc=tmpl_file.as_posix(),
+                )
                 self.assertIn('source_directory = "my_src"', rendered_str)
                 loaded_dict = load_workspace_config_file_with_render(base_file)
                 assert loaded_dict is not None
@@ -2173,7 +2468,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             name="envsubst",
             input_file=Path("env.sh"),
             suffix="envst",
-            render_command=["cmd"]
+            render_command=("cmd",)
         )
         # Ends with .envst
         self.assertEqual(engine.strip_suffix("dot-bashrc.envst"), "dot-bashrc")
@@ -2189,17 +2484,22 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
 
         config = WorkspaceConfig(
-            drift_root=Path("/dummy/root"),
-            workspace=WorkspaceSectionConfig(default_target_directory=Path("/global/target")),
+            drift_root=Path("/dummy/root").resolve(),
+            workspace=WorkspaceSectionConfig(default_target_directory=Path("/global/target").resolve()),
         )
-        pkg = PackageConfig(
+        pkg = PackageConfig.create(
             PackageSectionConfig(
                 name="my_pkg",
                 target_directory=Path("/custom/target"),
                 install_method=InstallMethod.COPY,
-            )
+            ),
+            ctx=make_test_package_context(
+                "my_pkg",
+                drift_root=config.drift_root,
+                target_dir=Path("/custom/target"),
+            ),
         )
-        pkg.compute_effective_envs(config)
+        pkg = pkg.with_workspace(config)
 
         # Context manager usage with 'with'
         with pkg.package_envs():
@@ -2223,9 +2523,9 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
 
         # Workspace with non-default target directory != '~' and non-default install method
-        custom_global_target = Path("/opt/custom_drift_target")
+        custom_global_target = Path("/opt/custom_drift_target").resolve()
         workspace_config = WorkspaceConfig(
-            drift_root=Path("/dummy/root"),
+            drift_root=Path("/dummy/root").resolve(),
             workspace=WorkspaceSectionConfig(
                 default_target_directory=custom_global_target,
                 default_install_method=InstallMethod.COPY,
@@ -2233,7 +2533,11 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         )
 
         # 1. Package WITHOUT explicit target_directory and WITHOUT explicit install_method
-        pkg_inherited = PackageConfig(PackageSectionConfig(name="pkg_inherited")).compute_effective_envs(workspace_config)
+        pkg_inherited = PackageConfig.from_dict(
+            {"package": {"name": "pkg_inherited"}},
+            package_name="pkg_inherited",
+            workspace_config=workspace_config,
+        )
         with pkg_inherited.package_envs():
             self.assertEqual(os.environ.get("drift_package_name"), "pkg_inherited")
             self.assertEqual(os.environ.get("drift_package_target_dir"), custom_global_target.expanduser().as_posix())
@@ -2247,16 +2551,21 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         self.assertNotIn("drift_package_install_method", os.environ)
 
         # 2. Package WITH explicit target_directory and explicit install_method
-        pkg_overridden = PackageConfig(
-            PackageSectionConfig(
-                name="pkg_overridden",
-                target_directory=Path("/etc/custom_pkg_target"),
-                install_method=InstallMethod.SYMLINK,
-            )
-        ).compute_effective_envs(workspace_config)
+        custom_pkg_target = Path("/etc/custom_pkg_target").resolve()
+        pkg_overridden = PackageConfig.from_dict(
+            {
+                "package": {
+                    "name": "pkg_overridden",
+                    "target_directory": custom_pkg_target.as_posix(),
+                    "install_method": "symlink",
+                }
+            },
+            package_name="pkg_overridden",
+            workspace_config=workspace_config,
+        )
         with pkg_overridden.package_envs():
             self.assertEqual(os.environ.get("drift_package_name"), "pkg_overridden")
-            self.assertEqual(os.environ.get("drift_package_target_dir"), "/etc/custom_pkg_target")
+            self.assertEqual(os.environ.get("drift_package_target_dir"), custom_pkg_target.as_posix())
             self.assertEqual(os.environ.get("drift_package_source_dir"), (workspace_config.source_path / "pkg_overridden").as_posix())
             self.assertEqual(os.environ.get("drift_package_render_dir"), (workspace_config.render_path / "pkg_overridden").as_posix())
             self.assertEqual(os.environ.get("drift_package_install_dir"), (workspace_config.install_path / "pkg_overridden").as_posix())
@@ -2267,12 +2576,16 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         self.assertNotIn("drift_package_install_method", os.environ)
 
         # 3. Package WITH explicit target_directory using home expansion (~)
-        pkg_home = PackageConfig(
-            PackageSectionConfig(
-                name="pkg_home",
-                target_directory=Path("~/.config/my_app"),
-            )
-        ).compute_effective_envs(workspace_config)
+        pkg_home = PackageConfig.from_dict(
+            {
+                "package": {
+                    "name": "pkg_home",
+                    "target_directory": "~/.config/my_app",
+                }
+            },
+            package_name="pkg_home",
+            workspace_config=workspace_config,
+        )
         with pkg_home.package_envs():
             self.assertEqual(os.environ.get("drift_package_name"), "pkg_home")
             self.assertEqual(os.environ.get("drift_package_target_dir"), Path("~/.config/my_app").expanduser().as_posix())
@@ -2287,16 +2600,20 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
 
     def test_package_source_directory_config(self) -> None:
         """Verifies parsing, defaults, validation, and resolution of source_directory."""
+        ws = WorkspaceConfig(Path("/home/user/workspace").resolve())
+        base_dir = ws.source_path / "default_pkg"
         # 1. Default source_directory is Path(".")
-        pkg_default = PackageConfig(PackageSectionConfig(name="default_pkg"))
+        pkg_default = PackageConfig.default("default_pkg", ws).with_source_dir(base_dir)
         self.assertEqual(pkg_default.package.source_directory, Path("."))
-        base_dir = Path("/home/user/workspace/src/default_pkg").resolve()
-        self.assertEqual(pkg_default.get_source_directory_to_render(base_dir), base_dir)
+        self.assertEqual(pkg_default.get_source_directory_to_render(), base_dir)
 
         # 2. Custom relative source_directory
-        pkg_custom = PackageConfig(PackageSectionConfig(name="custom_pkg", source_directory=Path("dotfiles/config")))
+        pkg_custom = PackageConfig.create(
+            PackageSectionConfig(name="custom_pkg", source_directory=Path("dotfiles/config")),
+            ctx=make_test_package_context("custom_pkg", drift_root=ws.drift_root, source_payload_subdir=Path("dotfiles/config")),
+        ).with_source_dir(base_dir)
         self.assertEqual(pkg_custom.package.source_directory, Path("dotfiles/config"))
-        self.assertEqual(pkg_custom.get_source_directory_to_render(base_dir), base_dir / "dotfiles/config")
+        self.assertEqual(pkg_custom.get_source_directory_to_render(), base_dir / "dotfiles/config")
 
         # 3. from_dict parsing
         data = {
@@ -2304,22 +2621,29 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
                 "source_directory": "src_subfolder"
             }
         }
-        pkg_from_dict = PackageConfig.from_dict(data, package_name="parsed_pkg", base_dir=base_dir)
+        pkg_from_dict = PackageConfig.from_dict(data, package_name="parsed_pkg", workspace_config=ws)
         self.assertEqual(pkg_from_dict.package.source_directory, Path("src_subfolder"))
-        self.assertEqual(pkg_from_dict.get_source_directory_to_render(base_dir), base_dir / "src_subfolder")
+        self.assertEqual(pkg_from_dict.get_source_directory_to_render(), (ws.source_path / "parsed_pkg") / "src_subfolder")
+        self.assertEqual(pkg_from_dict.with_source_dir(base_dir).get_source_directory_to_render(), base_dir / "src_subfolder")
 
         # 4. Type validation error on from_dict
         with self.assertRaises(ConfigError):
-            PackageConfig.from_dict({"package": {"source_directory": 123}}, package_name="bad_pkg", base_dir=base_dir)
+            PackageConfig.from_dict({"package": {"source_directory": 123}}, package_name="bad_pkg", workspace_config=ws)
 
         # 5. Absolute path rejected
         with self.assertRaises(ConfigError):
-            pkg_abs = PackageConfig(PackageSectionConfig(name="abs_pkg", source_directory=Path("/absolute/path")))
+            pkg_abs = PackageConfig.create(
+                PackageSectionConfig(name="abs_pkg", source_directory=Path("/absolute/path")),
+                ctx=make_test_package_context("abs_pkg", drift_root=ws.drift_root),
+            )
             pkg_abs.validate()
 
         # 6. Path traversal escaping package dir rejected
         with self.assertRaises(ConfigError):
-            pkg_escape = PackageConfig(PackageSectionConfig(name="escape_pkg", source_directory=Path("../other_pkg")))
+            pkg_escape = PackageConfig.create(
+                PackageSectionConfig(name="escape_pkg", source_directory=Path("../other_pkg")),
+                ctx=make_test_package_context("escape_pkg", drift_root=ws.drift_root),
+            )
             pkg_escape.validate()
 
     def test_package_env_override_and_fallback_parsing(self) -> None:
@@ -2332,23 +2656,23 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
                 "fallback": {"FALLBACK_KEY": "default_val"}
             }
         }
-        test_pkg_dir = Path("/test/pkg").resolve()
-        pkg = PackageConfig.from_dict(data, package_name="test_pkg", base_dir=test_pkg_dir)
+        ws = WorkspaceConfig(Path("/test").resolve())
+        pkg = PackageConfig.from_dict(data, package_name="test_pkg", workspace_config=ws)
         self.assertEqual(pkg.env_resolve.current.override, {"THEME": "catppuccin", "DEBUG": "1"})
         self.assertEqual(pkg.env_resolve.current.fallback, {"FALLBACK_KEY": "default_val"})
         self.assertEqual(pkg.env_resolve.effective.override, {"THEME": "catppuccin", "DEBUG": "1"})
         self.assertEqual(pkg.env_resolve.effective.fallback, {"FALLBACK_KEY": "default_val"})
 
-        # 2. Parsing alias [env.overwrite]
+        # 2. Removed alias [env.overwrite] raises ConfigError with 'Did you mean' suggestion
         data_alias = {
             "package": {"name": "test_pkg"},
             "env": {
                 "overwrite": {"THEME": "nord"}
             }
         }
-        pkg_alias = PackageConfig.from_dict(data_alias, package_name="test_pkg", base_dir=test_pkg_dir)
-        self.assertEqual(pkg_alias.env_resolve.current.override, {"THEME": "nord"})
-        self.assertEqual(pkg_alias.env_resolve.effective.override, {"THEME": "nord"})
+        with self.assertRaises(ConfigError) as cm_env_alias:
+            PackageConfig.from_dict(data_alias, package_name="test_pkg", workspace_config=ws)
+        self.assertIn("Did you mean '[env.override]'?", str(cm_env_alias.exception))
 
         # 3. Flat [env] keys raise ConfigError
         data_flat = {
@@ -2358,15 +2682,15 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             }
         }
         with self.assertRaises(ConfigError):
-            PackageConfig.from_dict(data_flat, package_name="test_pkg", base_dir=test_pkg_dir)
+            PackageConfig.from_dict(data_flat, package_name="test_pkg", workspace_config=ws)
 
         # 4. Error on non-dict sub-tables
         with self.assertRaises(ConfigError):
-            PackageConfig.from_dict({"package": {}, "env": {"override": "not_a_dict"}}, package_name="err_pkg", base_dir=test_pkg_dir)
+            PackageConfig.from_dict({"package": {}, "env": {"override": "not_a_dict"}}, package_name="err_pkg", workspace_config=ws)
         with self.assertRaises(ConfigError):
-            PackageConfig.from_dict({"package": {}, "env": {"fallback": "not_a_dict"}}, package_name="err_pkg", base_dir=test_pkg_dir)
+            PackageConfig.from_dict({"package": {}, "env": {"fallback": "not_a_dict"}}, package_name="err_pkg", workspace_config=ws)
         with self.assertRaises(ConfigError):
-            PackageConfig.from_dict({"package": {}, "env": {"unknown_subtable": {"k": "v"}}}, package_name="err_pkg", base_dir=test_pkg_dir)
+            PackageConfig.from_dict({"package": {}, "env": {"unknown_subtable": {"k": "v"}}}, package_name="err_pkg", workspace_config=ws)
 
     def test_six_tier_variable_preemption_order(self) -> None:
         """Verifies the complete 6-tier environment variable preemption hierarchy."""
@@ -2374,7 +2698,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
 
         # Setup workspace config with workspace-level default variables
         workspace_config = WorkspaceConfig(
-            drift_root=Path("/test/workspace"),
+            drift_root=Path("/test/workspace").resolve(),
             env_resolve=EnvResolve(
                 effective=EnvConfig(
                     default={
@@ -2396,22 +2720,26 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             },
             clear=False,
         ):
-            pkg = PackageConfig(
+            pkg = PackageConfig.create(
                 PackageSectionConfig(name="demo_pkg"),
-                env_resolve=EnvResolve(current=EnvConfig(
-                    override={
-                        "OVERRIDDEN_BY_PACKAGE": "package_override_value",
-                        "CLI_VAR": "pkg_override_wins",
-                    },
-                    default={
-                        "CLI_DEFAULT_TARGET": "default_should_not_overwrite",
-                    },
-                    fallback={
-                        "FALLBACK_TEST": "fallback_should_not_overwrite",
-                        "NEW_FALLBACK_VAR": "fallback_activated",
-                    },
-                )),
-            ).compute_effective_envs(workspace_config)
+                ctx=make_test_package_context(
+                    "demo_pkg",
+                    drift_root=workspace_config.drift_root,
+                    env_resolve=EnvResolve(current=EnvConfig(
+                        override={
+                            "OVERRIDDEN_BY_PACKAGE": "package_override_value",
+                            "CLI_VAR": "pkg_override_wins",
+                        },
+                        default={
+                            "CLI_DEFAULT_TARGET": "default_should_not_overwrite",
+                        },
+                        fallback={
+                            "FALLBACK_TEST": "fallback_should_not_overwrite",
+                            "NEW_FALLBACK_VAR": "fallback_activated",
+                        },
+                    )),
+                ),
+            ).with_workspace(workspace_config)
 
             with pkg.package_envs():
                 # Tier 1: Package [env.override] wins over Tier 3 CLI / ambient variable
@@ -2457,9 +2785,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         # Pollute ambient environment with fake values for all system fact keys
         polluted_ambient = {k: f"polluted_ambient_{k}" for k in cached_facts}
         with patch.dict(os.environ, polluted_ambient, clear=False):
-            pkg = PackageConfig(
-                PackageSectionConfig(name="facts_pkg"),
-            ).compute_effective_envs(workspace_config)
+            pkg = PackageConfig.default("facts_pkg", workspace_config=workspace_config)
 
             with pkg.package_envs():
                 # Inside package execution scope: genuine system facts must overwrite ambient pollution
@@ -2504,47 +2830,45 @@ class TestSettingsConfig(unittest.TestCase):
     def test_settings_config_from_dict_aliases(self) -> None:
         import locale
         from drift.config.workspace_config import SettingsConfig
-        # Test all 4 aliases of ensure_hook[s]_executable_in_source/src
-        for key in (
-            "ensure_hooks_executable_in_src",
-            "ensure_hook_executable_in_src",
-            "ensure_hooks_executable_in_source",
-            "ensure_hook_executable_in_source",
+
+        # Canonical keys support boolean & string-boolean parsing
+        self.assertFalse(SettingsConfig.from_dict({"ensure_hooks_executable_in_src": False}).ensure_hooks_executable_in_src)
+        self.assertFalse(SettingsConfig.from_dict({"ensure_hooks_executable_in_src": "false"}).ensure_hooks_executable_in_src)
+        self.assertTrue(SettingsConfig.from_dict({"ensure_hooks_executable_in_src": "true"}).ensure_hooks_executable_in_src)
+        self.assertTrue(SettingsConfig.from_dict({"enable_symlink_on_windows": True}).enable_symlink_on_windows)
+        self.assertTrue(SettingsConfig.from_dict({"enable_symlink_on_windows": "true"}).enable_symlink_on_windows)
+        self.assertFalse(SettingsConfig.from_dict({"enable_symlink_on_windows": "false"}).enable_symlink_on_windows)
+        self.assertEqual(SettingsConfig.from_dict({"hook_output_encoding": "cp1252"}).hook_output_encoding, "cp1252")
+
+        # Removed aliases raise ConfigError and suggest the canonical key
+        for removed_key, canonical_key in (
+            ("ensure_hook_executable_in_src", "ensure_hooks_executable_in_src"),
+            ("ensure_hooks_executable_in_source", "ensure_hooks_executable_in_src"),
+            ("enable_symlinks_on_windows", "enable_symlink_on_windows"),
+            ("allow_symlink_on_windows", "enable_symlink_on_windows"),
+            ("allow_symlinks_on_windows", "enable_symlink_on_windows"),
+            ("hooks_output_encoding", "hook_output_encoding"),
+            ("hook_encoding", "hook_output_encoding"),
+            ("hooks_encoding", "hook_output_encoding"),
+            ("inject_hook_non_interactive_envs", "hook_inject_non_interactive_envs"),
         ):
-            s = SettingsConfig.from_dict({key: False})
-            self.assertFalse(s.ensure_hooks_executable_in_src, f"Failed for key: {key}")
+            with self.assertRaises(ConfigError) as cm_removed:
+                SettingsConfig.from_dict({removed_key: True})
+            self.assertIn(f"Did you mean '{canonical_key}'?", str(cm_removed.exception))
 
-            s_str = SettingsConfig.from_dict({key: "false"})
-            self.assertFalse(s_str.ensure_hooks_executable_in_src, f"Failed for string bool key: {key}")
-
-            s_true = SettingsConfig.from_dict({key: "true"})
-            self.assertTrue(s_true.ensure_hooks_executable_in_src, f"Failed for string bool key: {key}")
-
-        # Test all 4 aliases of enable/allow_symlink[s]_on_windows
-        for key in (
-            "enable_symlink_on_windows",
-            "enable_symlinks_on_windows",
-            "allow_symlink_on_windows",
-            "allow_symlinks_on_windows",
-        ):
-            s = SettingsConfig.from_dict({key: True})
-            self.assertTrue(s.enable_symlink_on_windows, f"Failed for key: {key}")
-
-            s_str = SettingsConfig.from_dict({key: "true"})
-            self.assertTrue(s.enable_symlink_on_windows, f"Failed for string bool key: {key}")
-
-            s_false = SettingsConfig.from_dict({key: "false"})
-            self.assertFalse(s_false.enable_symlink_on_windows, f"Failed for string bool key: {key}")
-
-        # Test all 4 aliases of hook[s]_[output_]encoding and "system" keyword
-        for key in (
-            "hook_output_encoding",
-            "hooks_output_encoding",
-            "hook_encoding",
-            "hooks_encoding",
-        ):
-            s_enc = SettingsConfig.from_dict({key: "cp1252"})
-            self.assertEqual(s_enc.hook_output_encoding, "cp1252", f"Failed for key: {key}")
+        # Multi-error aggregation in SettingsConfig.from_dict
+        with self.assertRaises(ConfigError) as cm_multi:
+            SettingsConfig.from_dict(
+                {
+                    "hook_encoding": "utf-8",
+                    "enable_symlink_on_windows": "not_a_bool",
+                    "rollback": "invalid_policy",
+                }
+            )
+        multi_err = str(cm_multi.exception)
+        self.assertIn("Did you mean 'hook_output_encoding'?", multi_err)
+        self.assertIn("enable_symlink_on_windows", multi_err)
+        self.assertIn("Invalid rollback policy", multi_err)
 
         expected_sys_enc = locale.getpreferredencoding(False) or "utf-8"
         for sys_kw in ("system", "SYSTEM", "  system  "):
@@ -2612,7 +2936,7 @@ class TestSettingsConfig(unittest.TestCase):
         hook_inject_non_interactive_envs = false
         """
         data = parse_toml(toml_content)
-        ws_cfg = WorkspaceConfig.from_dict(data, drift_root=Path("/tmp/workspace"))
+        ws_cfg = WorkspaceConfig.from_dict(data, drift_root=Path("/tmp/workspace").resolve())
         self.assertFalse(ws_cfg.settings.hook_inject_non_interactive_envs)
 
     def test_workspace_config_packages_enable_boolean_coercion(self) -> None:
@@ -2631,7 +2955,7 @@ class TestSettingsConfig(unittest.TestCase):
         pkg_bool_false = false
         """
         data = parse_toml(toml_content)
-        ws_cfg = WorkspaceConfig.from_dict(data, drift_root=Path("/tmp/workspace"))
+        ws_cfg = WorkspaceConfig.from_dict(data, drift_root=Path("/tmp/workspace").resolve())
         self.assertFalse(ws_cfg.packages_enable_default)
         self.assertTrue(ws_cfg.is_package_enabled("pkg_true_str"))
         self.assertTrue(ws_cfg.is_package_enabled("pkg_yes_str"))
@@ -2651,7 +2975,7 @@ class TestSettingsConfig(unittest.TestCase):
         DEFAULT = "true"
         """
         data_default_true = parse_toml(toml_content_default_true)
-        ws_cfg_default_true = WorkspaceConfig.from_dict(data_default_true, drift_root=Path("/tmp/workspace"))
+        ws_cfg_default_true = WorkspaceConfig.from_dict(data_default_true, drift_root=Path("/tmp/workspace").resolve())
         self.assertTrue(ws_cfg_default_true.packages_enable_default)
         self.assertTrue(ws_cfg_default_true.is_package_enabled("any_package"))
 
@@ -2680,7 +3004,7 @@ class TestSettingsConfig(unittest.TestCase):
         git_user_email = "bot@example.com"
         """
         data = parse_toml(toml_content)
-        ws_cfg = WorkspaceConfig.from_dict(data, drift_root=Path("/tmp/workspace"))
+        ws_cfg = WorkspaceConfig.from_dict(data, drift_root=Path("/tmp/workspace").resolve())
         self.assertEqual(ws_cfg.git_user_name, "Drift Bot")
         self.assertEqual(ws_cfg.git_user_email, "bot@example.com")
 
@@ -2720,16 +3044,15 @@ class TestSettingsConfig(unittest.TestCase):
         self.assertIn("workspace", WorkspaceConfig.KNOWN_TOP_SECTIONS)
 
         self.assertIn("source_directory", WorkspaceSectionConfig.KNOWN_KEYS)
-        self.assertIn("hook_inject_non_interactive_envs", SettingsConfig.HOOK_INJECT_NON_INTERACTIVE_ENVS_KEYS)
         self.assertIn("hook_inject_non_interactive_envs", SettingsConfig.KNOWN_KEYS)
-        self.assertIn("enable_symlink_on_windows", SettingsConfig.ENABLE_SYMLINK_ON_WINDOWS_KEYS)
         self.assertIn("enable_symlink_on_windows", SettingsConfig.KNOWN_KEYS)
         self.assertIn("git_user_name", SettingsConfig.KNOWN_KEYS)
         self.assertIn("git_user_email", SettingsConfig.KNOWN_KEYS)
 
         self.assertIn("input_file", RenderEngineConfig.KNOWN_KEYS)
         self.assertIn("os", PackageRequirements.KNOWN_KEYS)
-        self.assertIn("ip", PackageRequirements.IP_KEYS)
+        self.assertIn("binary", PackageRequirements.KNOWN_KEYS)
+        self.assertIn("ip", PackageRequirements.KNOWN_KEYS)
         self.assertIn("package", PackageConfig.KNOWN_TOP_SECTIONS)
         self.assertIn("source_directory", PackageConfig.KNOWN_PACKAGE_KEYS)
         self.assertIn("source_directory", PackageSectionConfig.KNOWN_KEYS)
@@ -2846,14 +3169,15 @@ class TestPackageSectionConfig(unittest.TestCase):
         self.assertEqual(sec.source_directory, Path("."))
         self.assertTrue(sec.enable_render)
         self.assertTrue(sec.enable_install)
-        self.assertIsNone(sec.install_method)
-        self.assertIsNone(sec.target_directory)
+        self.assertEqual(sec.install_method, InstallMethod.DEFAULT)
+        self.assertEqual(sec.target_directory, Path.home())
         self.assertFalse(sec.sudo)
-        self.assertEqual(sec.fully_controlled_dirs, [])
+        self.assertEqual(sec.fully_controlled_dirs, ())
         self.assertIsNone(sec.hook_file)
 
     def test_package_section_from_dict(self) -> None:
-        base_dir = Path("/tmp/pkg_a").resolve()
+        ws = WorkspaceConfig(Path("/tmp").resolve())
+        base_dir = ws.source_path / "pkg_custom"
         data = {
             "name": "pkg_custom",
             "source_directory": "custom_src",
@@ -2865,7 +3189,7 @@ class TestPackageSectionConfig(unittest.TestCase):
             "fully_controlled_dirs": ["dir1", "dir2"],
             "hook_file": "custom_hook.py",
         }
-        sec = PackageSectionConfig.from_dict(data, package_name="pkg_a", base_dir=base_dir)
+        sec = PackageSectionConfig.from_dict(data, package_name="pkg_custom", workspace_config=ws)
         self.assertEqual(sec.name, "pkg_custom")
         self.assertEqual(sec.source_directory, Path("custom_src"))
         self.assertFalse(sec.enable_render)
@@ -2873,18 +3197,19 @@ class TestPackageSectionConfig(unittest.TestCase):
         self.assertEqual(sec.install_method, InstallMethod.COPY)
         self.assertEqual(sec.target_directory, Path("/tmp/custom_target"))
         self.assertTrue(sec.sudo)
-        self.assertEqual(sec.fully_controlled_dirs, [Path("dir1"), Path("dir2")])
+        self.assertEqual(sec.fully_controlled_dirs, (Path("dir1"), Path("dir2")))
         self.assertEqual(sec.hook_file, (base_dir / "custom_hook.py").resolve())
 
     def test_package_section_from_dict_boolean_coercion(self) -> None:
         """Verifies that PackageSectionConfig.from_dict properly coerces string and numeric boolean fields."""
+        ws = WorkspaceConfig(Path("/tmp").resolve())
         data = {
             "name": "pkg_coerced",
             "enable_render": "false",
             "enable_install": "0",
             "sudo": "yes",
         }
-        sec = PackageSectionConfig.from_dict(data, package_name="pkg_coerced")
+        sec = PackageSectionConfig.from_dict(data, package_name="pkg_coerced", workspace_config=ws)
         self.assertFalse(sec.enable_render)
         self.assertFalse(sec.enable_install)
         self.assertTrue(sec.sudo)
@@ -2895,7 +3220,7 @@ class TestPackageSectionConfig(unittest.TestCase):
             "enable_install": "1",
             "sudo": "no",
         }
-        sec_truthy = PackageSectionConfig.from_dict(data_truthy, package_name="pkg_truthy")
+        sec_truthy = PackageSectionConfig.from_dict(data_truthy, package_name="pkg_truthy", workspace_config=ws)
         self.assertTrue(sec_truthy.enable_render)
         self.assertTrue(sec_truthy.enable_install)
         self.assertFalse(sec_truthy.sudo)
@@ -2921,12 +3246,13 @@ class TestPackageSectionConfig(unittest.TestCase):
             PackageSectionConfig(name="pkg", hook_file=Path("rel/hook.py")).validate()
 
     def test_package_section_known_keys(self) -> None:
+        ws = WorkspaceConfig(Path("/tmp").resolve())
         data = {
             "name": "pkg_a",
             "unknown_field": "some_value",
         }
         with self.assertRaises(ConfigError) as ctx:
-            PackageSectionConfig.from_dict(data, package_name="pkg_a")
+            PackageSectionConfig.from_dict(data, package_name="pkg_a", workspace_config=ws)
         self.assertIn("Unknown package option", str(ctx.exception))
 
 
@@ -2963,6 +3289,7 @@ class TestLegacyPackageConfigFallback(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.base_path = Path(self.temp_dir.name).resolve()
+        self.ws = WorkspaceConfig(self.base_path)
         self.pkg_dir = self.base_path / "my_pkg"
         self.pkg_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2975,26 +3302,21 @@ class TestLegacyPackageConfigFallback(unittest.TestCase):
         dot_drift.mkdir(parents=True, exist_ok=True)
         (dot_drift / PACKAGE_CONFIG_FILE_NAME).write_text("[package]\nname = 'my_pkg'\n", encoding="utf-8")
 
-        cfg = load_package_config_from_render_dir(self.pkg_dir)
+        cfg = load_package_config_from_render_dir(self.pkg_dir, self.ws)
         self.assertEqual(cfg.name, "my_pkg")
 
-    def test_load_from_render_dir_legacy_root_fallback_with_warning(self) -> None:
-        """Loads legacy root drift_package.toml with deprecation warning."""
+    def test_load_from_render_dir_rejects_legacy_root_config(self) -> None:
+        """Rejects legacy root drift_package.toml in render/ when .drift/drift_package.toml is absent."""
         (self.pkg_dir / PACKAGE_CONFIG_FILE_NAME).write_text("[package]\nname = 'my_pkg'\n", encoding="utf-8")
 
-        set_test_mode(True, enable_logging=True)
-        try:
-            with self.assertLogs("drift.config.package_loader", level="WARNING") as cm:
-                cfg = load_package_config_from_render_dir(self.pkg_dir)
-                self.assertEqual(cfg.name, "my_pkg")
-                self.assertTrue(any("DEPRECATION" in msg and "render" in msg for msg in cm.output))
-        finally:
-            set_test_mode(True, enable_logging=False)
+        with self.assertRaises(RuntimeError) as ctx:
+            load_package_config_from_render_dir(self.pkg_dir, self.ws)
+        self.assertIn("Failed to find", str(ctx.exception))
 
     def test_load_from_render_dir_missing_raises(self) -> None:
         """Raises RuntimeError when drift_package.toml is missing in both locations."""
         with self.assertRaises(RuntimeError) as ctx:
-            load_package_config_from_render_dir(self.pkg_dir)
+            load_package_config_from_render_dir(self.pkg_dir, self.ws)
         self.assertIn("Failed to find", str(ctx.exception))
 
     def test_load_for_install_canonical_dot_drift(self) -> None:
@@ -3003,26 +3325,21 @@ class TestLegacyPackageConfigFallback(unittest.TestCase):
         dot_drift.mkdir(parents=True, exist_ok=True)
         (dot_drift / PACKAGE_CONFIG_FILE_NAME).write_text("[package]\nname = 'my_pkg'\n", encoding="utf-8")
 
-        cfg = load_package_config_for_install(self.pkg_dir)
+        cfg = load_package_config_for_install(self.pkg_dir, self.ws)
         self.assertEqual(cfg.name, "my_pkg")
 
-    def test_load_for_install_legacy_root_fallback_with_warning(self) -> None:
-        """Loads legacy root drift_package.toml with deprecation warning."""
+    def test_load_for_install_rejects_legacy_root_config(self) -> None:
+        """Rejects legacy root drift_package.toml in install/ when .drift/drift_package.toml is absent."""
         (self.pkg_dir / PACKAGE_CONFIG_FILE_NAME).write_text("[package]\nname = 'my_pkg'\n", encoding="utf-8")
 
-        set_test_mode(True, enable_logging=True)
-        try:
-            with self.assertLogs("drift.config.package_loader", level="WARNING") as cm:
-                cfg = load_package_config_for_install(self.pkg_dir)
-                self.assertEqual(cfg.name, "my_pkg")
-                self.assertTrue(any("DEPRECATION" in msg and "install" in msg for msg in cm.output))
-        finally:
-            set_test_mode(True, enable_logging=False)
+        with self.assertRaises(FileNotFoundError) as ctx:
+            load_package_config_for_install(self.pkg_dir, self.ws)
+        self.assertIn("Missing required", str(ctx.exception))
 
     def test_load_for_install_missing_raises(self) -> None:
         """Raises FileNotFoundError or RuntimeError when drift_package.toml is missing in both locations."""
         with self.assertRaises((FileNotFoundError, RuntimeError)) as ctx:
-            load_package_config_for_install(self.pkg_dir)
+            load_package_config_for_install(self.pkg_dir, self.ws)
         self.assertIn("Missing required", str(ctx.exception))
 
     def test_load_from_render_dir_with_workspace_config(self) -> None:
@@ -3037,7 +3354,7 @@ class TestLegacyPackageConfigFallback(unittest.TestCase):
         from drift.utils.env_utils import resolve_env_configs, EnvConfig
         ws = WorkspaceConfig(
             drift_root=self.base_path,
-            workspace=WorkspaceSectionConfig(default_target_directory=Path("/target")),
+            workspace=WorkspaceSectionConfig(default_target_directory=Path("/target").resolve()),
             env_resolve=resolve_env_configs(EnvConfig(default={"WS_VAR": "ws_val"})),
         )
 
@@ -3062,7 +3379,7 @@ class TestLegacyPackageConfigFallback(unittest.TestCase):
         from drift.utils.env_utils import resolve_env_configs, EnvConfig
         ws = WorkspaceConfig(
             drift_root=self.base_path,
-            workspace=WorkspaceSectionConfig(default_target_directory=Path("/target")),
+            workspace=WorkspaceSectionConfig(default_target_directory=Path("/target").resolve()),
             env_resolve=resolve_env_configs(EnvConfig(default={"WS_VAR": "ws_val"})),
         )
 
@@ -3080,7 +3397,7 @@ class TestPackageDependencies(unittest.TestCase):
     """Targeted tests for PackageDependency and PackageDependencies parsing, validation, and container properties."""
 
     def test_package_dependencies_properties(self) -> None:
-        deps = PackageDependencies(
+        deps = PackageDependencies.create(
             items=[
                 PackageDependency(name="pkg_a", optional=False),
                 PackageDependency(name="pkg_b", optional=True),
@@ -3162,26 +3479,54 @@ class TestPackageDependencies(unittest.TestCase):
             PackageDependencies.from_list([123], package_name="pkg_a")
         self.assertIn("must be a string or table", str(ctx.exception))
 
+        # PackageDependency.from_dict rejects non-string name (no str() masking) and non-bool optional, aggregating errors
+        with self.assertRaises(ConfigError) as ctx_dep_dict:
+            PackageDependency.from_dict(
+                {"name": 123, "optional": 1, "bad_key": True},
+                package_name="pkg_a",
+                index=2,
+            )
+        err_dep_dict = str(ctx_dep_dict.exception)
+        self.assertIn("dependencies[2] must have a non-empty string 'name' key", err_dep_dict)
+        self.assertIn("'optional' in dependencies[2] must be a boolean or boolean string", err_dep_dict)
+        self.assertIn("Unknown key(s) in dependencies[2]: 'bad_key'", err_dep_dict)
+
+        # PackageDependencies.from_list aggregates multiple invalid items + self-dep + duplicate dep in one pass
+        with self.assertRaises(ConfigError) as ctx_multi:
+            PackageDependencies.from_list(
+                ["", {"name": 99}, "pkg_a", "dup_pkg", {"name": "dup_pkg", "optional": True}],
+                package_name="pkg_a",
+            )
+        err_multi = str(ctx_multi.exception)
+        self.assertIn("dependencies[0] cannot be empty", err_multi)
+        self.assertIn("dependencies[1] must have a non-empty string 'name' key", err_multi)
+        self.assertIn("Package 'pkg_a' cannot depend on itself.", err_multi)
+        self.assertIn("Duplicate dependency 'dup_pkg' in package 'pkg_a'.", err_multi)
+
     def test_package_section_config_dependencies_from_dict(self) -> None:
+        ws = WorkspaceConfig(Path("/tmp").resolve())
         # Shorthand strings
-        sec = PackageSectionConfig.from_dict({"name": "pkg_a", "dependencies": ["base"]}, package_name="pkg_a")
+        sec = PackageSectionConfig.from_dict({"name": "pkg_a", "dependencies": ["base"]}, package_name="pkg_a", workspace_config=ws)
         self.assertEqual(sec.dependencies.required_names, ["base"])
 
         # Tables
         sec2 = PackageSectionConfig.from_dict({
             "name": "pkg_a",
             "dependencies": [{"name": "base"}, {"name": "optional_tool", "optional": True}],
-        }, package_name="pkg_a")
+        }, package_name="pkg_a", workspace_config=ws)
         self.assertEqual(sec2.dependencies.required_names, ["base"])
         self.assertEqual(sec2.dependencies.optional_names, ["optional_tool"])
 
-        # Invalid dependencies instance in validate()
+        # Invalid dependencies instance on construction / replace()
+        from dataclasses import FrozenInstanceError, replace
+        sec_valid = PackageSectionConfig(name="pkg_a")
+        with self.assertRaises(FrozenInstanceError):
+            sec_valid.dependencies = "invalid"  # type: ignore[misc]
         with self.assertRaises(ConfigError):
-            sec_invalid = PackageSectionConfig(name="pkg_a")
-            sec_invalid.dependencies = "invalid"  # type: ignore
-            sec_invalid.validate()
+            replace(sec_valid, dependencies="invalid")  # type: ignore[arg-type]
 
     def test_toml_syntaxes_for_dependencies(self) -> None:
+        ws = WorkspaceConfig(Path("/tmp").resolve())
         # Syntax 1: inline strings
         toml_1 = """
         [package]
@@ -3189,7 +3534,7 @@ class TestPackageDependencies(unittest.TestCase):
         dependencies = ["base", "git"]
         """
         data_1 = parse_toml(toml_1)
-        sec_1 = PackageSectionConfig.from_dict(data_1["package"], package_name="pkg_a")
+        sec_1 = PackageSectionConfig.from_dict(data_1["package"], package_name="pkg_a", workspace_config=ws)
         self.assertEqual(sec_1.dependencies.required_names, ["base", "git"])
 
         # Syntax 2: array of tables [[package.dependencies]]
@@ -3205,7 +3550,7 @@ class TestPackageDependencies(unittest.TestCase):
         optional = true
         """
         data_2 = parse_toml(toml_2)
-        sec_2 = PackageSectionConfig.from_dict(data_2["package"], package_name="pkg_a")
+        sec_2 = PackageSectionConfig.from_dict(data_2["package"], package_name="pkg_a", workspace_config=ws)
         self.assertEqual(sec_2.dependencies.required_names, ["base"])
         self.assertEqual(sec_2.dependencies.optional_names, ["git"])
 
@@ -3219,7 +3564,7 @@ class TestPackageDependencies(unittest.TestCase):
         ]
         """
         data_3 = parse_toml(toml_3)
-        sec_3 = PackageSectionConfig.from_dict(data_3["package"], package_name="pkg_a")
+        sec_3 = PackageSectionConfig.from_dict(data_3["package"], package_name="pkg_a", workspace_config=ws)
         self.assertEqual(sec_3.dependencies.required_names, ["base"])
         self.assertEqual(sec_3.dependencies.optional_names, ["git"])
 
@@ -3355,7 +3700,7 @@ class TestAlwaysTruthyConstraints(unittest.TestCase):
         from drift.core.mixins import AlwaysTruthy
         self.assertFalse(issubclass(PackageDependencies, AlwaysTruthy))
         self.assertFalse(bool(PackageDependencies()))
-        self.assertTrue(bool(PackageDependencies(items=[PackageDependency(name="pkg_a")])))
+        self.assertTrue(bool(PackageDependencies(items=(PackageDependency(name="pkg_a"),))))
 
     def test_instances_evaluate_to_true_when_empty_or_default(self) -> None:
         """Verifies that empty and default-constructed domain objects evaluate to True."""
@@ -3366,17 +3711,20 @@ class TestAlwaysTruthyConstraints(unittest.TestCase):
         from drift.primitives.deploy_repo import DeployOptions
         from drift.utils.env_utils import EnvConfig, EnvImpact, EnvResolve
 
+        ws_dummy = WorkspaceConfig(drift_root=Path("/dummy").resolve())
+        ctx_dummy = PackageContext.create("pkg", ws_dummy)
         instances = [
             RenderEngineRegistry(),  # Collection with len == 0
-            RenderEngineConfig(name="test"),
+            RenderEngineOverride(name="test"),
+            RenderEngineConfig(name="test", suffix="t", render_command=("internal",)),
             RenderCache(),
             WorkspaceSectionConfig(),
             SettingsConfig(),
-            WorkspaceConfig(drift_root=Path("/dummy")),
+            ws_dummy,
             PackageSectionConfig(name="pkg"),
             PackageDependency(name="dep"),
-            PackageConfig(package=PackageSectionConfig(name="pkg")),
-            PackageHooks(),
+            PackageConfig.default("pkg", ws_dummy),
+            PackageHooks.create(ctx=ctx_dummy),
             PackageRequirements(),
             EnvConfig(),
             EnvImpact(),
@@ -3407,8 +3755,9 @@ class TestAlwaysTruthyConstraints(unittest.TestCase):
         self.assertIs(empty_cache or fallback_cache, empty_cache)
         self.assertIs(None or fallback_cache, fallback_cache)
 
-        empty_hooks = PackageHooks()
-        fallback_hooks = PackageHooks()
+        ctx_dummy = make_test_package_context("pkg")
+        empty_hooks = PackageHooks.create(ctx=ctx_dummy)
+        fallback_hooks = PackageHooks.create(ctx=ctx_dummy)
         self.assertIs(empty_hooks or fallback_hooks, empty_hooks)
         self.assertIs(None or fallback_hooks, fallback_hooks)
 
@@ -3425,38 +3774,63 @@ class TestAlwaysTruthyConstraints(unittest.TestCase):
     def test_workspace_and_package_config_init_preserves_empty_registry(self) -> None:
         """Verifies that WorkspaceConfig and PackageConfig preserve an empty RenderEngineRegistry object."""
         empty_reg = RenderEngineRegistry()
-        ws = WorkspaceConfig(drift_root=Path("/dummy"), render_engine_configs=empty_reg)
+        ws = WorkspaceConfig(drift_root=Path("/dummy").resolve(), render_engine_configs=empty_reg)
         self.assertIs(ws.render_engine_configs, empty_reg)
 
-        ws_none = WorkspaceConfig(drift_root=Path("/dummy"), render_engine_configs=None)
+        ws_none = WorkspaceConfig(drift_root=Path("/dummy").resolve(), render_engine_configs=None)
         self.assertIsInstance(ws_none.render_engine_configs, RenderEngineRegistry)
         self.assertIsNot(ws_none.render_engine_configs, empty_reg)
 
         pkg_sec = PackageSectionConfig(name="test")
-        pkg = PackageConfig(package=pkg_sec, render_engine_configs=empty_reg)
-        self.assertIs(pkg.render_engine_configs, empty_reg)
+        pkg_ctx = make_test_package_context("test", render_engines=empty_reg)
+        pkg = PackageConfig.create(package=pkg_sec, ctx=pkg_ctx, render_engine_overrides=())
+        self.assertIs(pkg.get_render_engines(), empty_reg)
+        self.assertEqual(pkg.render_engine_overrides, ())
 
-        pkg_none = PackageConfig(package=pkg_sec, render_engine_configs=None)
-        self.assertIsInstance(pkg_none.render_engine_configs, RenderEngineRegistry)
-        self.assertIsNot(pkg_none.render_engine_configs, empty_reg)
+        pkg_default = PackageConfig.create(package=pkg_sec, ctx=make_test_package_context("test"))
+        self.assertIsInstance(pkg_default.get_render_engines(), RenderEngineRegistry)
+        self.assertIsNot(pkg_default.get_render_engines(), empty_reg)
+        self.assertEqual(pkg_default.render_engine_overrides, ())
 
-    def test_always_truthy_decorator(self) -> None:
-        """Verifies that @always_truthy decorator ensures instances evaluate to True."""
-        from drift.core.mixins import always_truthy
+        ctx_err = make_test_package_context("test")
+        with self.assertRaises(ConfigError):
+            PackageConfig(
+                package=pkg_sec,
+                hooks=PackageHooks.create(ctx=ctx_err),
+                ctx=ctx_err,
+                render_engine_overrides=None,  # type: ignore[arg-type]
+            )
 
-        @always_truthy
-        class CustomEmptyList(list):
-            pass
+    def test_unsupported_package_tier_raises_config_error(self) -> None:
+        """Verifies PackageTier dispatchers reject unknown tier members explicitly with ConfigError."""
+        from drift.config.package_hooks import HookCommand
+        from drift.config.package_loader import assert_package_tier_has_config
+        from drift.primitives.package_health import run_primitive_health_checks
 
-        lst = CustomEmptyList()
-        self.assertEqual(len(lst), 0)
-        self.assertTrue(bool(lst))
+        ws = WorkspaceConfig(Path("/tmp/ws_tier_guard").resolve())
+        ctx = PackageContext.create(package_name="pkg_tier_guard", workspace_config=ws)
+        cmd = HookCommand.parse("drift_hooks/run.sh", hook_name="post_install", ctx=ctx, tier=PackageTier.SOURCE)
+        bad_tier = str.__new__(PackageTier, "bogus_tier")
+        bad_tier._name_ = "BOGUS"
+        bad_tier._value_ = "bogus_tier"
+
+        for fn in (
+            lambda: ctx.tier_dir(bad_tier),
+            lambda: cmd.tier_path(bad_tier),
+            lambda: PackageConfig.from_tier(ws, "pkg_tier_guard", bad_tier),
+            lambda: assert_package_tier_has_config(ws, "pkg_tier_guard", bad_tier),
+            lambda: run_primitive_health_checks(ws, from_tier=bad_tier),
+        ):
+            with self.assertRaises(ConfigError) as cm:
+                fn()
+            self.assertIn("Unsupported PackageTier", str(cm.exception))
 
 
 class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
     """Tests strict Path.anchor validation for relative and hybrid (relative-or-absolute) config paths."""
 
     def test_package_section_config_rejects_anchored_source_directory_and_fully_controlled_dirs(self) -> None:
+        ws = WorkspaceConfig(Path("/tmp").resolve())
         anchored_raw_paths = ["/abs/path", "/single_root"]
         if sys.platform == "win32":
             anchored_raw_paths.extend(["\\backslash_rooted", "C:drive_relative", "C:\\full_abs"])
@@ -3469,27 +3843,28 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
                 self.assertIn("must be a relative path", str(cm.exception))
 
                 with self.assertRaises(ConfigError) as cm:
-                    PackageSectionConfig.from_dict({"source_directory": raw_path}, package_name="pkg")
+                    PackageSectionConfig.from_dict({"source_directory": raw_path}, package_name="pkg", workspace_config=ws)
                 self.assertIn("must be a relative path", str(cm.exception))
 
             with self.subTest(field="fully_controlled_dirs", path=bad_path):
                 with self.assertRaises(ConfigError) as cm:
-                    PackageSectionConfig(name="pkg", fully_controlled_dirs=[bad_path]).validate()
+                    PackageSectionConfig(name="pkg", fully_controlled_dirs=(bad_path,)).validate()
                 self.assertIn("must be a relative path", str(cm.exception))
 
                 with self.assertRaises(ConfigError) as cm:
-                    PackageSectionConfig.from_dict({"fully_controlled_dirs": [raw_path]}, package_name="pkg")
+                    PackageSectionConfig.from_dict({"fully_controlled_dirs": [raw_path]}, package_name="pkg", workspace_config=ws)
                 self.assertIn("must be a relative path", str(cm.exception))
 
     def test_package_section_config_hook_file_anchor_resolution_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            base_dir = Path(td).resolve()
+            ws = WorkspaceConfig(Path(td).resolve())
+            base_dir = ws.source_path / "pkg"
 
             # 1. Strictly relative hook_file resolves against base_dir
             rel_sec = PackageSectionConfig.from_dict(
                 {"hook_file": "hooks/pkg_hook.py"},
                 package_name="pkg",
-                base_dir=base_dir,
+                workspace_config=ws,
             )
             self.assertEqual(rel_sec.hook_file, (base_dir / "hooks/pkg_hook.py").resolve())
 
@@ -3498,7 +3873,7 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
             abs_sec = PackageSectionConfig.from_dict(
                 {"hook_file": abs_hook.as_posix()},
                 package_name="pkg",
-                base_dir=base_dir,
+                workspace_config=ws,
             )
             self.assertEqual(abs_sec.hook_file, abs_hook)
 
@@ -3517,53 +3892,99 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
                             PackageSectionConfig.from_dict(
                                 {"hook_file": bad_hook},
                                 package_name="pkg",
-                                base_dir=base_dir,
+                                workspace_config=ws,
                             )
                         self.assertIn("hook_file must be an absolute Path", str(cm.exception))
 
     def test_package_hooks_normalize_and_validate_anchor_edge_cases(self) -> None:
-        from drift.config.package_hooks import normalize_hook_value
-
         with tempfile.TemporaryDirectory() as td:
-            base_dir = Path(td).resolve()
+            ws = WorkspaceConfig(Path(td).resolve())
+            base_dir = ws.install_path / "test_pkg"
+            ctx = PackageContext(
+                package_name="test_pkg",
+                source_dir=base_dir,
+                render_dir=base_dir,
+                install_dir=base_dir,
+                target_dir=base_dir,
+                drift_root=ws.drift_root,
+                render_engines=RenderEngineRegistry(),
+            )
 
-            # 1. Strictly relative hook resolves against base_dir
-            resolved = normalize_hook_value("scripts/install.sh", base_dir=base_dir)
-            self.assertEqual(resolved, (base_dir / "scripts/install.sh").resolve())
+            # 1. Strictly relative hook inside drift_hooks/ resolves against tier
+            cmd_rel = HookCommand.parse("drift_hooks/install.sh", "post_install", PackageTier.INSTALL, ctx)
+            self.assertEqual(cmd_rel.script_path, (base_dir / ".drift" / "hooks" / "install.sh").resolve())
+            self.assertEqual(cmd_rel.internal_script_relpath, Path("install.sh"))
 
-            hooks_rel = PackageHooks.from_dict({"post_install": "drift_hooks/install.sh"}, base_dir=base_dir)
-            self.assertEqual(hooks_rel.post_install, (base_dir / ".drift" / "hooks" / "install.sh").resolve())
-            self.assertEqual(hooks_rel.get_relative_path("post_install"), Path("drift_hooks/install.sh"))
+            hooks_rel = make_package_hooks(
+                {"post_install": "drift_hooks/install.sh"},
+                package_name="test_pkg",
+                workspace_config=ws,
+                tier=PackageTier.INSTALL,
+            )
+            assert hooks_rel.post_install is not None
+            self.assertEqual(
+                hooks_rel.post_install.commands[0].script_path,
+                (base_dir / ".drift" / "hooks" / "install.sh").resolve(),
+            )
+            self.assertEqual(hooks_rel.post_install.commands[0].internal_script_relpath, Path("install.sh"))
 
-            # 2. On Windows, rooted/drive-relative non-absolute paths are rejected immediately at normalization boundary
+            # 2. On Windows, rooted/drive-relative non-absolute paths are rejected immediately at parsing boundary
             if sys.platform == "win32":
                 rel_from_anchor = base_dir.relative_to(base_dir.anchor).as_posix()
-                for bad_hook in ["/drift_hooks/install.sh", "\\drift_hooks\\install.sh", "C:drift_hooks/install.sh", f"/{rel_from_anchor}/drift_hooks/install.sh"]:
+                for bad_hook in ["/drift_hooks/install.sh", "C:drift_hooks/install.sh", f"/{rel_from_anchor}/drift_hooks/install.sh"]:
                     with self.subTest(bad_hook=bad_hook):
                         with self.assertRaises(ConfigError) as cm:
-                            normalize_hook_value(bad_hook, base_dir=base_dir)
+                            HookCommand.parse(bad_hook, "post_install", PackageTier.INSTALL, ctx)
                         self.assertIn("must be a relative or valid absolute Path", str(cm.exception))
 
                         with self.assertRaises(ConfigError) as cm:
-                            PackageHooks.from_dict({"post_install": bad_hook}, base_dir=base_dir)
+                            make_package_hooks({"post_install": bad_hook}, package_name="test_pkg", workspace_config=ws)
                         self.assertIn("must be a relative or valid absolute Path", str(cm.exception))
 
-                        with self.assertRaises(ConfigError) as cm:
-                            PackageHooks(post_install=Path(bad_hook))
-                        self.assertIn("must be a relative or valid absolute Path", str(cm.exception))
+                # Backslash-rooted path in [hooks.windows] (use_posix=False) is also rejected
+                with self.assertRaises(ConfigError) as cm:
+                    HookCommand.parse("\\drift_hooks\\install.sh", "post_install", PackageTier.INSTALL, ctx, use_posix=False)
+                self.assertIn("must be a relative or valid absolute Path", str(cm.exception))
+
+                with self.assertRaises(ConfigError) as cm:
+                    make_package_hooks({"windows": {"post_install": "\\drift_hooks\\install.sh"}}, package_name="test_pkg", workspace_config=ws)
+                self.assertIn("must be a relative or valid absolute Path", str(cm.exception))
 
     def test_workspace_section_config_rejects_anchored_directories_and_invalid_rooted_hook_file(self) -> None:
-        anchored_dirs = [Path("/abs_dir")]
+        """TOML input (from_dict) requires strictly relative tier dirs; runtime objects also accept absolute sandbox dirs."""
+        abs_dir = Path("/abs_dir").resolve()
+        anchored_raw = [abs_dir.as_posix()]
+        partially_anchored: List[Path] = []
         if sys.platform == "win32":
-            anchored_dirs.extend([Path("\\rooted_dir"), Path("C:drive_rel_dir"), Path("C:\\abs_dir")])
+            anchored_raw.extend(["\\rooted_dir", "C:drive_rel_dir", "C:\\abs_dir"])
+            partially_anchored.extend([Path("\\rooted_dir"), Path("C:drive_rel_dir")])
 
-        for dir_field in ("source_directory", "render_directory", "install_directory", "backup_directory"):
-            for bad_dir in anchored_dirs:
-                with self.subTest(field=dir_field, path=bad_dir):
-                    kwargs: Dict[str, Any] = {dir_field: bad_dir}
+        for dir_field in WorkspaceSectionConfig.DIRECTORY_FIELDS:
+            # 1. drift_workspace.toml: any anchored directory is rejected at the ingestion boundary
+            for raw in anchored_raw:
+                with self.subTest(field=dir_field, raw=raw, source="from_dict"):
                     with self.assertRaises(ConfigError) as cm:
-                        WorkspaceSectionConfig(**kwargs).validate()
+                        WorkspaceSectionConfig.from_dict({dir_field: raw})
                     self.assertIn("must be a relative path", str(cm.exception))
+                    self.assertIn(dir_field, str(cm.exception))
+
+            # 2. Runtime construction accepts absolute (sandbox) directories and relative ones
+            with self.subTest(field=dir_field, source="constructor_abs"):
+                section = WorkspaceSectionConfig(**cast(Dict[str, Any], {dir_field: abs_dir}))
+                self.assertEqual(getattr(section, dir_field), abs_dir)
+            with self.subTest(field=dir_field, source="from_dict_rel"):
+                section = WorkspaceSectionConfig.from_dict({dir_field: "nested/dir"})
+                self.assertEqual(getattr(section, dir_field), Path("nested/dir"))
+
+            # 3. Partially anchored (Windows rooted / drive-relative) and empty paths are always invalid
+            for bad in partially_anchored:
+                with self.subTest(field=dir_field, path=bad, source="constructor_partial"):
+                    with self.assertRaises(ConfigError) as cm:
+                        WorkspaceSectionConfig(**cast(Dict[str, Any], {dir_field: bad}))
+                    self.assertIn("must be a relative or valid absolute path", str(cm.exception))
+            with self.subTest(field=dir_field, source="constructor_empty"):
+                with self.assertRaises(ConfigError):
+                    WorkspaceSectionConfig(**cast(Dict[str, Any], {dir_field: Path("")}))
 
         # Relative and valid absolute hook_file succeed
         with tempfile.TemporaryDirectory() as td:
@@ -3601,84 +4022,169 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
                                 {"test": {"suffix": "t", "render_command": "cmd", "input_file": bad_input}},
                                 base_dir=base_dir,
                             )
-                        self.assertIn("cannot resolve outside base directory", str(cm.exception))
+                        self.assertIn("input_file must be an absolute Path or relative path", str(cm.exception))
 
                         with self.assertRaises(ConfigError) as cm:
                             RenderEngineConfig(
                                 name="test",
                                 suffix="t",
-                                render_command=["cmd"],
+                                render_command=("cmd",),
                                 input_file=Path(bad_input),
-                            ).validate()
+                            )
                         self.assertIn("must be a relative or valid absolute path", str(cm.exception))
 
     def test_three_state_path_predicates_and_render_core_resolution(self) -> None:
+        from pathlib import PurePosixPath, PureWindowsPath
+        from types import SimpleNamespace
         from drift.utils.path_utils import (
+            check_has_path_separator,
             check_is_relative_path,
             check_is_partially_anchored_path,
+            check_is_absolute_path,
             encode_dot_prefix,
             decode_dot_prefix,
         )
+        from drift.render.render_cache import RenderCache
+        from drift.utils.config_utils import parse_optional_config_path, resolve_path_within_base_dir
         from drift.render.render_core import resolve_render_input_file
+        from drift.render.render_digester import DigestionContext
+        from drift.render.render_lock import RenderBucket, RenderLockfile
         from drift.core.exceptions import RenderError
 
-        # State 1: Strictly relative
+        self.assertFalse(check_has_path_separator("git"))
+        self.assertFalse(check_has_path_separator("my-tool.exe"))
+        self.assertTrue(check_has_path_separator("drift_hooks/run.sh"))
+        self.assertTrue(check_has_path_separator(r"drift_hooks\run.ps1"))
+        self.assertTrue(check_has_path_separator("/usr/bin/env"))
+
+        # Cross-OS 3-state truth table on PurePosixPath & PureWindowsPath (runs on every OS)
+        for pure_rel in (
+            PurePosixPath("src"),
+            PurePosixPath("a/b/c"),
+            PurePosixPath("../up"),
+            PurePosixPath("."),
+            PurePosixPath("C:not_a_drive_on_posix"),
+            PureWindowsPath("src"),
+            PureWindowsPath(r"a\b\c"),
+            PureWindowsPath("a/b/c"),
+            PureWindowsPath(r"..\up"),
+            PureWindowsPath("."),
+        ):
+            self.assertTrue(check_is_relative_path(pure_rel), pure_rel)
+            self.assertFalse(check_is_partially_anchored_path(pure_rel), pure_rel)
+            self.assertFalse(check_is_absolute_path(pure_rel), pure_rel)
+
+        for pure_part in (
+            PureWindowsPath("/rooted"),
+            PureWindowsPath(r"\rooted"),
+            PureWindowsPath("C:drive_rel"),
+            PureWindowsPath("c:sub/file"),
+        ):
+            self.assertFalse(check_is_relative_path(pure_part), pure_part)
+            self.assertTrue(check_is_partially_anchored_path(pure_part), pure_part)
+            self.assertFalse(check_is_absolute_path(pure_part), pure_part)
+
+        for pure_abs in (
+            PurePosixPath("/"),
+            PurePosixPath("/abs/dir"),
+            PureWindowsPath("C:\\"),
+            PureWindowsPath(r"C:\abs\dir"),
+            PureWindowsPath("C:/abs/dir"),
+            PureWindowsPath(r"\\srv\share\dir"),
+            PureWindowsPath("//srv/share/dir"),
+        ):
+            self.assertFalse(check_is_relative_path(pure_abs), pure_abs)
+            self.assertFalse(check_is_partially_anchored_path(pure_abs), pure_abs)
+            self.assertTrue(check_is_absolute_path(pure_abs), pure_abs)
+
+        # State 1: Strictly relative host Path
         for rel in [Path("src"), Path("a/b/c"), Path("../up"), Path(".")]:
             self.assertTrue(check_is_relative_path(rel))
             self.assertFalse(check_is_partially_anchored_path(rel))
-            self.assertFalse(rel.is_absolute())
+            self.assertFalse(check_is_absolute_path(rel))
 
-        # State 3: Strictly absolute
+        # State 3: Strictly absolute host Path
         with tempfile.TemporaryDirectory() as td:
             abs_p = Path(td).resolve()
             self.assertFalse(check_is_relative_path(abs_p))
             self.assertFalse(check_is_partially_anchored_path(abs_p))
-            self.assertTrue(abs_p.is_absolute())
+            self.assertTrue(check_is_absolute_path(abs_p))
 
             with self.assertRaises(AssertionError):
                 encode_dot_prefix(abs_p)
             with self.assertRaises(AssertionError):
                 decode_dot_prefix(abs_p)
 
-            # State 2: Partially anchored (Windows-only)
+            # State 2: Partially anchored host Path (Windows-only)
             if sys.platform == "win32":
                 for part_p in [Path("/rooted"), Path("\\rooted"), Path("C:drive_rel")]:
                     self.assertFalse(check_is_relative_path(part_p))
                     self.assertTrue(check_is_partially_anchored_path(part_p))
-                    self.assertFalse(part_p.is_absolute())
+                    self.assertFalse(check_is_absolute_path(part_p))
                     with self.assertRaises(AssertionError):
                         encode_dot_prefix(part_p)
                     with self.assertRaises(AssertionError):
                         decode_dot_prefix(part_p)
 
-                    bad_engine = RenderEngineConfig(
-                        name="bad",
-                        suffix="t",
-                        render_command=["cmd", "%i", "%s"],
-                        input_file=part_p,
+                    with self.assertRaises(ConfigError) as cm_cfg:
+                        RenderEngineConfig(
+                            name="bad",
+                            suffix="t",
+                            render_command=("cmd", "%i", "%s"),
+                            input_file=part_p,
+                        )
+                    self.assertIn("must be a relative or valid absolute path", str(cm_cfg.exception))
+
+                    unvalidated_engine = cast(
+                        RenderEngineConfig,
+                        SimpleNamespace(name="bad", input_file=part_p),
                     )
                     with self.assertRaises(RenderError) as cm:
-                        resolve_render_input_file(bad_engine, abs_p)
+                        resolve_render_input_file(unvalidated_engine, abs_p)
                     self.assertIn("must be a relative or valid absolute path", str(cm.exception))
 
+                    with self.assertRaises(ConfigError):
+                        SecretsConfig(secrets_file=part_p)
+                    with self.assertRaises(ConfigError):
+                        SecretsConfig(key_file=part_p)
+                    with self.assertRaises(ConfigError):
+                        parse_optional_config_path(part_p.as_posix(), "field", base_dir=abs_p)
+                    with self.assertRaises(ConfigError):
+                        resolve_path_within_base_dir(part_p, abs_p, "field")
+                    with self.assertRaises(ConfigError):
+                        WorkspaceConfig(drift_root=part_p)
+
+                    bad_digest_ctx = DigestionContext(
+                        drift_root=abs_p,
+                        package_name="pkg",
+                        package_render_dir=part_p,
+                        lockfile=RenderLockfile(),
+                        bucket=RenderBucket(),
+                        cache=RenderCache(),
+                    )
+                    with self.assertRaises(ValueError) as cm_dig:
+                        _ = bad_digest_ctx.absolute_package_render_dir
+                    self.assertIn("must be a relative or valid absolute path", str(cm_dig.exception))
+
     def test_package_section_auto_rollback_parsing_and_validation(self) -> None:
+        ws = WorkspaceConfig(Path("/tmp").resolve())
         # 1. Default is False
-        default_pkg = PackageSectionConfig.from_dict({}, package_name="pkg_default")
+        default_pkg = PackageSectionConfig.from_dict({}, package_name="pkg_default", workspace_config=ws)
         self.assertFalse(default_pkg.auto_rollback)
 
         # 2. Explicit True / False and string booleans
-        pkg_true = PackageSectionConfig.from_dict({"auto_rollback": True}, package_name="pkg_true")
+        pkg_true = PackageSectionConfig.from_dict({"auto_rollback": True}, package_name="pkg_true", workspace_config=ws)
         self.assertTrue(pkg_true.auto_rollback)
-        pkg_str_true = PackageSectionConfig.from_dict({"auto_rollback": "true"}, package_name="pkg_str_true")
+        pkg_str_true = PackageSectionConfig.from_dict({"auto_rollback": "true"}, package_name="pkg_str_true", workspace_config=ws)
         self.assertTrue(pkg_str_true.auto_rollback)
-        pkg_false = PackageSectionConfig.from_dict({"auto_rollback": False}, package_name="pkg_false")
+        pkg_false = PackageSectionConfig.from_dict({"auto_rollback": False}, package_name="pkg_false", workspace_config=ws)
         self.assertFalse(pkg_false.auto_rollback)
 
         # 3. Invalid values rejected
         for invalid_val in ("invalid", "auto", 123, ["true"]):
             with self.subTest(invalid_val=invalid_val):
                 with self.assertRaises(ConfigError):
-                    PackageSectionConfig.from_dict({"auto_rollback": invalid_val}, package_name="pkg_bad")
+                    PackageSectionConfig.from_dict({"auto_rollback": invalid_val}, package_name="pkg_bad", workspace_config=ws)
 
         with self.assertRaises(ConfigError):
             PackageSectionConfig(name="pkg_bad", auto_rollback="not_a_bool").validate()  # type: ignore[arg-type]
@@ -3738,10 +4244,22 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
             InstallOptions(rollback=RollbackPolicy.NEVER).resolve_rollback_policy(ws_always.settings),
             RollbackPolicy.NEVER,
         )
-        self.assertEqual(
-            InstallOptions(rollback="no").resolve_rollback_policy(ws_always.settings),  # type: ignore[arg-type]
-            RollbackPolicy.NEVER,
-        )
+        with self.assertRaises(ConfigError):
+            InstallOptions(rollback="no")  # type: ignore[arg-type]
+
+        # Explicit HookExecFlags(dry_run=True) is preserved when *Options.dry_run is False across all Options classes
+        from drift.hooks.lifecycle_hooks import HookExecFlags
+        from drift.models import AdoptOptions, DeployOptions, RenderOptions, StageOptions, UninstallOptions
+        for opts_obj in (
+            InstallOptions(dry_run=False, flags=HookExecFlags(dry_run=True)),
+            UninstallOptions(dry_run=False, flags=HookExecFlags(dry_run=True)),
+            StageOptions(dry_run=False, flags=HookExecFlags(dry_run=True)),
+            AdoptOptions(dry_run=False, flags=HookExecFlags(dry_run=True)),
+            RenderOptions(dry_run=False, flags=HookExecFlags(dry_run=True)),
+            DeployOptions(dry_run=False, flags=HookExecFlags(dry_run=True)),
+        ):
+            with self.subTest(opts_cls=type(opts_obj).__name__):
+                self.assertTrue(opts_obj.get_hook_flags().dry_run)
 
 
 class TestSecretsConfig(unittest.TestCase):
@@ -3752,7 +4270,7 @@ class TestSecretsConfig(unittest.TestCase):
 
         # 1. Default and empty [secrets] section (None, {}, or blank fields)
         default_cfg = SecretsConfig()
-        self.assertEqual(default_cfg.decrypt_command, [])
+        self.assertEqual(default_cfg.decrypt_command, ())
         self.assertIsNone(default_cfg.secrets_file)
         self.assertIsNone(default_cfg.key_file)
         self.assertFalse(default_cfg.requires_secrets_file)
@@ -3836,11 +4354,17 @@ class TestSecretsConfig(unittest.TestCase):
         with self.assertRaises(ConfigError):
             SecretsConfig.from_dict({"key_file": 123})
 
+        # Multi-error aggregation across SecretsConfig.validate()
+        with self.assertRaises(ConfigError) as cm_multi:
+            SecretsConfig(decrypt_command=("%i", "%s"), secrets_file=None, key_file=None)
+        self.assertIn("secrets_file must be specified", str(cm_multi.exception))
+        self.assertIn("key_file must be specified", str(cm_multi.exception))
+
         # 6. Strict Optional[SecretsConfig] type check on fetch_workspace_secrets and WorkspaceConfig
         with self.assertRaises(ConfigError):
-            fetch_workspace_secrets(Path("/tmp"), {"secrets_file": "a.env"})  # type: ignore[arg-type]
+            fetch_workspace_secrets(Path("/tmp").resolve(), {"secrets_file": "a.env"})  # type: ignore[arg-type]
         with self.assertRaises(ConfigError):
-            WorkspaceConfig(drift_root=Path("/tmp"), secrets={"secrets_file": "a.env"})  # type: ignore[arg-type]
+            WorkspaceConfig(drift_root=Path("/tmp").resolve(), secrets={"secrets_file": "a.env"})  # type: ignore[arg-type]
 
     def test_parse_config_path_and_optional_config_path_helpers(self) -> None:
         from drift.utils.config_utils import (
@@ -3898,8 +4422,1898 @@ class TestSecretsConfig(unittest.TestCase):
         self.assertEqual(parse_command_tokens(("a", "b")), ["a", "b"])
 
 
+class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
+    """Comprehensive unit tests for shlex hook parsing, HookCommandKind, HookSpec, unified [hooks] sub-tables, [hooks.custom], and preflight_check."""
+
+    def test_parse_hook_command_kinds_and_shlex_args(self) -> None:
+        base_dir = Path("/workspace/src/my_pkg").resolve()
+        render_dir = Path("/workspace/render/my_pkg").resolve()
+        install_dir = Path("/workspace/install/my_pkg").resolve()
+        target_dir = Path("/home/test_user").resolve()
+        ctx = PackageContext(
+            package_name="my_pkg",
+            source_dir=base_dir,
+            render_dir=render_dir,
+            install_dir=install_dir,
+            target_dir=target_dir,
+            drift_root=Path("/workspace").resolve(),
+            render_engines=RenderEngineRegistry(),
+        )
+
+        # 1. INTERNAL_SCRIPT with flags and quoted arguments
+        cmd_int = HookCommand.parse(
+            'drift_hooks/sub/setup.sh --mode "fast build" -v',
+            "post_install",
+            PackageTier.INSTALL,
+            ctx,
+        )
+        self.assertEqual(cmd_int.kind, HookCommandKind.INTERNAL_SCRIPT)
+        self.assertTrue(cmd_int.is_internal)
+        self.assertEqual(cmd_int.args, ("--mode", "fast build", "-v"))
+        self.assertEqual(cmd_int.internal_script_relpath, Path("sub/setup.sh"))
+        self.assertIsNone(cmd_int.external_path)
+        self.assertIsNone(cmd_int.binary_name)
+        self.assertEqual(cmd_int.source_path, base_dir / "drift_hooks/sub/setup.sh")
+        self.assertEqual(cmd_int.render_path, render_dir / ".drift/hooks/sub/setup.sh")
+        self.assertEqual(cmd_int.install_path, install_dir / ".drift/hooks/sub/setup.sh")
+        self.assertEqual(cmd_int.script_path, install_dir / ".drift/hooks/sub/setup.sh")
+        self.assertEqual(cmd_int.cwd, install_dir / ".drift/hooks/sub")
+
+        # Rebinding tier via for_tier
+        cmd_int_src = cmd_int.for_tier(PackageTier.SOURCE)
+        self.assertEqual(cmd_int_src.tier, PackageTier.SOURCE)
+        self.assertEqual(cmd_int_src.script_path, base_dir / "drift_hooks/sub/setup.sh")
+        self.assertEqual(cmd_int_src.cwd, base_dir / "drift_hooks/sub")
+
+        # 2. EXTERNAL_SCRIPT with arguments
+        ext_bin = Path("/usr/local/bin/custom-tool").resolve()
+        cmd_ext = HookCommand.parse(
+            f"{ext_bin.as_posix()} --reload --port 8080",
+            "post_install",
+            PackageTier.INSTALL,
+            ctx,
+        )
+        self.assertEqual(cmd_ext.kind, HookCommandKind.EXTERNAL_SCRIPT)
+        self.assertFalse(cmd_ext.is_internal)
+        self.assertEqual(cmd_ext.args, ("--reload", "--port", "8080"))
+        self.assertEqual(cmd_ext.external_path, ext_bin)
+        self.assertIsNone(cmd_ext.internal_script_relpath)
+        self.assertIsNone(cmd_ext.binary_name)
+        self.assertEqual(cmd_ext.source_path, ext_bin)
+        self.assertEqual(cmd_ext.render_path, ext_bin)
+        self.assertEqual(cmd_ext.install_path, ext_bin)
+        self.assertEqual(cmd_ext.script_path, ext_bin)
+        self.assertEqual(cmd_ext.cwd, install_dir)
+
+        # 3. SYSTEM_BINARY returns None for source_path / render_path / install_path / script_path
+        cmd_bin = HookCommand.parse(
+            "systemctl --user daemon-reload",
+            "post_install",
+            PackageTier.INSTALL,
+            ctx,
+        )
+        self.assertEqual(cmd_bin.kind, HookCommandKind.SYSTEM_BINARY)
+        self.assertFalse(cmd_bin.is_internal)
+        self.assertEqual(cmd_bin.binary_name, "systemctl")
+        self.assertIsNone(cmd_bin.internal_script_relpath)
+        self.assertIsNone(cmd_bin.external_path)
+        self.assertEqual(cmd_bin.args, ("--user", "daemon-reload"))
+        self.assertIsNone(cmd_bin.source_path)
+        self.assertIsNone(cmd_bin.render_path)
+        self.assertIsNone(cmd_bin.install_path)
+        self.assertIsNone(cmd_bin.script_path)
+        self.assertEqual(cmd_bin.cwd, install_dir)
+        self.assertEqual(cmd_bin.display_command, "systemctl --user daemon-reload")
+
+        # 4. Unclosed quote raises ConfigError
+        with self.assertRaises(ConfigError) as cm:
+            HookCommand.parse("drift_hooks/a.sh 'unclosed", "post_install", PackageTier.SOURCE, ctx)
+        self.assertIn("Invalid command syntax", str(cm.exception))
+
+        # 5. Directory tokens ('~', '.', '..') raise ConfigError
+        for dir_tok in ("~", ".", ".."):
+            with self.subTest(dir_tok=dir_tok):
+                with self.assertRaises(ConfigError) as cm:
+                    HookCommand.parse(f"{dir_tok} --arg", "post_install", PackageTier.SOURCE, ctx)
+                self.assertIn("hook command cannot be a directory", str(cm.exception))
+
+    def test_hooks_unified_subtables_custom_tiers_and_policy_inheritance(self) -> None:
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        data = {
+            "package": {"name": "my_pkg"},
+            "hooks": {
+                "timeout": 45,
+                "failure_is_fatal": False,
+                "preflight_check": False,
+                "post_install": {
+                    "command": [
+                        "drift_hooks/step1.sh --init",
+                        "drift_hooks/step2.sh --finalize",
+                    ],
+                    "timeout": 180,
+                    "failure_is_fatal": True,
+                    "preflight_check": True,
+                },
+                "custom": {
+                    "reload": {
+                        "command": "systemctl --user reload my_pkg",
+                        "timeout": 15,
+                        "preflight_check": True,
+                        "tier": "source",
+                    },
+                    "clean_cache": [
+                        "drift_hooks/clean.sh --all",
+                        "echo done",
+                    ],
+                },
+                "windows": {
+                    "custom": {
+                        "reload": "powershell.exe -Command Restart-Service my_pkg",
+                    },
+                },
+            },
+        }
+        with patch("sys.platform", "linux"):
+            cfg = PackageConfig.from_dict(data, package_name="my_pkg", workspace_config=ws, tier=PackageTier.INSTALL)
+            post_spec = cfg.hooks.post_install
+            assert post_spec is not None
+            self.assertEqual(len(post_spec.commands), 2)
+            self.assertEqual(post_spec.timeout, 180)
+            self.assertTrue(post_spec.is_fatal)
+            self.assertTrue(post_spec.preflight_check)
+            self.assertFalse(post_spec.is_custom)
+            self.assertEqual(post_spec.default_tier, PackageTier.INSTALL)
+
+            reload_spec = cfg.hooks.get("reload")
+            assert reload_spec is not None
+            self.assertTrue(reload_spec.is_custom)
+            self.assertEqual(reload_spec.timeout, 15)
+            self.assertFalse(reload_spec.is_fatal)
+            self.assertTrue(reload_spec.preflight_check)
+            self.assertEqual(reload_spec.default_tier, PackageTier.SOURCE)
+            self.assertEqual(reload_spec.commands[0].binary_name, "systemctl")
+
+            clean_spec = cfg.hooks.get("clean_cache")
+            assert clean_spec is not None
+            self.assertTrue(clean_spec.is_custom)
+            self.assertEqual(clean_spec.timeout, 45)
+            self.assertFalse(clean_spec.preflight_check)
+            self.assertEqual(clean_spec.default_tier, PackageTier.INSTALL)
+            self.assertEqual(len(clean_spec.commands), 2)
+
+            self.assertEqual(set(cfg.hooks.lifecycle_specs.keys()), {"post_install"})
+            self.assertEqual(set(cfg.hooks.custom_specs.keys()), {"reload", "clean_cache"})
+            self.assertEqual(len(cfg.hooks.internal_commands), 3)
+
+        # Windows shorthand override for [hooks.windows.custom.reload] inherits reload's timeout, preflight_check, and tier!
+        with patch("sys.platform", "win32"):
+            cfg_win = PackageConfig.from_dict(data, package_name="my_pkg", workspace_config=ws, tier=PackageTier.INSTALL)
+            reload_win = cfg_win.hooks.get("reload")
+            assert reload_win is not None
+            self.assertEqual(reload_win.commands[0].binary_name, "powershell.exe")
+            self.assertEqual(reload_win.timeout, 15.0)
+            self.assertTrue(reload_win.preflight_check)
+            self.assertEqual(reload_win.default_tier, PackageTier.SOURCE)
+
+        # Legacy [hooks.timeout] sub-tables and list-selector policies are rejected cleanly
+        for legacy_hooks in (
+            {"post_install": "drift_hooks/step1.sh", "timeout": {"DEFAULT": 30}},
+            {"post_install": "drift_hooks/step1.sh", "timeout": {"post_install": 30}},
+            {"post_install": "drift_hooks/step1.sh", "failure_is_fatal": ["post_install"]},
+            {"post_install": "drift_hooks/step1.sh", "preflight_check": ["post_install"]},
+        ):
+            with self.subTest(legacy_hooks=legacy_hooks):
+                with self.assertRaises(ConfigError):
+                    PackageConfig.from_dict({"package": {"name": "my_pkg"}, "hooks": legacy_hooks}, package_name="my_pkg", workspace_config=ws)
+
+        # Sub-table structural rules: command vs commands mutual exclusivity, preflight_check vs preflight_checks,
+        # tier forbidden on lifecycle hooks, failure_is_fatal forbidden on non-installation & custom hooks
+        for bad_hook_cfg in (
+            {"post_install": {"command": "a.sh", "commands": ["b.sh"]}},
+            {"post_install": {"timeout": 10}},  # missing command/commands on base hook sub-table
+            {"post_install": {"command": "a.sh", "preflight_check": True, "preflight_checks": False}},
+            {"preflight_check": True, "preflight_checks": False, "post_install": "a.sh"},
+            {"post_install": {"command": "a.sh", "tier": "install"}},
+            {"prepare_source": {"command": "a.sh", "failure_is_fatal": True}},
+            {"probe": {"command": "a.sh", "failure_is_fatal": False}},
+            {"post_render": {"command": "a.sh", "failure_is_fatal": True}},
+            {"pre_uninstall": {"command": "a.sh", "failure_is_fatal": True}},
+            {"post_uninstall": {"command": "a.sh", "failure_is_fatal": True}},
+            {"health": {"command": "a.sh", "failure_is_fatal": True}},
+            {"custom": {"build": {"command": "a.sh", "failure_is_fatal": True}}},
+            {"custom": {"build": {"command": "a.sh", "tier": "bogus_tier"}}},
+            {"custom": {"build": {"command": "a.sh", "tier": 123}}},
+            {"post_install": {"command": "a.sh", "preflight_check": 1}},
+            {"post_install": {"command": "a.sh", "failure_is_fatal": 0}},
+        ):
+            with self.subTest(bad_hook_cfg=bad_hook_cfg):
+                with self.assertRaises(ConfigError):
+                    PackageConfig.from_dict({"package": {"name": "my_pkg"}, "hooks": bad_hook_cfg}, package_name="my_pkg", workspace_config=ws)
+
+        # Reserved lifecycle names AND canonical option keys directly under [hooks.custom] are rejected
+        for reserved_custom_key in ("post_install", "prepare_source", "tier", "timeout", "command", "preflight_check", "failure_is_fatal"):
+            with self.subTest(reserved_custom_key=reserved_custom_key):
+                with self.assertRaises(ConfigError) as cm_res:
+                    PackageConfig.from_dict(
+                        {"package": {"name": "my_pkg"}, "hooks": {"custom": {reserved_custom_key: "drift_hooks/step1.sh"}}},
+                        package_name="my_pkg",
+                        workspace_config=ws,
+                    )
+                self.assertIn("conflicts with reserved hook option", str(cm_res.exception))
+
+        # Friendly 1-based command numbering and multi-error collection in hook command lists
+        bad_list_cmd = {
+            "package": {"name": "my_pkg"},
+            "hooks": {
+                "post_install": ["drift_hooks/step1.sh", "   ", 999],
+            },
+        }
+        with self.assertRaises(ConfigError) as cm_cmd:
+            PackageConfig.from_dict(bad_list_cmd, package_name="my_pkg", workspace_config=ws)
+        self.assertIn("Command #2 in hook 'post_install'", str(cm_cmd.exception))
+        self.assertIn("Command #3 in hook 'post_install'", str(cm_cmd.exception))
+        self.assertIn("'   '", str(cm_cmd.exception))
+
+    def test_preflight_check_payload_delivered_external_path_and_system_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            src_pkg = root / "src" / "my_pkg"
+            src_pkg.mkdir(parents=True)
+            target_dir = root / "target_home"
+            target_dir.mkdir(parents=True)
+
+            # Package delivers ~/.local/bin/my_delivered_tool via dot-local/bin/my_delivered_tool
+            delivered_src = src_pkg / "dot-local" / "bin" / "my_delivered_tool"
+            delivered_src.parent.mkdir(parents=True)
+            delivered_src.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+
+            delivered_target_path = target_dir / ".local" / "bin" / "my_delivered_tool"
+            missing_ext_path = target_dir / ".local" / "bin" / "not_in_payload"
+
+            ws = WorkspaceConfig(
+                drift_root=root,
+                workspace=WorkspaceSectionConfig(default_target_directory=target_dir),
+            )
+
+            # 1. Payload-delivered external path in post_install passes pre-flight when will_install_payload=True,
+            #    and fails when will_install_payload=False (e.g. enable_install=False or standalone trigger)
+            cfg_ok = PackageConfig.from_dict(
+                {
+                    "package": {"name": "my_pkg"},
+                    "hooks": {
+                        "post_install": f"{delivered_target_path.as_posix()} --init",
+                    },
+                },
+                package_name="my_pkg",
+                workspace_config=ws,
+                tier=PackageTier.SOURCE,
+            )
+            self.assertEqual(cfg_ok.hooks.check_missing_hooks(will_install_payload=True), [])
+            self.assertEqual(len(cfg_ok.hooks.check_missing_hooks(will_install_payload=False)), 1)
+
+            # 2. Same path in pre_install (before payload delivery) fails pre-flight even with will_install_payload=True
+            cfg_pre = PackageConfig.from_dict(
+                {
+                    "package": {"name": "my_pkg"},
+                    "hooks": {
+                        "pre_install": f"{delivered_target_path.as_posix()} --init",
+                    },
+                },
+                package_name="my_pkg",
+                workspace_config=ws,
+                tier=PackageTier.SOURCE,
+            )
+            self.assertEqual(len(cfg_pre.hooks.check_missing_hooks(will_install_payload=True)), 1)
+
+            # 3. Missing external path & missing system binary fail when preflight_check=True, pass when preflight_check=False
+            cfg_missing_bin = PackageConfig.from_dict(
+                {
+                    "package": {"name": "my_pkg"},
+                    "hooks": {
+                        "post_install": [
+                            missing_ext_path.as_posix(),
+                            "nonexistent_binary_xyz_987 --version",
+                        ],
+                        "preflight_check": True,
+                    },
+                },
+                package_name="my_pkg",
+                workspace_config=ws,
+                tier=PackageTier.SOURCE,
+            )
+            failures = cfg_missing_bin.hooks.check_missing_hooks()
+            self.assertEqual(len(failures), 2)
+
+            cfg_opt_out = PackageConfig.from_dict(
+                {
+                    "package": {"name": "my_pkg"},
+                    "hooks": {
+                        "post_install": [
+                            missing_ext_path.as_posix(),
+                            "nonexistent_binary_xyz_987 --version",
+                        ],
+                        "preflight_check": False,
+                    },
+                },
+                package_name="my_pkg",
+                workspace_config=ws,
+                tier=PackageTier.SOURCE,
+            )
+            self.assertEqual(cfg_opt_out.hooks.check_missing_hooks(), [])
+
+    def test_package_context_validation_and_posix_vs_windows_hook_tokenization(self) -> None:
+        """Verifies PackageContext.source_payload_subdir validation, hooks_dir(), and table-driven use_posix tokenization."""
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+
+        # 1. PackageContext validates source_payload_subdir is strictly relative and inside source_dir
+        ctx_valid = PackageContext.create(
+            package_name="my_pkg",
+            workspace_config=ws,
+            source_payload_subdir=Path("dotfiles/sub"),
+        )
+        self.assertEqual(ctx_valid.source_payload_dir, ws.source_path / "my_pkg" / "dotfiles/sub")
+        self.assertEqual(ctx_valid.hooks_dir(PackageTier.SOURCE), ws.source_path / "my_pkg" / "drift_hooks")
+        self.assertEqual(ctx_valid.hooks_dir(PackageTier.RENDER), ws.render_path / "my_pkg" / ".drift/hooks")
+        self.assertEqual(ctx_valid.hooks_dir(PackageTier.INSTALL), ws.install_path / "my_pkg" / ".drift/hooks")
+
+        with self.assertRaises(ConfigError) as cm_abs:
+            PackageContext.create(
+                package_name="my_pkg",
+                workspace_config=ws,
+                source_payload_subdir=Path("/etc/shadow"),
+            )
+        self.assertIn("must be a relative path", str(cm_abs.exception))
+
+        with self.assertRaises(ConfigError) as cm_esc:
+            PackageContext.create(
+                package_name="my_pkg",
+                workspace_config=ws,
+                source_payload_subdir=Path("../outside"),
+            )
+        self.assertIn("escapes package source_dir", str(cm_esc.exception))
+
+        # 2. [hooks] uses posix=True on both Linux and Windows (preserving inline quotes & escaped quotes)
+        #    while [hooks.windows] uses posix=False (preserving Windows backslashes while stripping outer quotes)
+        hook_data = {
+            "pre_install": 'drift_hooks/setup.sh --option="hello world" --msg "say \\"hi\\""',
+            "post_install": 'drift_hooks/posix_post.sh --flag="a b"',
+            "windows": {
+                "post_install": r'drift_hooks\win_post.ps1 --dir "C:\Program Files\My App"',
+                "custom": {
+                    "win_task": r'powershell.exe -File C:\Tools\task.ps1 "arg with space"',
+                },
+            },
+            "custom": {
+                "shared_task": 'python3 -c "print(\\"cross_platform\\")" --opt="x y"',
+                "win_task": "drift_hooks/posix_task.sh",
+            },
+        }
+        with patch("sys.platform", "win32"):
+            hooks_win = make_package_hooks(
+                hook_data,
+                package_name="my_pkg",
+                workspace_config=ws,
+                tier=PackageTier.INSTALL,
+            )
+            # Base [hooks] entry not overridden in [hooks.windows] uses posix=True even on Windows!
+            assert hooks_win.pre_install is not None
+            pre_cmd = hooks_win.pre_install.commands[0]
+            self.assertEqual(pre_cmd.internal_script_relpath, Path("setup.sh"))
+            self.assertEqual(pre_cmd.args, ("--option=hello world", "--msg", 'say "hi"'))
+
+            # [hooks.windows] entry uses posix=False, preserving backslashes and stripping outer quotes
+            assert hooks_win.post_install is not None
+            post_cmd = hooks_win.post_install.commands[0]
+            self.assertEqual(post_cmd.internal_script_relpath, Path("win_post.ps1"))
+            self.assertEqual(post_cmd.args, ("--dir", r"C:\Program Files\My App"))
+
+            # Base [hooks.custom] entry not overridden in [hooks.windows.custom] uses posix=True
+            shared_spec = hooks_win.get("shared_task")
+            assert shared_spec is not None
+            self.assertEqual(shared_spec.commands[0].binary_name, "python3")
+            self.assertEqual(shared_spec.commands[0].args, ("-c", 'print("cross_platform")', "--opt=x y"))
+
+            # [hooks.windows.custom] entry uses posix=False, preserving Windows path backslashes
+            win_task_spec = hooks_win.get("win_task")
+            assert win_task_spec is not None
+            self.assertEqual(win_task_spec.commands[0].binary_name, "powershell.exe")
+            self.assertEqual(win_task_spec.commands[0].args, ("-File", r"C:\Tools\task.ps1", "arg with space"))
+
+
+    def test_hook_spec_parse_in_isolation(self) -> None:
+        """Verifies HookSpec.parse without the full PackageHooks table pipeline."""
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        ctx = PackageContext.create(package_name="my_pkg", workspace_config=ws)
+
+        # 1. Single string -> one command, timeout normalized to float, lifecycle (not custom)
+        spec = HookSpec.parse("post_install", "drift_hooks/a.sh --x", PackageTier.INSTALL, ctx, timeout=30, is_fatal=True)
+        assert spec is not None
+        self.assertEqual(len(spec.commands), 1)
+        self.assertIsInstance(spec.timeout, float)
+        self.assertEqual(spec.timeout, 30.0)
+        self.assertTrue(spec.is_fatal)
+        self.assertTrue(spec.preflight_check)
+        self.assertFalse(spec.is_custom)
+        self.assertEqual(spec.tier, PackageTier.INSTALL)
+        self.assertTrue(all(cmd.tier == PackageTier.INSTALL for cmd in spec.commands))
+
+        # 2. List -> multiple commands; custom name -> is_custom
+        spec_list = HookSpec.parse("reload", ["drift_hooks/a.sh", "echo done"], PackageTier.SOURCE, ctx)
+        assert spec_list is not None
+        self.assertEqual(len(spec_list.commands), 2)
+        self.assertTrue(spec_list.is_custom)
+        self.assertEqual(spec_list.timeout, DEFAULT_HOOK_TIMEOUT)
+
+        # 3. Unset / disabled / empty list -> None
+        for raw in (None, "", "  ", "disable", "DISABLED", []):
+            with self.subTest(raw=raw):
+                self.assertIsNone(HookSpec.parse("post_install", raw, PackageTier.SOURCE, ctx))
+
+        # 4. Invalid raw values raise ConfigError with 1-based command numbering
+        with self.assertRaises(ConfigError) as cm:
+            HookSpec.parse("post_install", ["drift_hooks/a.sh", 123], PackageTier.SOURCE, ctx)
+        self.assertIn("Command #2 in hook 'post_install'", str(cm.exception))
+        with self.assertRaises(ConfigError):
+            HookSpec.parse("post_install", 123, PackageTier.SOURCE, ctx)
+
+        # 5. post_render stays faithful to the requested tier (rebinding to RENDER happens at trigger time)
+        pr_spec = HookSpec.parse("post_render", "drift_hooks/pr.sh", PackageTier.SOURCE, ctx)
+        assert pr_spec is not None
+        self.assertEqual(pr_spec.tier, PackageTier.SOURCE)
+        hooks = make_package_hooks({"post_render": "drift_hooks/pr.sh"}, package_name="my_pkg", workspace_config=ws)
+        assert hooks.post_render is not None
+        self.assertEqual(hooks.post_render.tier, hooks.tier)
+
+    def test_hooks_lifecycle_value_validation_is_eager(self) -> None:
+        """Regression: lifecycle hook values in [hooks] and [hooks.<win>] are validated on every platform."""
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        bad_values = (["drift_hooks/a.sh", 123], ["drift_hooks/a.sh", "   "], ["disabled"], 42, {"x": 1})
+        for platform in ("linux", "win32"):
+            for bad in bad_values:
+                with self.subTest(platform=platform, bad=bad, table="root"):
+                    with patch("sys.platform", platform), self.assertRaises(ConfigError):
+                        make_package_hooks({"post_install": bad}, package_name="p", workspace_config=ws)
+                with self.subTest(platform=platform, bad=bad, table="windows"):
+                    with patch("sys.platform", platform), self.assertRaises(ConfigError):
+                        make_package_hooks({"windows": {"post_install": bad}}, package_name="p", workspace_config=ws)
+
+    def test_hooks_float_timeout_parsing(self) -> None:
+        """Verifies timeouts parse positive finite floats, support disabling via false/-1/'false'/'none'/'disable', and preserve 3-state inheritance."""
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        for raw, expected in ((45, 45.0), (1.5, 1.5), ("2.5", 2.5), (" 60 ", 60.0), ("1e1", 10.0)):
+            with self.subTest(raw=raw):
+                hooks = make_package_hooks(
+                    {"post_install": "drift_hooks/a.sh", "timeout": raw}, package_name="p", workspace_config=ws
+                )
+                assert hooks.post_install is not None
+                self.assertIsInstance(hooks.post_install.timeout, float)
+                self.assertEqual(hooks.post_install.timeout, expected)
+
+        # Turning off timeout via False, -1, and allowed strings ('false', 'none', 'disable')
+        for disable_val in (False, -1, -1.0, "false", "FALSE", "none", "None", "disable", "DISABLE", "-1"):
+            with self.subTest(disable_val=disable_val):
+                hooks_top_off = make_package_hooks(
+                    {"post_install": "drift_hooks/a.sh", "timeout": disable_val},
+                    package_name="p",
+                    workspace_config=ws,
+                )
+                assert hooks_top_off.post_install is not None
+                self.assertIsNone(hooks_top_off.post_install.timeout)
+
+                # Per-hook disable overrides a positive table-level [hooks] timeout = 60
+                hooks_sub_off = make_package_hooks(
+                    {
+                        "timeout": 60,
+                        "pre_install": "drift_hooks/pre.sh",
+                        "post_install": {"command": "drift_hooks/a.sh", "timeout": disable_val},
+                    },
+                    package_name="p",
+                    workspace_config=ws,
+                )
+                assert hooks_sub_off.pre_install is not None and hooks_sub_off.post_install is not None
+                self.assertEqual(hooks_sub_off.pre_install.timeout, 60.0)
+                self.assertIsNone(hooks_sub_off.post_install.timeout)
+
+        # Per-hook positive timeout overrides a disabled table-level [hooks] timeout = false, and Windows overlay honors -1
+        hooks_mixed = make_package_hooks(
+            {
+                "timeout": False,
+                "pre_install": "drift_hooks/pre.sh",
+                "post_install": {"command": "drift_hooks/post.sh", "timeout": 15},
+                "windows": {"post_install": {"timeout": -1}},
+            },
+            package_name="p",
+            workspace_config=ws,
+        )
+        assert hooks_mixed.pre_install is not None and hooks_mixed.post_install is not None
+        self.assertIsNone(hooks_mixed.pre_install.timeout)
+        if sys.platform == "win32":
+            self.assertIsNone(hooks_mixed.post_install.timeout)
+        else:
+            self.assertEqual(hooks_mixed.post_install.timeout, 15.0)
+
+        # Other numbers (0, -2, -0.5), other strings ('off', 'disabled', 'true'), True, nan, inf are strictly rejected
+        for bad in ("abc", "", "off", "disabled", "true", "nan", "inf", "-inf", 0, "0", -0.5, -2, -10, True, [1]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ConfigError) as cm_top:
+                    make_package_hooks(
+                        {"post_install": "drift_hooks/a.sh", "timeout": bad}, package_name="p", workspace_config=ws
+                    )
+                self.assertIn("must be a positive number, false, -1, or one of 'false'/'none'/'disable'", str(cm_top.exception))
+                with self.assertRaises(ConfigError) as cm_sub:
+                    make_package_hooks(
+                        {"post_install": {"command": "drift_hooks/a.sh", "timeout": bad}},
+                        package_name="p",
+                        workspace_config=ws,
+                    )
+                self.assertIn("must be a positive number, false, -1, or one of 'false'/'none'/'disable'", str(cm_sub.exception))
+
+        # Default timeout when unset is a float
+        hooks_default = make_package_hooks({"post_install": "drift_hooks/a.sh"}, package_name="p", workspace_config=ws)
+        assert hooks_default.post_install is not None
+        self.assertIsInstance(hooks_default.post_install.timeout, float)
+        self.assertEqual(hooks_default.post_install.timeout, DEFAULT_HOOK_TIMEOUT)
+
+    def test_hooks_windows_partial_override_merging_and_cross_os_validation(self) -> None:
+        """Verifies [hooks.<win>] and [hooks.<win>.<hook>] partial override merging and cross-OS validation."""
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+
+        # 1. Windows-only sub-table without command/commands when base hook is unset or disabled raises on EVERY OS
+        for platform in ("linux", "win32"):
+            for bad_win in (
+                {"windows": {"post_update": {"timeout": 10}}},
+                {"post_update": "disable", "windows": {"post_update": {"timeout": 10}}},
+                {"windows": {"custom": {"win_only": {"timeout": 10}}}},
+                {"custom": {"win_only": "disable"}, "windows": {"custom": {"win_only": {"tier": "source"}}}},
+            ):
+                with self.subTest(platform=platform, bad_win=bad_win):
+                    with patch("sys.platform", platform), self.assertRaises(ConfigError):
+                        make_package_hooks(bad_win, package_name="p", workspace_config=ws)
+
+        # 2. Partial override inheritance hierarchy: [hooks.<win>.<hook>] > [hooks.<hook>] > [hooks.<win>] > [hooks] > default
+        data = {
+            "timeout": 30,
+            "preflight_check": False,
+            "failure_is_fatal": True,
+            "pre_install": 'drift_hooks/pre.sh --msg "hello \\"world\\""',
+            "post_install": {
+                "command": "drift_hooks/post.sh",
+                "timeout": 90,
+                "preflight_check": True,
+                "failure_is_fatal": False,
+            },
+            "post_update": "drift_hooks/update.sh",
+            "custom": {
+                "shared": {
+                    "command": "echo shared",
+                    "timeout": 20,
+                    "preflight_check": True,
+                    "tier": "source",
+                },
+            },
+            "windows": {
+                "timeout": 12,
+                "failure_is_fatal": False,
+                # Overrides only timeout on pre_install -> inherits POSIX command & use_posix=True!
+                "pre_install": {"timeout": 8},
+                # Overrides only command on post_install -> inherits timeout=90, preflight_check=True, failure_is_fatal=False!
+                "post_install": {"command": r'drift_hooks\post.ps1 --dir "C:\Program Files\App"'},
+                # Disables base post_update via sub-table command = "disable"
+                "post_update": {"command": "disable"},
+                "custom": {
+                    # Overrides only tier on shared custom hook -> inherits command, timeout=20, preflight_check=True
+                    "shared": {"tier": "render"},
+                    "win_task": {
+                        "command": "powershell.exe -File a.ps1",
+                        "timeout": 5,
+                        "preflight_check": True,
+                        "tier": "install",
+                    },
+                },
+            },
+        }
+        with patch("sys.platform", "linux"):
+            h_linux = make_package_hooks(data, package_name="p", workspace_config=ws)
+            self.assertIsNone(h_linux.get("win_task"))
+            assert h_linux.pre_install is not None and h_linux.post_install is not None and h_linux.post_update is not None
+            self.assertEqual(h_linux.pre_install.timeout, 30.0)
+            self.assertTrue(h_linux.pre_install.is_fatal)
+            self.assertEqual(h_linux.post_install.timeout, 90.0)
+            self.assertFalse(h_linux.post_install.is_fatal)
+            shared_linux = h_linux.get("shared")
+            assert shared_linux is not None
+            self.assertEqual(shared_linux.default_tier, PackageTier.SOURCE)
+            self.assertEqual(shared_linux.timeout, 20.0)
+
+        with patch("sys.platform", "win32"):
+            h_win = make_package_hooks(data, package_name="p", workspace_config=ws)
+            self.assertIsNone(h_win.post_update)
+            assert h_win.pre_install is not None and h_win.post_install is not None
+            # pre_install inherited POSIX command & use_posix=True, overlaid timeout=8, and inherited windows failure_is_fatal=False
+            self.assertEqual(h_win.pre_install.timeout, 8.0)
+            self.assertFalse(h_win.pre_install.is_fatal)
+            self.assertEqual(h_win.pre_install.commands[0].args, ("--msg", 'hello "world"'))
+            # post_install overlaid Windows command (use_posix=False) while inheriting post_install's timeout=90, preflight_check=True, failure_is_fatal=False
+            self.assertEqual(h_win.post_install.timeout, 90.0)
+            self.assertTrue(h_win.post_install.preflight_check)
+            self.assertFalse(h_win.post_install.is_fatal)
+            self.assertEqual(h_win.post_install.commands[0].args, ("--dir", r"C:\Program Files\App"))
+
+            shared_win = h_win.get("shared")
+            win_task = h_win.get("win_task")
+            assert shared_win is not None and win_task is not None
+            self.assertEqual(shared_win.default_tier, PackageTier.RENDER)
+            self.assertEqual(shared_win.timeout, 20.0)
+            self.assertTrue(shared_win.preflight_check)
+            self.assertEqual(win_task.default_tier, PackageTier.INSTALL)
+            self.assertEqual(win_task.timeout, 5.0)
+            self.assertTrue(win_task.preflight_check)
+
+            # Two-pass idempotency: parsing the same table twice yields identical specs
+            h_win_again = make_package_hooks(data, package_name="p", workspace_config=ws)
+            self.assertEqual(h_win.specs, h_win_again.specs)
+
+    def test_hooks_env_interpolation_and_two_pass_compilation(self) -> None:
+        """Verifies ${VAR} interpolation in string timeout, preflight_check, failure_is_fatal, and custom tier across 2 passes."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            pkg_src = root / "src" / "pkg_interp"
+            (pkg_src / "drift_hooks").mkdir(parents=True)
+            (pkg_src / "drift_hooks" / "post.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (pkg_src / "drift_hooks" / "build.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+                """
+                [package]
+                name = "pkg_interp"
+
+                [env.override]
+                HOOK_TIMEOUT = "42.5"
+                PREFLIGHT_FLAG = "false"
+                FATAL_FLAG = "no"
+                CUSTOM_TIER = "source"
+
+                [hooks]
+                timeout = "${HOOK_TIMEOUT}"
+                preflight_check = "${PREFLIGHT_FLAG}"
+
+                [hooks.post_install]
+                command = "drift_hooks/post.sh"
+                failure_is_fatal = "${FATAL_FLAG}"
+
+                [hooks.custom.build]
+                command = "drift_hooks/build.sh"
+                tier = "${CUSTOM_TIER}"
+                """,
+                encoding="utf-8",
+            )
+            ws = WorkspaceConfig(drift_root=root)
+
+            # Pass 1 (Cold compilation) & Pass 2 (Warm idempotent reload)
+            cfg1 = PackageConfig.from_source_dir(pkg_src, ws)
+            cfg2 = PackageConfig.from_source_dir(pkg_src, ws)
+            for cfg in (cfg1, cfg2):
+                assert cfg.hooks.post_install is not None
+                self.assertEqual(cfg.hooks.post_install.timeout, 42.5)
+                self.assertFalse(cfg.hooks.post_install.preflight_check)
+                self.assertFalse(cfg.hooks.post_install.is_fatal)
+                build_spec = cfg.hooks.get("build")
+                assert build_spec is not None
+                self.assertEqual(build_spec.timeout, 42.5)
+                self.assertFalse(build_spec.preflight_check)
+                self.assertEqual(build_spec.default_tier, PackageTier.SOURCE)
+            self.assertEqual(cfg1.hooks.specs, cfg2.hooks.specs)
+
+    def test_hooks_windows_sub_table_structure_rules(self) -> None:
+        """Verifies duplicate Windows aliases and [hooks.custom.<win>] are rejected on every platform."""
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        for platform in ("linux", "win32"):
+            # 1. Removed Windows alias sub-tables suggest canonical 'windows'
+            with self.subTest(platform=platform, case="removed_alias"):
+                with patch("sys.platform", platform), self.assertRaises(ConfigError) as cm:
+                    make_package_hooks(
+                        {"win": {"post_install": "b.ps1"}},
+                        package_name="p",
+                        workspace_config=ws,
+                    )
+                self.assertIn("Did you mean 'windows'?", str(cm.exception))
+
+            # 2. [hooks.custom.<win>] is unsupported with migration guidance to [hooks.windows.custom]
+            for alias in ("windows", "win32", "winos", "win"):
+                with self.subTest(platform=platform, case="custom_win", alias=alias):
+                    with patch("sys.platform", platform), self.assertRaises(ConfigError) as cm2:
+                        make_package_hooks(
+                            {"custom": {alias: {"task": "a.ps1"}}}, package_name="p", workspace_config=ws
+                        )
+                    self.assertIn("[hooks.windows.custom]", str(cm2.exception))
+
+            # 3. Nested platform sub-table inside the Windows sub-table is rejected
+            with self.subTest(platform=platform, case="nested_win"):
+                with patch("sys.platform", platform), self.assertRaises(ConfigError):
+                    make_package_hooks(
+                        {"windows": {"win": {"post_install": "a.ps1"}}}, package_name="p", workspace_config=ws
+                    )
+
+            # 4. Non-dict Windows sub-table is rejected on every platform
+            with self.subTest(platform=platform, case="non_dict"):
+                with patch("sys.platform", platform), self.assertRaises(ConfigError):
+                    make_package_hooks({"windows": "not_a_dict"}, package_name="p", workspace_config=ws)
+
+
+    def test_package_hooks_typed_lifecycle_accessors(self) -> None:
+        """Verifies explicit lifecycle properties replace __getattr__ and custom hooks stay behind get()."""
+        import dataclasses as _dc
+        from drift.core.constants import LIFECYCLE_HOOK_NAMES
+
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        data: Dict[str, Any] = {h: f"drift_hooks/{h}.sh" for h in LIFECYCLE_HOOK_NAMES}
+        data["custom"] = {"reload": "systemctl --user reload x", "ctx_like": "echo hi"}
+        hooks = make_package_hooks(data, workspace_config=ws, package_name="p")
+
+        # 1. Exactly one typed property per lifecycle hook, each returning the matching spec
+        lifecycle_props = {
+            name for name, attr in vars(PackageHooks).items()
+            if isinstance(attr, property) and name in LIFECYCLE_HOOK_NAMES
+        }
+        self.assertEqual(lifecycle_props, set(LIFECYCLE_HOOK_NAMES))
+        for h in LIFECYCLE_HOOK_NAMES:
+            with self.subTest(hook=h):
+                self.assertIs(getattr(hooks, h), hooks.get(h))
+                self.assertIsNotNone(getattr(hooks, h))
+
+        # 2. Unconfigured lifecycle hooks return None
+        empty = make_package_hooks({}, workspace_config=ws, package_name="p")
+        for h in LIFECYCLE_HOOK_NAMES:
+            self.assertIsNone(getattr(empty, h))
+
+        # 3. Custom hooks and unknown names are not attributes (no __getattr__ fallback)
+        self.assertIsNotNone(hooks.get("reload"))
+        self.assertFalse(hasattr(hooks, "reload"))
+        self.assertFalse(hasattr(hooks, "pst_install"))
+        self.assertNotIn("__getattr__", vars(PackageHooks))
+        with self.assertRaises(AttributeError):
+            _ = hooks.pst_install  # type: ignore[attr-defined]
+
+        # 4. copy / deepcopy keep working without __getattr__ interference
+        import copy
+        self.assertEqual(copy.copy(hooks).specs, hooks.specs)
+        self.assertEqual(_dc.replace(hooks).specs, hooks.specs)
+
+    def test_package_hooks_validates_on_construction_and_is_frozen(self) -> None:
+        """Verifies PackageHooks validates in __post_init__, is immutable, and with_context needs no type guards."""
+        import dataclasses as _dc
+
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        ctx = PackageContext.create(package_name="p", workspace_config=ws)
+
+        # 1. Structural errors raise ConfigError at construction time
+        for bad_specs in ({"prepare_source": 123}, MappingProxyType({"prepare_source": 123}), ["not", "a", "dict"]):
+            with self.subTest(bad_specs=bad_specs):
+                with self.assertRaises(ConfigError):
+                    PackageHooks(specs=bad_specs, ctx=ctx)  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            HookSpec.create(
+                hook_name="prepare_source", commands=(), tier=PackageTier.SOURCE,
+                timeout=10.0, is_fatal=False, preflight_check=True, ctx=ctx,
+            )
+
+        # 2. Invalid timeouts on otherwise valid specs are rejected directly on HookSpec
+        good = HookSpec.parse("prepare_source", "drift_hooks/a.sh", PackageTier.SOURCE, ctx)
+        assert good is not None
+        for bad_timeout in (0.0, -1.0, float("nan"), float("inf"), True, "10"):
+            with self.subTest(bad_timeout=bad_timeout):
+                with self.assertRaises(ConfigError):
+                    _dc.replace(good, timeout=bad_timeout)  # type: ignore[arg-type]
+
+        # 3. Frozen: canonical MappingProxyType succeeds; raw dict on canonical __init__ fails; attribute assignment fails
+        with self.assertRaises(ConfigError):
+            PackageHooks(specs={"prepare_source": good}, ctx=ctx)  # type: ignore[arg-type]
+        hooks = PackageHooks.create(specs={"prepare_source": good}, ctx=ctx)
+        self.assertEqual(hooks, PackageHooks(specs=MappingProxyType({"prepare_source": good}), ctx=ctx))
+        with self.assertRaises(_dc.FrozenInstanceError):
+            hooks.tier = PackageTier.INSTALL  # type: ignore[misc]
+
+        # 4. with_context rebinds every spec and keeps the original untouched
+        new_ctx = ctx.with_render_dir(ws.render_path / "elsewhere")
+        rebound = hooks.with_context(new_ctx, tier=PackageTier.RENDER)
+        self.assertIs(rebound.ctx, new_ctx)
+        self.assertEqual(rebound.tier, PackageTier.RENDER)
+        assert rebound.prepare_source is not None and hooks.prepare_source is not None
+        self.assertIs(rebound.prepare_source.ctx, new_ctx)
+        self.assertEqual(rebound.prepare_source.tier, PackageTier.RENDER)
+        self.assertIs(hooks.prepare_source.ctx, ctx)
+        self.assertEqual(hooks.tier, PackageTier.SOURCE)
+
+        # 5. Two-pass idempotency: rebinding to the same context twice yields equal specs
+        self.assertEqual(hooks.with_context(ctx).specs, hooks.with_context(ctx).with_context(ctx).specs)
+
+    def test_package_hooks_rejects_system_binary_with_path_separators(self) -> None:
+        """Verifies validate() and the parser share the same bare-command-name rule for SYSTEM_BINARY."""
+        import dataclasses as _dc
+
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        ctx = PackageContext.create(package_name="p", workspace_config=ws)
+        spec = HookSpec.parse("post_install", "systemctl --user daemon-reload", PackageTier.SOURCE, ctx)
+        assert spec is not None
+        cmd = spec.commands[0]
+        self.assertEqual(cmd.kind, HookCommandKind.SYSTEM_BINARY)
+        PackageHooks.create(specs={"post_install": spec}, ctx=ctx)  # valid as parsed
+
+        for bad_name in ("bin/systemctl", "bin\\systemctl", "/usr/bin/systemctl", ""):
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(ConfigError) as cm:
+                    _dc.replace(cmd, binary_name=bad_name)
+                self.assertIn("binary_name", str(cm.exception))
+
+        # Parser never yields SYSTEM_BINARY for tokens containing a separator
+        # (backslashes survive tokenization only in Windows mode, use_posix=False)
+        for token, use_posix in (("drift_hooks/a.sh", True), ("drift_hooks\\a.sh", False)):
+            with self.subTest(token=token):
+                parsed = HookCommand.parse(token, "post_install", PackageTier.SOURCE, ctx, use_posix=use_posix)
+                self.assertNotEqual(parsed.kind, HookCommandKind.SYSTEM_BINARY)
+
+    def test_preflight_payload_lookup_uses_dot_prefix_encoding_in_all_tiers(self) -> None:
+        """Verifies hidden target paths (.config/x) are only matched by `dot-` encoded payload files."""
+        from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            target_dir = root / "target_home"
+            target_dir.mkdir()
+            registry = RenderEngineRegistry(
+                [RenderEngineConfig(name="envst", suffix="envst", render_command=("envsubst",))]
+            )
+            ws = WorkspaceConfig(
+                drift_root=root,
+                workspace=WorkspaceSectionConfig(default_target_directory=target_dir),
+                render_engine_configs=registry,
+            )
+            ext_path = target_dir / ".config" / "tool"
+            hook_data = {"post_install": f"{ext_path.as_posix()} --init"}
+
+            def missing(tier: PackageTier) -> int:
+                return len(
+                    make_package_hooks(hook_data, workspace_config=ws, package_name="pkg", tier=tier).check_missing_hooks(
+                        will_install_payload=True
+                    )
+                )
+
+            tier_dirs = {
+                PackageTier.SOURCE: ws.source_path / "pkg",
+                PackageTier.RENDER: ws.render_path / "pkg",
+                PackageTier.INSTALL: ws.install_path / "pkg",
+            }
+            for tier, tier_dir in tier_dirs.items():
+                with self.subTest(tier=tier):
+                    # 1. Nothing delivered -> missing
+                    self.assertEqual(missing(tier), 1)
+
+                    # 2. Raw hidden path in the payload tier does NOT count (never part of the payload)
+                    raw = tier_dir / ".config" / "tool"
+                    raw.parent.mkdir(parents=True, exist_ok=True)
+                    raw.write_text("x", encoding="utf-8")
+                    self.assertEqual(missing(tier), 1)
+
+                    # 3. `dot-` encoded payload file satisfies the pre-flight check
+                    encoded = tier_dir / "dot-config" / "tool"
+                    encoded.parent.mkdir(parents=True, exist_ok=True)
+                    encoded.write_text("x", encoding="utf-8")
+                    self.assertEqual(missing(tier), 0)
+                    encoded.unlink()
+
+            # 4. SOURCE tier also recognizes an unrendered `dot-` template (dot-config/tool.envst)
+            template = tier_dirs[PackageTier.SOURCE] / "dot-config" / "tool.envst"
+            template.write_text("x", encoding="utf-8")
+            self.assertEqual(missing(PackageTier.SOURCE), 0)
+            # ...but rendered tiers never treat templates as delivered files
+            (tier_dirs[PackageTier.RENDER] / "dot-config" / "tool.envst").write_text("x", encoding="utf-8")
+            self.assertEqual(missing(PackageTier.RENDER), 1)
+
+
+
+class TestValidateOnConstruction(unittest.TestCase):
+    """Verifies config classes validate themselves at construction so every instance is well-formed."""
+
+    def test_settings_config_normalizes_then_validates_on_construction(self) -> None:
+        import dataclasses
+        import locale
+        from drift.core.constants import RollbackPolicy
+
+        # 1. Normalization happens in SettingsConfig.create (encoding strip / "system" / rollback coercion)
+        self.assertEqual(SettingsConfig.create(hook_output_encoding="  utf-8 ").hook_output_encoding, "utf-8")
+        self.assertEqual(
+            SettingsConfig.create(hook_output_encoding=" SYSTEM ").hook_output_encoding,
+            locale.getpreferredencoding(False) or "utf-8",
+        )
+        self.assertEqual(SettingsConfig.create(rollback="always").rollback, RollbackPolicy.ALWAYS)
+        self.assertEqual(SettingsConfig.create(rollback=False).rollback, RollbackPolicy.NEVER)
+
+        # 2. Invalid or unnormalized values raise ConfigError on canonical SettingsConfig construction
+        bad_kwargs = (
+            {"hook_inject_non_interactive_envs": "yes"},
+            {"ensure_hooks_executable_in_src": 1},
+            {"enable_symlink_on_windows": None},
+            {"hook_output_encoding": 123},
+            {"hook_output_encoding": ""},
+            {"hook_output_encoding": "   "},
+            {"hook_output_encoding": "  utf-8 "},
+            {"hook_output_encoding": "no-such-codec-xyz"},
+            {"git_user_name": 5},
+            {"git_user_email": ["a@b"]},
+            {"rollback": "always"},
+            {"rollback": "bogus"},
+        )
+        for kwargs in bad_kwargs:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ConfigError):
+                    SettingsConfig(**kwargs)  # type: ignore[arg-type]
+
+        # 3. validate() is a pure check: repeated calls never modify the instance
+        settings = SettingsConfig.create(hook_output_encoding=" utf-8 ", rollback="never")
+        snapshot = dataclasses.asdict(settings)
+        settings.validate()
+        settings.validate()
+        self.assertEqual(dataclasses.asdict(settings), snapshot)
+
+        # 4. dataclasses.replace() re-runs __post_init__ (pure canonical validate)
+        self.assertEqual(dataclasses.replace(settings, rollback=RollbackPolicy.ALWAYS).rollback, RollbackPolicy.ALWAYS)
+        with self.assertRaises(ConfigError):
+            dataclasses.replace(settings, rollback="always")  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            dataclasses.replace(settings, hook_output_encoding="no-such-codec-xyz")
+
+        # 5. Two-pass idempotency: re-constructing from a normalized instance yields an equal instance
+        self.assertEqual(SettingsConfig(**dataclasses.asdict(settings)), settings)
+
+    def test_settings_git_identity_warning_only_at_ingestion(self) -> None:
+        from drift.config import workspace_config as ws_mod
+
+        with patch.object(ws_mod.logger, "warning") as mock_warn:
+            SettingsConfig(git_user_name="only_name")
+            SettingsConfig()
+            self.assertEqual(mock_warn.call_count, 0)
+
+        for data, expected_missing in (
+            ({"git_user_name": "n"}, "git_user_email"),
+            ({"git_user_email": "e@x"}, "git_user_name"),
+        ):
+            with self.subTest(data=data):
+                with patch.object(ws_mod.logger, "warning") as mock_warn:
+                    SettingsConfig.from_dict(data)
+                    self.assertEqual(mock_warn.call_count, 1)
+                    self.assertIn(expected_missing, mock_warn.call_args[0][0])
+
+        for data in ({}, {"git_user_name": "n", "git_user_email": "e@x"}, {"rollback": "never"}):
+            with self.subTest(data=data):
+                with patch.object(ws_mod.logger, "warning") as mock_warn:
+                    SettingsConfig.from_dict(data)
+                    self.assertEqual(mock_warn.call_count, 0)
+
+    def test_secrets_config_validates_on_construction(self) -> None:
+        from drift.config.secrets_config import SecretsConfig
+
+        # 1. Valid canonical and factory combinations construct fine
+        SecretsConfig()
+        SecretsConfig(secrets_file=Path("s.env"))
+        SecretsConfig(decrypt_command=("sops", "-d", "%s"), secrets_file=Path("s.enc"))
+        SecretsConfig.create(secrets_file="s.env")
+        SecretsConfig.create(decrypt_command=["sops", "-d", "%s"], secrets_file="s.enc")
+        SecretsConfig.create(decrypt_command=["age", "-d", "-i", "%i", "%s"], secrets_file="s.age", key_file="k.txt")
+
+        # Unnormalized string/list inputs on canonical __init__ raise ConfigError
+        with self.assertRaises(ConfigError):
+            SecretsConfig(secrets_file="s.env")  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            SecretsConfig(decrypt_command=["sops", "-d", "%s"], secrets_file=Path("s.enc"))  # type: ignore[arg-type]
+
+        # 2. Placeholder without matching file raises at construction
+        with self.assertRaises(ConfigError):
+            SecretsConfig(decrypt_command=("sops", "-d", "%s"))
+        with self.assertRaises(ConfigError):
+            SecretsConfig(decrypt_command=("age", "-i", "%i"), secrets_file=Path("s.age"))
+
+        # 3. from_dict relies on construction-time validation
+        with self.assertRaises(ConfigError):
+            SecretsConfig.from_dict({"decrypt_command": "sops -d %s"})
+
+        # 4. Two-pass idempotency
+        data = {"decrypt_command": ["sops", "-d", "%s"], "secrets_file": "s.enc"}
+        self.assertEqual(SecretsConfig.from_dict(data), SecretsConfig.from_dict(data))
+
+    def test_package_section_config_validates_on_construction(self) -> None:
+        abs_hook = Path("/opt/hooks/drift_package.py").resolve()
+        PackageSectionConfig(name="ok")
+        PackageSectionConfig(name="ok", source_directory=Path("dotfiles"), fully_controlled_dirs=(Path("a/b"),), hook_file=abs_hook)
+        PackageSectionConfig.create(name="ok", source_directory="dotfiles", fully_controlled_dirs=[Path("a/b")], hook_file=abs_hook)
+
+        bad_kwargs = (
+            {"name": ""},
+            {"name": "p", "source_directory": "dotfiles"},
+            {"name": "p", "source_directory": Path("../escape")},
+            {"name": "p", "source_directory": Path("..")},
+            {"name": "p", "fully_controlled_dirs": [Path("a/b")]},
+            {"name": "p", "fully_controlled_dirs": (Path("/abs/dir"),)},
+            {"name": "p", "fully_controlled_dirs": ("not_a_path",)},
+            {"name": "p", "hook_file": "relative/hook.py"},
+            {"name": "p", "hook_file": Path("relative/hook.py")},
+        )
+        for kwargs in bad_kwargs:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ConfigError):
+                    PackageSectionConfig(**kwargs)  # type: ignore[arg-type]
+
+    def test_package_config_validates_on_construction(self) -> None:
+        import dataclasses
+
+        ctx = make_test_package_context("p")
+        section = PackageSectionConfig(name="p")
+        cfg = PackageConfig.create(section, ctx=ctx, source_files=[Path("a.txt")])
+        self.assertEqual(cfg.source_files, (Path("a.txt"),))
+        self.assertEqual(cfg, PackageConfig(section, hooks=PackageHooks.create(ctx=ctx), ctx=ctx, source_files=(Path("a.txt"),)))
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            cfg.package = section  # type: ignore[misc]
+        with self.assertRaises(TypeError):
+            cfg.hooks.specs["post_install"] = None  # type: ignore[index]
+
+        with self.assertRaises(ConfigError):
+            PackageConfig(section, hooks=PackageHooks.create(ctx=ctx), ctx=ctx, source_files=[Path("a.txt")])  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            PackageConfig.create(section, ctx=ctx, source_files=["a.txt"])  # type: ignore[list-item]
+
+        # dataclasses.replace() routes through __init__ and re-validates
+        with self.assertRaises(ConfigError):
+            dataclasses.replace(cfg, source_files=["not_a_path"])  # type: ignore[arg-type]
+
+        # from_dict output is valid without an extra validate() call; repeated loads are equal
+        ws = WorkspaceConfig(Path("/workspace").resolve())
+        first = PackageConfig.from_dict({"package": {"name": "p"}}, package_name="p", workspace_config=ws)
+        second = PackageConfig.from_dict({"package": {"name": "p"}}, package_name="p", workspace_config=ws)
+        self.assertEqual(first.package, second.package)
+        self.assertEqual(first.hooks.specs, second.hooks.specs)
+
+    def test_workspace_section_and_workspace_config_validate_on_construction(self) -> None:
+        import dataclasses
+
+        # 1. Default and explicit valid construction (including absolute sandbox and hybrid hook_file paths)
+        sec_default = WorkspaceSectionConfig()
+        self.assertEqual(sec_default.source_directory, Path("src"))
+        abs_sandbox = Path("/tmp/drift_sandbox_render").resolve()
+        abs_hook = Path("/opt/drift_workspace.py").resolve()
+        sec_sandbox = WorkspaceSectionConfig(render_directory=abs_sandbox, hook_file=abs_hook)
+        self.assertEqual(sec_sandbox.render_directory, abs_sandbox)
+        self.assertEqual(sec_sandbox.hook_file, abs_hook)
+
+        # 2. Invalid WorkspaceSectionConfig fields fail immediately on construction
+        for bad_kwargs in (
+            {"source_directory": ""},
+            {"render_directory": "."},
+            {"install_directory": "   "},
+            {"default_target_directory": Path("relative/target")},
+            {"default_install_method": "copy"},
+            {"hook_file": 123},
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ConfigError):
+                    WorkspaceSectionConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+        # 3. TOML ingestion (from_dict) strictly requires relative tier directories (collecting multiple anchored fields)
+        abs_posix = Path("/abs_tier_dir").resolve().as_posix()
+        for dir_field in WorkspaceSectionConfig.DIRECTORY_FIELDS:
+            with self.subTest(dir_field=dir_field):
+                with self.assertRaises(ConfigError):
+                    WorkspaceSectionConfig.from_dict({dir_field: abs_posix})
+        with self.assertRaises(ConfigError) as cm_multi_anch:
+            WorkspaceSectionConfig.from_dict({"source_directory": abs_posix, "render_directory": abs_posix})
+        self.assertIn("source_directory", str(cm_multi_anch.exception))
+        self.assertIn("render_directory", str(cm_multi_anch.exception))
+
+        # 4. WorkspaceConfig validates field types on construction and dataclasses.replace,
+        #    while supporting with_render_sandbox / with_install_sandbox
+        ws_root = Path("/workspace_sandbox_test").resolve()
+        ws = WorkspaceConfig(drift_root=ws_root)
+        ws_render_sb = ws.with_render_sandbox(Path("/tmp/sb_render").resolve())
+        self.assertEqual(ws_render_sb.render_path, Path("/tmp/sb_render").resolve())
+        self.assertEqual(ws_render_sb.render_path_mask, ws.render_path)
+
+        ws_install_sb = ws.with_install_sandbox(Path("/tmp/sb_install").resolve())
+        self.assertEqual(ws_install_sb.install_path, Path("/tmp/sb_install").resolve())
+        self.assertEqual(ws_install_sb.install_path_mask, ws.install_path)
+
+        with self.assertRaises(ConfigError):
+            WorkspaceConfig(drift_root=ws_root, workspace="bad")  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            WorkspaceConfig(drift_root=ws_root, settings="bad")  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            dataclasses.replace(ws, packages_enable_default="yes")  # type: ignore[arg-type]
+
+        # 5. Two-pass idempotency on WorkspaceConfig.from_dict
+        raw_ws = {"workspace": {"render_directory": "custom_render"}, "packages": {"enable": {"pkg_a": True}}}
+        ws1 = WorkspaceConfig.from_dict(raw_ws, drift_root=ws_root)
+        ws2 = WorkspaceConfig.from_dict(raw_ws, drift_root=ws_root)
+        self.assertEqual(ws1.workspace, ws2.workspace)
+        self.assertEqual(ws1.packages_enable, ws2.packages_enable)
+
+    def test_render_engine_override_config_and_registry_validate_on_construction(self) -> None:
+        import dataclasses
+
+        base_dir = Path("/workspace_engine_test/src/pkg_a").resolve()
+
+        # 1. RenderEngineOverride allows partial overrides while rejecting malformed fields on construction
+        partial = RenderEngineOverride(name="mustache", input_file=Path("vars.json"))
+        self.assertEqual(partial.suffix, "")
+        self.assertEqual(partial.render_command, ())
+        with self.assertRaises(ConfigError):
+            partial.to_config()  # Incomplete standalone engine cannot become RenderEngineConfig
+
+        complete_override = RenderEngineOverride(
+            name="custom",
+            input_file=Path("vars.json"),
+            suffix="cust",
+            render_command=("cat", "%i", "%s"),
+        )
+        self.assertEqual(
+            complete_override,
+            RenderEngineOverride.create(name="custom", input_file="vars.json", suffix="cust", render_command=["cat", "%i", "%s"]),
+        )
+        promoted = complete_override.to_config()
+        self.assertEqual(promoted.name, "custom")
+        self.assertEqual(promoted.suffix, "cust")
+
+        for bad_override in (
+            {"name": ""},
+            {"name": "x", "suffix": "a.b"},
+            {"name": "x", "suffix": "drift"},
+            {"name": "x", "render_command": "not_a_list"},
+            {"name": "x", "render_command": ["cat", "%s"]},
+            {"name": "x", "render_command": ("",)},
+            {"name": "x", "input_file": 123},
+        ):
+            with self.subTest(bad_override=bad_override):
+                with self.assertRaises(ConfigError):
+                    RenderEngineOverride(**bad_override)  # type: ignore[arg-type]
+
+        # 2. RenderEngineConfig validates completeness on construction and dataclasses.replace
+        valid_eng = RenderEngineConfig(
+            name="mustache",
+            input_file=Path("global.json"),
+            suffix="mustache",
+            render_command=("mustache", "%i", "%s"),
+        )
+        with self.assertRaises(ConfigError):
+            dataclasses.replace(valid_eng, input_file=None)
+        with self.assertRaises(ConfigError):
+            dataclasses.replace(valid_eng, suffix="")
+        with self.assertRaises(ConfigError):
+            dataclasses.replace(valid_eng, render_command=())
+
+        # Patching an engine that has input_file=None with a %i command fails immediately;
+        # patch() accepts RenderEngineOverride strictly (rejecting RenderEngineConfig / raw dicts)
+        no_in_eng = RenderEngineConfig(name="plain", suffix="pl", render_command=("cat", "%s"))
+        with self.assertRaises(ConfigError):
+            no_in_eng.patch(RenderEngineOverride(name="plain", render_command=("cat", "%i", "%s")))
+        with self.assertRaises(ConfigError):
+            no_in_eng.patch(valid_eng)  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            no_in_eng.patch({"suffix": "pl2"})  # type: ignore[arg-type]
+
+        # 3. RenderEngineRegistry validates on __init__ and overlay (collecting multiple errors & duplicates) and blocks mutation
+        reg = RenderEngineRegistry([valid_eng])
+        with self.assertRaises(TypeError):
+            reg["mustache"] = partial  # type: ignore[index]
+        with self.assertRaises(ConfigError):
+            RenderEngineRegistry([partial])  # type: ignore[list-item]
+        with self.assertRaises(ConfigError) as cm_dup_reg:
+            RenderEngineRegistry([valid_eng, valid_eng, "not_an_engine"])  # type: ignore[list-item]
+        self.assertIn("Duplicate render engine 'mustache'", str(cm_dup_reg.exception))
+        self.assertIn("got str", str(cm_dup_reg.exception))
+
+        # Overlaying partial override onto existing workspace engine succeeds
+        overlaid = reg.overlay([partial, complete_override])
+        self.assertEqual(overlaid["mustache"].input_file, Path("vars.json"))
+        self.assertEqual(overlaid["mustache"].suffix, "mustache")
+        self.assertEqual(overlaid["custom"].suffix, "cust")
+
+        # Overlaying non-RenderEngineOverride values, duplicates, or non-Sequence/Mapping raises ConfigError
+        with self.assertRaises(ConfigError):
+            reg.overlay([valid_eng])  # type: ignore[list-item]
+        with self.assertRaises(ConfigError) as cm_dup_ov:
+            reg.overlay([partial, partial])
+        self.assertIn("Duplicate render engine override 'mustache'", str(cm_dup_ov.exception))
+        with self.assertRaises(ConfigError):
+            reg.overlay({"mustache": partial})  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            reg.overlay("not_a_sequence")  # type: ignore[arg-type]
+
+        # Overlaying an incomplete brand-new engine onto registry raises ConfigError
+        with self.assertRaises(ConfigError):
+            reg.overlay([RenderEngineOverride(name="brand_new_incomplete", input_file=Path("vars.json"))])
+
+        # 4. Two-pass idempotency on parse_render_engine_overrides + PackageConfig.with_workspace
+        raw_overrides = {"mustache": {"input_file": "pkg_vars.json"}}
+        ov1 = parse_render_engine_overrides(raw_overrides, base_dir=base_dir)
+        ov2 = parse_render_engine_overrides(raw_overrides, base_dir=base_dir)
+        self.assertEqual(ov1, ov2)
+
+        ws = WorkspaceConfig(
+            drift_root=Path("/workspace_engine_test").resolve(),
+            render_engine_configs=reg,
+        )
+        pkg1 = PackageConfig.from_dict({"render": raw_overrides}, package_name="pkg_a", workspace_config=ws)
+        pkg2 = pkg1.with_workspace(ws)
+        self.assertEqual(pkg1.render_engine_overrides, pkg2.render_engine_overrides)
+        self.assertEqual(pkg1.get_render_engines(), pkg2.get_render_engines())
+        self.assertEqual(pkg2.get_render_engines()["mustache"].input_file, (base_dir / "pkg_vars.json").resolve())
+
+        # 5. PackageConfig tier rejects raw strings across __init__, create, default, from_dict, and from_tier
+        ctx_pkg_a = make_test_package_context("pkg_a", drift_root=ws.drift_root)
+        with self.assertRaises(ConfigError):
+            PackageConfig(
+                package=PackageSectionConfig(name="pkg_a"),
+                hooks=PackageHooks.create(ctx=ctx_pkg_a),
+                ctx=ctx_pkg_a,
+                tier="source",  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ConfigError):
+            PackageConfig.default("pkg_a", ws, tier="install")  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            PackageConfig.from_dict({}, package_name="pkg_a", workspace_config=ws, tier="render")  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            PackageConfig.from_tier(ws, "pkg_a", tier="source")  # type: ignore[arg-type]
+
+    def test_workspace_config_validate_collects_all_invalid_field_types(self) -> None:
+        """Verifies WorkspaceConfig.validate collects and reports all invalid field types together."""
+        # 1. Single invalid field at construction time
+        with self.assertRaises(ConfigError) as cm_single:
+            WorkspaceConfig(
+                drift_root=Path("/workspace_single_err").resolve(),
+                packages_enable_default="yes",  # type: ignore[arg-type]
+            )
+        self.assertEqual(
+            str(cm_single.exception),
+            "packages_enable_default must be a bool instance, got str.",
+        )
+
+        # 2. Multiple invalid fields simultaneously -> all reported in deterministic order
+        with self.assertRaises(ConfigError) as cm_multi:
+            WorkspaceConfig(
+                drift_root=Path("/workspace_multi_err").resolve(),
+                workspace="bad_workspace",  # type: ignore[arg-type]
+                packages_enable_default=1,  # type: ignore[arg-type]
+                settings=["bad_settings"],  # type: ignore[arg-type]
+                render_cache="bad_cache",  # type: ignore[arg-type]
+            )
+        err_lines = str(cm_multi.exception).splitlines()
+        self.assertEqual(
+            err_lines,
+            [
+                "workspace must be a WorkspaceSectionConfig instance, got str.",
+                "packages_enable_default must be a bool instance, got int.",
+                "settings must be a SettingsConfig instance, got list.",
+                "render_cache must be a RenderCache instance, got str.",
+            ],
+        )
+
+        # 3. Direct post-construction mutation caught by explicit validate()
+        with self.assertRaises(ConfigError) as cm_rel_root:
+            WorkspaceConfig(drift_root=Path("relative/root"))
+        self.assertEqual(str(cm_rel_root.exception), "drift_root must be an absolute Path.")
+
+        valid_ws = WorkspaceConfig(drift_root=Path("/workspace_ok").resolve())
+        valid_ws.drift_root = "/not_a_path_obj"  # type: ignore[assignment]
+        valid_ws.secrets = 42  # type: ignore[assignment]
+        with self.assertRaises(ConfigError) as cm_mut:
+            valid_ws.validate()
+        self.assertEqual(
+            str(cm_mut.exception).splitlines(),
+            [
+                "drift_root must be a Path instance, got str.",
+                "secrets must be a SecretsConfig instance, got int.",
+            ],
+        )
+
+        valid_ws.drift_root = Path("relative/root")
+        with self.assertRaises(ConfigError) as cm_mut_rel:
+            valid_ws.validate()
+        self.assertEqual(
+            str(cm_mut_rel.exception).splitlines(),
+            [
+                "drift_root must be an absolute Path.",
+                "secrets must be a SecretsConfig instance, got int.",
+            ],
+        )
+
+        # 4. Invalid render_path_mask / install_path_mask types or relative paths caught by validate()
+        with self.assertRaises(ConfigError) as cm_rel_mask:
+            WorkspaceConfig(
+                drift_root=Path("/workspace_bad_masks").resolve(),
+                render_path_mask=Path("relative/render_mask"),
+            )
+        self.assertEqual(str(cm_rel_mask.exception), "render_path_mask must be an absolute Path when set.")
+
+        ws_masks = WorkspaceConfig(drift_root=Path("/workspace_bad_masks_2").resolve())
+        ws_masks.render_path_mask = Path("relative/render_mask")
+        ws_masks.install_path_mask = 999  # type: ignore[assignment]
+        with self.assertRaises(ConfigError) as cm_masks:
+            ws_masks.validate()
+        self.assertEqual(
+            str(cm_masks.exception).splitlines(),
+            [
+                "render_path_mask must be an absolute Path when set.",
+                "install_path_mask must be a Path or None, got int.",
+            ],
+        )
+
+    def test_render_engine_strict_suffix_and_table_entry_validation(self) -> None:
+        """Verifies strict suffix typing and rejection of non-dict [render.<engine>] entries."""
+        from drift.config.render_engine_config import (
+            RenderEngineConfig,
+            RenderEngineOverride,
+            RenderEngineRegistry,
+            parse_render_engine_overrides,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_dir = Path(tmp).resolve()
+
+            # 1. None / omitted suffix defaults cleanly to "" on RenderEngineOverride, and raises on complete RenderEngineConfig
+            ovr_omitted_suffix = RenderEngineOverride.from_dict("custom", {}, base_dir=base_dir)
+            self.assertEqual(ovr_omitted_suffix.suffix, "")
+            ovr_none_suffix = RenderEngineOverride.from_dict("custom", {"suffix": None}, base_dir=base_dir)
+            self.assertEqual(ovr_none_suffix.suffix, "")
+            with self.assertRaises(ConfigError):
+                RenderEngineConfig.from_dict("custom", {"render_command": ["cat", "%s"]}, base_dir=base_dir)
+
+            # 2. Non-string suffix values (int, bool, list) raise ConfigError instead of stringifying
+            for bad_suffix in (123, True, ["j2"]):
+                with self.assertRaises(ConfigError):
+                    RenderEngineConfig.from_dict(
+                        "custom",
+                        {"render_command": ["cat", "%s"], "suffix": bad_suffix},
+                        base_dir=base_dir,
+                    )
+                with self.assertRaises(ConfigError):
+                    RenderEngineOverride.from_dict(
+                        "custom",
+                        {"suffix": bad_suffix},
+                        base_dir=base_dir,
+                    )
+
+            # 3. Non-dict [render.<engine>] entries raise ConfigError instead of being silently ignored
+            for bad_entry in ("not_a_table", 42, ["list"], True):
+                with self.assertRaises(ConfigError) as cm_ovr:
+                    parse_render_engine_overrides({"jinja2": bad_entry}, base_dir=base_dir)
+                self.assertIn("Render engine 'jinja2' configuration must be a dictionary.", str(cm_ovr.exception))
+
+                with self.assertRaises(ConfigError) as cm_reg:
+                    RenderEngineRegistry.from_dict({"jinja2": bad_entry}, base_dir=base_dir)
+                self.assertIn("Render engine 'jinja2' configuration must be a dictionary.", str(cm_reg.exception))
+
+    def test_package_context_validation_and_package_config_tier_synchronization(self) -> None:
+        """Verifies PackageContext boundary validation and PackageConfig <-> PackageHooks tier/ctx sync."""
+        from drift.config.package_context import PackageContext
+        from drift.config.package_hooks import HookSpec, PackageHooks
+        from drift.core.constants import PackageTier
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+
+            # 1. Empty package_name rejected immediately
+            with self.assertRaises(ConfigError) as cm_empty_name:
+                make_test_package_context("", drift_root=base)
+            self.assertIn("PackageContext requires a non-empty string 'package_name'.", str(cm_empty_name.exception))
+
+            # 1b. Relative workspace tier paths (source_dir, render_dir, install_dir, drift_root) rejected immediately
+            for rel_field in ("source_dir", "render_dir", "install_dir", "drift_root"):
+                with self.subTest(rel_field=rel_field):
+                    kwargs_rel = {
+                        "package_name": "ctx_rel",
+                        "source_dir": base / "src" / "ctx_rel",
+                        "render_dir": base / "render" / "ctx_rel",
+                        "install_dir": base / "install" / "ctx_rel",
+                        "target_dir": base / "target",
+                        "drift_root": base,
+                        rel_field: Path("relative/tier/path"),
+                    }
+                    with self.assertRaises(ConfigError) as cm_rel:
+                        PackageContext(**kwargs_rel)  # type: ignore[arg-type]
+                    self.assertIn(f"{rel_field} 'relative/tier/path' must be an absolute path for package 'ctx_rel'.", str(cm_rel.exception))
+
+            # 2. Compound PackageContext validation collects path, type, and escaping subdir errors
+            with self.assertRaises(ConfigError) as cm_ctx_multi:
+                PackageContext(
+                    package_name="ctx_bad",
+                    source_dir="not_a_path",  # type: ignore[arg-type]
+                    render_dir=Path("rel_render"),
+                    install_dir=base / "install" / "ctx_bad",
+                    target_dir=base / "target",
+                    drift_root=base,
+                    render_engines="not_a_registry",  # type: ignore[arg-type]
+                    env_resolve="not_env_resolve",  # type: ignore[arg-type]
+                    enable_render="yes",  # type: ignore[arg-type]
+                    source_payload_subdir=Path("../escape"),
+                )
+            err_lines = str(cm_ctx_multi.exception).splitlines()
+            self.assertIn("source_dir must be a Path for package 'ctx_bad', got str.", err_lines)
+            self.assertIn("render_dir 'rel_render' must be an absolute path for package 'ctx_bad'.", err_lines)
+            self.assertIn("render_engines must be a RenderEngineRegistry instance for package 'ctx_bad', got str.", err_lines)
+            self.assertIn("env_resolve must be a EnvResolve instance for package 'ctx_bad', got str.", err_lines)
+            self.assertIn("enable_render must be a bool instance for package 'ctx_bad', got str.", err_lines)
+            self.assertTrue(any("source_payload_subdir" in line for line in err_lines))
+
+            # 3. PackageConfig.create synchronizes hooks.ctx and hooks.tier when tier != hooks.tier,
+            #    while canonical PackageConfig rejects desynchronized hooks.tier
+            ctx_a = PackageContext(
+                package_name="sync_pkg",
+                source_dir=base / "src" / "sync_pkg",
+                render_dir=base / "render" / "sync_pkg",
+                install_dir=base / "install" / "sync_pkg",
+                target_dir=base / "target",
+                drift_root=base,
+            )
+            src_spec = HookSpec.parse("post_install", "drift_hooks/post.sh", ctx=ctx_a, tier=PackageTier.SOURCE)
+            assert src_spec is not None
+            src_hooks = PackageHooks.create(specs={"post_install": src_spec}, ctx=ctx_a, tier=PackageTier.SOURCE)
+
+            with self.assertRaises(ConfigError) as cm_direct_desync:
+                PackageConfig(
+                    PackageSectionConfig(name="sync_pkg"),
+                    hooks=src_hooks,
+                    ctx=ctx_a,
+                    tier=PackageTier.INSTALL,
+                )
+            self.assertIn("hooks.tier 'source' must match PackageConfig.tier 'install'", str(cm_direct_desync.exception))
+
+            pkg_install = PackageConfig.create(
+                PackageSectionConfig(name="sync_pkg"),
+                hooks=src_hooks,
+                ctx=ctx_a,
+                tier=PackageTier.INSTALL,
+            )
+            self.assertEqual(pkg_install.tier, PackageTier.INSTALL)
+            self.assertEqual(pkg_install.hooks.tier, PackageTier.INSTALL)
+            self.assertIs(pkg_install.hooks.ctx, pkg_install.ctx)
+            self.assertEqual(
+                pkg_install.hooks.get("post_install").commands[0].script_path,  # type: ignore[union-attr]
+                base / "install" / "sync_pkg" / ".drift" / "hooks" / "post.sh",
+            )
+
+            # 4. with_workspace(..., tier=PackageTier.RENDER) rebinds both workspace paths and tier atomically
+            ws_other = WorkspaceConfig(drift_root=base / "other_ws")
+            pkg_rebound_render = pkg_install.with_workspace(ws_other, tier=PackageTier.RENDER)
+            self.assertEqual(pkg_rebound_render.tier, PackageTier.RENDER)
+            self.assertEqual(pkg_rebound_render.hooks.tier, PackageTier.RENDER)
+            self.assertIs(pkg_rebound_render.hooks.ctx, pkg_rebound_render.ctx)
+            self.assertEqual(
+                pkg_rebound_render.hooks.get("post_install").commands[0].script_path,  # type: ignore[union-attr]
+                ws_other.render_path / "sync_pkg" / ".drift" / "hooks" / "post.sh",
+            )
+
+            # 5. Direct post-construction desynchronization is caught by PackageConfig.validate()
+            object.__setattr__(pkg_install, "tier", PackageTier.SOURCE)
+            with self.assertRaises(ConfigError) as cm_desync:
+                pkg_install.validate()
+            self.assertIn("hooks.tier 'install' must match PackageConfig.tier 'source'", str(cm_desync.exception))
+
+    def test_audit_regressions_cross_os_win_paths_multi_errors_and_rebind_identity(self) -> None:
+        """Verifies cross-OS Windows hook path containment, sub-table multi-error aggregation, mutex, and identity short-circuiting."""
+        from drift.config.package_hooks import HookCommand, HookCommandKind, HookSpec, PackageHooks
+        from drift.config.render_engine_config import parse_render_engine_overrides
+
+        ws = WorkspaceConfig(drift_root=Path("/tmp/audit_ws").resolve())
+
+        # 1. Cross-OS [hooks.windows] path containment & partial-anchor rejection on any host OS
+        for bad_win_cmd in (
+            r"scripts\outside.ps1",
+            r"\drift_hooks\rooted.ps1",
+            r"C:drift_hooks\drive_rel.ps1",
+            r"drift_hooks\..\escape.ps1",
+            ".",
+        ):
+            with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {bad_win_cmd!r}"):
+                PackageConfig.from_dict(
+                    {"package": {"name": "pkg_w"}, "hooks": {"windows": {"post_install": bad_win_cmd}}},
+                    package_name="pkg_w",
+                    workspace_config=ws,
+                )
+
+        # Valid absolute Windows path and valid drift_hooks\ path succeed cross-OS
+        pkg_valid_win = PackageConfig.from_dict(
+            {
+                "package": {"name": "pkg_w"},
+                "hooks": {
+                    "windows": {
+                        "post_install": r"C:\Tools\setup.ps1",
+                        "pre_install": r"drift_hooks\pre.ps1",
+                    }
+                },
+            },
+            package_name="pkg_w",
+            workspace_config=ws,
+        )
+        self.assertIsNotNone(pkg_valid_win)
+
+        # 2. Sub-table & table multi-error aggregation in [hooks]
+        with self.assertRaises(ConfigError) as cm_sub:
+            PackageConfig.from_dict(
+                {
+                    "package": {"name": "pkg_multi"},
+                    "hooks": {
+                        "timeout": -5,
+                        "probe": {
+                            "tier": "source",
+                            "failure_is_fatal": True,
+                            "timeout": 0,
+                            "preflight_check": 123,
+                        },
+                        "custom": {
+                            "timeout": 10,
+                            "bad_task": 999,
+                        },
+                    },
+                },
+                package_name="pkg_multi",
+                workspace_config=ws,
+            )
+        msg_sub = str(cm_sub.exception)
+        self.assertIn("'timeout' in [hooks]", msg_sub)
+        self.assertIn("'tier' cannot be configured on lifecycle hook 'probe'", msg_sub)
+        self.assertIn("'failure_is_fatal' is only supported on installation hooks", msg_sub)
+        self.assertIn("must specify 'command'", msg_sub)
+        self.assertIn("'timeout' in [hooks.probe]", msg_sub)
+        self.assertIn("'preflight_check' in [hooks.probe]", msg_sub)
+        self.assertIn("conflicts with reserved hook option 'timeout'", msg_sub)
+        self.assertIn("custom.bad_task", msg_sub)
+
+        # 3. [render] multi-error aggregation across multiple invalid engine overrides
+        with self.assertRaises(ConfigError) as cm_render:
+            parse_render_engine_overrides(
+                {
+                    "eng_a": {"suffix": "a.b"},
+                    "eng_b": {"render_command": [123]},
+                },
+                base_dir=ws.drift_root,
+            )
+        self.assertIn("cannot contain dots", str(cm_render.exception))
+        self.assertIn("eng_b", str(cm_render.exception))
+        self.assertIn("render_command", str(cm_render.exception))
+
+        # 4. HookCommand discriminated-union mutual-exclusivity check in HookCommand.validate()
+        ctx = make_test_package_context("pkg_mutex", drift_root=ws.drift_root)
+        with self.assertRaises(ConfigError) as cm_mutex:
+            HookCommand(
+                raw="echo",
+                args=(),
+                kind=HookCommandKind.SYSTEM_BINARY,
+                tier=PackageTier.SOURCE,
+                ctx=ctx,
+                cwd=ctx.source_dir,
+                binary_name="echo",
+                external_path=Path("/bin/echo").resolve(),
+            )
+        self.assertIn("mutually exclusive", str(cm_mutex.exception))
+
+        # 5. Identity short-circuiting on PackageContext and PackageConfig rebinding
+        self.assertIs(ctx.with_source_dir(ctx.source_dir), ctx)
+        self.assertIs(ctx.with_render_dir(ctx.render_dir), ctx)
+        self.assertIs(ctx.with_install_dir(ctx.install_dir), ctx)
+        self.assertIs(pkg_valid_win.with_context(pkg_valid_win.ctx), pkg_valid_win)
+        self.assertIs(pkg_valid_win.with_context(pkg_valid_win.ctx, tier=pkg_valid_win.tier), pkg_valid_win)
+
+    def test_domain_validate_multi_error_chains(self) -> None:
+        """Verifies pure functional validate() pipelines aggregate multiple independent field errors in one pass."""
+        from drift.config.package_config import PackageDependency
+
+        # 1. PackageDependency aggregates bad name + bad optional
+        with self.assertRaises(ConfigError) as cm_dep:
+            PackageDependency(name="", optional="no")  # type: ignore[arg-type]
+        self.assertIn("PackageDependency.name", str(cm_dep.exception))
+        self.assertIn("PackageDependency.optional", str(cm_dep.exception))
+
+        # 2. SettingsConfig aggregates multiple invalid fields
+        with self.assertRaises(ConfigError) as cm_settings:
+            SettingsConfig(
+                ensure_hooks_executable_in_src="yes",  # type: ignore[arg-type]
+                rollback="auto",  # type: ignore[arg-type]
+                hook_output_encoding="definitely_not_a_real_codec_xyz",
+            )
+        self.assertIn("ensure_hooks_executable_in_src", str(cm_settings.exception))
+        self.assertIn("rollback under [settings] must be a RollbackPolicy", str(cm_settings.exception))
+        self.assertIn("Unknown encoding 'definitely_not_a_real_codec_xyz'", str(cm_settings.exception))
+
+        # 3. WorkspaceSectionConfig aggregates multiple invalid fields
+        with self.assertRaises(ConfigError) as cm_ws_sec:
+            WorkspaceSectionConfig(
+                source_directory="not_a_path",  # type: ignore[arg-type]
+                default_install_method="symlink",  # type: ignore[arg-type]
+                hook_file=123,  # type: ignore[arg-type]
+            )
+        self.assertIn("source_directory must be a non-empty path", str(cm_ws_sec.exception))
+        self.assertIn("default_install_method", str(cm_ws_sec.exception))
+        self.assertIn("hook_file must be a Path", str(cm_ws_sec.exception))
+
+        # 4. PackageSectionConfig aggregates multiple invalid fields
+        with self.assertRaises(ConfigError) as cm_pkg_sec:
+            PackageSectionConfig(
+                name="",
+                enable_render="yes",  # type: ignore[arg-type]
+                install_method="copy",  # type: ignore[arg-type]
+                target_directory=Path("/tmp").resolve(),
+                fully_controlled_dirs=[Path("sub")],  # type: ignore[arg-type]
+            )
+        self.assertIn("Package config must have a non-empty 'name'", str(cm_pkg_sec.exception))
+        self.assertIn("enable_render must be a boolean", str(cm_pkg_sec.exception))
+        self.assertIn("Invalid install_method", str(cm_pkg_sec.exception))
+        self.assertIn("fully_controlled_dirs must be a tuple", str(cm_pkg_sec.exception))
+
+        # 5. PackageConfig aggregates multiple structural/alignment mismatches
+        root = Path("/tmp/drift_multi_val").resolve()
+        ctx_a = make_test_package_context("pkg_a", drift_root=root)
+        ctx_b = make_test_package_context("pkg_b", drift_root=root)
+        sec_b = PackageSectionConfig(
+            name="pkg_b",
+            install_method=InstallMethod.SYMLINK,
+            target_directory=root / "target",
+        )
+        hooks_b = PackageHooks.create(ctx=ctx_b, tier=PackageTier.RENDER)
+        with self.assertRaises(ConfigError) as cm_pkg:
+            PackageConfig(
+                package=sec_b,
+                ctx=ctx_a,
+                hooks=hooks_b,
+                source_files=[Path("file.txt")],  # type: ignore[arg-type]
+                render_engine_overrides=["bad"],  # type: ignore[arg-type]
+                tier=PackageTier.SOURCE,
+            )
+        self.assertIn("hooks.ctx must match PackageConfig.ctx", str(cm_pkg.exception))
+        self.assertIn("hooks.tier", str(cm_pkg.exception))
+        self.assertIn("source_files must be a tuple", str(cm_pkg.exception))
+        self.assertIn("render_engine_overrides must be a tuple", str(cm_pkg.exception))
+
+    def test_package_name_mismatch_and_canonical_package_requirements_and_strict_booleans(self) -> None:
+        """Verifies Q2B ([package.requirements] only), Q3A ([package] name match), Q8c (strict booleans), resolve_hybrid_path, and leading-dot candidate_template_names."""
+        from pathlib import PureWindowsPath
+        from drift.utils.path_utils import resolve_hybrid_path
+
+        ws = WorkspaceConfig(Path("/tmp").resolve())
+
+        # 1. Mismatched or invalid [package] name raises ConfigError
+        with self.assertRaises(ConfigError) as cm_mismatch:
+            PackageSectionConfig.from_dict({"name": "other_name"}, package_name="pkg_a", workspace_config=ws)
+        self.assertIn("does not match package directory 'pkg_a'", str(cm_mismatch.exception))
+
+        with self.assertRaises(ConfigError):
+            PackageSectionConfig.from_dict({"name": "   "}, package_name="pkg_a", workspace_config=ws)
+        with self.assertRaises(ConfigError):
+            PackageSectionConfig.from_dict({"name": 123}, package_name="pkg_a", workspace_config=ws)
+
+        # 2. Top-level [requirements] is rejected; [package.requirements] is canonical
+        with self.assertRaises(ConfigError) as cm_top_req:
+            PackageConfig.from_dict(
+                {"package": {}, "requirements": {"os": ["linux"]}},
+                package_name="pkg_a",
+                workspace_config=ws,
+            )
+        self.assertIn("Unknown top-level package config section: 'requirements'", str(cm_top_req.exception))
+
+        with self.assertRaises(ConfigError):
+            PackageConfig.from_dict(
+                {"package": {"requirements": False}},
+                package_name="pkg_a",
+                workspace_config=ws,
+            )
+
+        # 3. Strict boolean parsing on [package] flags and [packages.enable] (multi-error)
+        for bad_field in ("enable_render", "enable_install", "sudo"):
+            with self.assertRaises(ConfigError):
+                PackageSectionConfig.from_dict({bad_field: "typo_bool"}, package_name="pkg_a", workspace_config=ws)
+            with self.assertRaises(ConfigError):
+                PackageSectionConfig.from_dict({bad_field: [1]}, package_name="pkg_a", workspace_config=ws)
+
+        with self.assertRaises(ConfigError) as cm_ws_bool:
+            WorkspaceConfig.from_dict(
+                {
+                    "workspace": {},
+                    "packages": {"enable": {"DEFAULT": "bad_def", "nvim": "typo", "zsh": [True]}},
+                },
+                drift_root=ws.drift_root,
+            )
+        err_ws = str(cm_ws_bool.exception)
+        self.assertIn("DEFAULT", err_ws)
+        self.assertIn("nvim", err_ws)
+        self.assertIn("zsh", err_ws)
+
+        # 4. Leading-dot candidate_template_names round-trips with matches_filename & strip_suffix
+        eng = RenderEngineConfig(name="envst", suffix="envst", render_command=("internal",))
+        for dot_target in (".bashrc", ".drift_ignore", ".new.toml"):
+            cands = eng.candidate_template_names(dot_target)
+            self.assertIn(f"{dot_target}.envst", cands)
+            for cand in cands:
+                self.assertTrue(eng.matches_filename(cand))
+                self.assertEqual(eng.strip_suffix(cand), dot_target)
+
+        # 5. resolve_hybrid_path unit checks (relative, absolute, partially anchored Windows rejection)
+        base = Path("/workspace/config").resolve()
+        self.assertEqual(resolve_hybrid_path(Path("sub/a.toml"), base), base / "sub/a.toml")
+        abs_target = Path("/etc/hosts").resolve()
+        self.assertEqual(resolve_hybrid_path(abs_target, base), abs_target)
+        for bad_win in (PureWindowsPath("/foo"), PureWindowsPath("\\bar"), PureWindowsPath("C:rel")):
+            with self.assertRaises(ValueError) as cm_hyb:
+                resolve_hybrid_path(bad_win, PureWindowsPath("C:\\ws"), field_desc="test_field", error_cls=ValueError)  # type: ignore[arg-type]
+            self.assertIn("test_field", str(cm_hyb.exception))
+
+    def test_q1a_to_q5a_config_utils_dependencies_fcd_and_hook_flags(self) -> None:
+        """Regression suite for Q1A-Q5A:
+        - Q1A: capture_config_error & partition_config_outcomes
+        - Q2A: PackageDependencies.package_name, validate() self-dep/duplicate checks, with_package_name(),
+               and PackageSectionConfig parent-child alignment
+        - Q3A: check_bool_fields, check_field_types (bool rejected on int/float), check_duplicate_keys,
+               and check_is_confined_relative_path
+        - Q4A: resolve_options_hook_flags without force_live_run + AdoptOptions.get_hook_flags()
+        - Q5A: HookExecFlags.with_overrides preserving _explicit_fields, FCD non-string / '.' / '..' rejection,
+               and PackageConfig.from_dict rejecting non-Path source_files instead of silently filtering
+        """
+        import inspect
+        from pathlib import PureWindowsPath
+        from drift.hooks.lifecycle_hooks import HookExecFlags, resolve_options_hook_flags
+        from drift.models.adopt_models import AdoptOptions
+        from drift.utils.config_utils import (
+            capture_config_error,
+            check_bool_fields,
+            check_duplicate_keys,
+            check_field_types,
+            partition_config_outcomes,
+        )
+        from drift.utils.path_utils import check_is_confined_relative_path
+
+        # 1. Q1A: capture_config_error & partition_config_outcomes
+        self.assertEqual(capture_config_error(lambda: 42), (42, None))
+
+        def _raise_cfg() -> int:
+            raise ConfigError("bad cfg")
+
+        self.assertEqual(capture_config_error(_raise_cfg), (None, "bad cfg"))
+        with self.assertRaises(ValueError):
+            capture_config_error(lambda: (_ for _ in ()).throw(ValueError("non-config")))
+
+        vals, errs = partition_config_outcomes([(10, None), (None, "e1"), (20, None), (None, "e2")])
+        self.assertEqual(vals, (10, 20))
+        self.assertEqual(errs, ("e1", "e2"))
+
+        # 2. Q3A: check_is_confined_relative_path & validation combinators
+        self.assertTrue(check_is_confined_relative_path(Path("."), allow_dot=True))
+        self.assertFalse(check_is_confined_relative_path(Path("."), allow_dot=False))
+        self.assertTrue(check_is_confined_relative_path(Path("sub/dir"), allow_dot=False))
+        self.assertTrue(check_is_confined_relative_path(Path("a/../b"), allow_dot=False))
+        self.assertFalse(check_is_confined_relative_path(Path(".."), allow_dot=True))
+        self.assertFalse(check_is_confined_relative_path(Path("a/../../b"), allow_dot=True))
+        self.assertFalse(check_is_confined_relative_path(PureWindowsPath("a\\..\\..\\b"), allow_dot=True))
+        self.assertFalse(check_is_confined_relative_path(Path("/abs").resolve(), allow_dot=True))
+        self.assertFalse(check_is_confined_relative_path(PureWindowsPath("C:rel"), allow_dot=True))
+
+        class _DummyObj:
+            flag_ok = True
+            flag_bad = 1
+            count = True  # bool must be rejected when expected is int or float!
+            ratio = False
+            opt_name = None
+
+        dummy = _DummyObj()
+        self.assertEqual(len(check_bool_fields(dummy, ("flag_ok", "flag_bad"), prefix="Dummy.")), 1)
+        num_errs = check_field_types(dummy, (("count", int), ("ratio", float)), prefix="Dummy.")
+        self.assertEqual(len(num_errs), 2)
+        self.assertEqual(check_field_types(dummy, (("opt_name", str),), allow_none=True), ())
+        self.assertEqual(
+            check_duplicate_keys(("a", "b", "a", "c", "b"), lambda s: s, lambda k: f"dup:{k}"),
+            ("dup:a", "dup:b"),
+        )
+
+        # 3. Q2A: PackageDependencies.validate(), with_package_name(), and PackageSectionConfig alignment
+        with self.assertRaises(ConfigError) as cm_dup_anon:
+            PackageDependencies(items=(PackageDependency("git"), PackageDependency("git", optional=True)))
+        self.assertIn("Duplicate dependency 'git'.", str(cm_dup_anon.exception))
+
+        with self.assertRaises(ConfigError) as cm_self_prog:
+            PackageDependencies(items=(PackageDependency("nvim"),), package_name="nvim")
+        self.assertIn("Package 'nvim' cannot depend on itself.", str(cm_self_prog.exception))
+
+        with self.assertRaises(ConfigError):
+            PackageDependencies.create([PackageDependency("nvim")], package_name="nvim")
+
+        anon_deps = PackageDependencies.create([PackageDependency("git")])
+        bound_deps = anon_deps.with_package_name("zsh")
+        self.assertEqual(bound_deps.package_name, "zsh")
+        self.assertIs(bound_deps.with_package_name("zsh"), bound_deps)
+        with self.assertRaises(ConfigError):
+            anon_deps.with_package_name("git")
+
+        # Raw PackageSectionConfig catches self-dep even if dependencies.package_name == "" and rejects mismatched owner
+        with self.assertRaises(ConfigError) as cm_sec_self:
+            PackageSectionConfig(name="git", dependencies=anon_deps)
+        self.assertIn("Package 'git' cannot depend on itself.", str(cm_sec_self.exception))
+
+        with self.assertRaises(ConfigError) as cm_sec_owner:
+            PackageSectionConfig(name="tmux", dependencies=bound_deps)
+        self.assertIn("dependencies.package_name 'zsh' must match package name 'tmux'", str(cm_sec_owner.exception))
+
+        # 4. Q4A + Q5A (#1): resolve_options_hook_flags signature & HookExecFlags.with_overrides
+        self.assertNotIn("force_live_run", inspect.signature(resolve_options_hook_flags).parameters)
+
+        explicit_dry = HookExecFlags(dry_run=True)
+        self.assertTrue(AdoptOptions(dry_run=False, with_render=False, flags=explicit_dry).get_hook_flags().dry_run)
+        self.assertFalse(AdoptOptions(dry_run=True, with_render=True, flags=explicit_dry).get_hook_flags().dry_run)
+
+        custom_settings = SettingsConfig(
+            hook_inject_non_interactive_envs=False,
+            hook_output_encoding="ascii",
+        )
+        f_init = HookExecFlags(no_hooks=True)
+        f_rebound = f_init.with_overrides(dry_run=True)
+        self.assertIs(f_rebound.with_overrides(dry_run=True), f_rebound)
+        self.assertEqual(set(f_rebound.explicit_dict().keys()), {"no_hooks", "dry_run"})
+        f_resolved = HookExecFlags.resolve(f_rebound, settings=custom_settings)
+        self.assertFalse(f_resolved.inject_non_interactive_envs)
+        self.assertEqual(f_resolved.output_encoding, "ascii")
+        with self.assertRaises(TypeError):
+            f_init.with_overrides(nonexistent_flag=True)
+
+        # 5. Q5A (#3): FCD non-string / '.' / '..' rejection & PackageConfig.from_dict strict source_files
+        ws = WorkspaceConfig(Path("/tmp").resolve())
+        with self.assertRaises(ConfigError) as cm_fcd_types:
+            PackageSectionConfig.from_dict(
+                {"fully_controlled_dirs": [123, "   "]},
+                package_name="pkg_a",
+                workspace_config=ws,
+            )
+        self.assertIn("fully_controlled_dirs[0]", str(cm_fcd_types.exception))
+        self.assertIn("fully_controlled_dirs[1]", str(cm_fcd_types.exception))
+
+        for bad_fcd in (Path("."), Path(".."), Path("themes/../../escape")):
+            with self.assertRaises(ConfigError):
+                PackageSectionConfig(name="pkg_a", fully_controlled_dirs=(bad_fcd,))
+
+        # Plural 'fully_controlled_dirs' strictly requires a list (scalar strings rejected)
+        with self.assertRaises(ConfigError):
+            PackageSectionConfig.from_dict(
+                {"fully_controlled_dirs": "themes"},
+                package_name="pkg_a",
+                workspace_config=ws,
+            )
+
+        # RenderEngineConfig / RenderEngineOverride.from_dict aggregate unknown-key and field errors
+        for engine_cls in (RenderEngineConfig, RenderEngineOverride):
+            with self.assertRaises(ConfigError) as cm_eng:
+                engine_cls.from_dict(
+                    "jinja",
+                    {"unknown_opt": 1, "input_file": 123, "render_command": 456},
+                    base_dir=ws.drift_root,
+                )
+            eng_err = str(cm_eng.exception)
+            self.assertIn("Unknown option under render.jinja", eng_err)
+            self.assertIn("input_file", eng_err)
+            self.assertIn("render_command", eng_err)
+
+        # P1-2: SecretsConfig.from_dict aggregates unknown-key and field errors in one pass
+        from drift.config.secrets_config import SecretsConfig
+        with self.assertRaises(ConfigError) as cm_sec:
+            SecretsConfig.from_dict(
+                {"unknown_sec_opt": 1, "decrypt_command": 123, "secrets_file": 456},
+            )
+        sec_err = str(cm_sec.exception)
+        self.assertIn("Unknown option under [secrets]", sec_err)
+        self.assertIn("decrypt_command", sec_err)
+        self.assertIn("secrets_file", sec_err)
+
+        with self.assertRaises(ConfigError):
+            PackageConfig.from_dict(
+                {"package": {}},
+                package_name="pkg_a",
+                workspace_config=ws,
+                source_files=[None],  # type: ignore[list-item]
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

@@ -128,7 +128,9 @@ class WorkspaceEnableEdit:
 
 def _get_enable_table(data: Mapping[str, Any]) -> Any:
     packages = data.get("packages")
-    return branch(isinstance(packages, dict), lambda: packages.get("enable"), lambda: None)
+    if isinstance(packages, dict):
+        return packages.get("enable")
+    return None
 
 
 def build_expected_enable_dict(before: Mapping[str, Any], updates: Mapping[str, bool]) -> dict:

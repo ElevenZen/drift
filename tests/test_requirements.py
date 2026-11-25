@@ -33,49 +33,43 @@ class TestPackageRequirements(unittest.TestCase):
         self.assertIsNone(reason)
 
     def test_os_requirement_matching(self) -> None:
-        req = PackageRequirements(os=["linux", "darwin"])
-        with patch.dict(os.environ, {"drift_os": "linux"}):
-            is_met, reason = req.check_requirements()
-            self.assertTrue(is_met)
-            self.assertIsNone(reason)
+        req = PackageRequirements(os=("linux", "darwin"))
+        is_met, reason = req.check_requirements(facts={"drift_os": "linux"})
+        self.assertTrue(is_met)
+        self.assertIsNone(reason)
 
-        with patch.dict(os.environ, {"drift_os": "windows"}):
-            is_met, reason = req.check_requirements()
-            self.assertFalse(is_met)
-            self.assertIsNotNone(reason)
-            assert reason is not None
-            self.assertIn("Host OS 'windows' not in required list", reason)
+        is_met, reason = req.check_requirements(facts={"drift_os": "windows"})
+        self.assertFalse(is_met)
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertIn("Host OS 'windows' not in required list", reason)
 
     def test_arch_requirement_matching(self) -> None:
-        req = PackageRequirements(arch=["x86_64", "aarch64"])
-        with patch.dict(os.environ, {"drift_arch": "x86_64"}):
-            is_met, reason = req.check_requirements()
-            self.assertTrue(is_met)
-            self.assertIsNone(reason)
+        req = PackageRequirements(arch=("x86_64", "aarch64"))
+        is_met, reason = req.check_requirements(facts={"drift_arch": "x86_64"})
+        self.assertTrue(is_met)
+        self.assertIsNone(reason)
 
-        with patch.dict(os.environ, {"drift_arch": "armv7l"}):
-            is_met, reason = req.check_requirements()
-            self.assertFalse(is_met)
-            self.assertIsNotNone(reason)
-            assert reason is not None
-            self.assertIn("Host architecture 'armv7l' not in required list", reason)
+        is_met, reason = req.check_requirements(facts={"drift_arch": "armv7l"})
+        self.assertFalse(is_met)
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertIn("Host architecture 'armv7l' not in required list", reason)
 
     def test_distro_requirement_matching(self) -> None:
-        req = PackageRequirements(distro=["arch", "ubuntu"])
-        with patch.dict(os.environ, {"drift_distro": "arch"}):
-            is_met, reason = req.check_requirements()
-            self.assertTrue(is_met)
-            self.assertIsNone(reason)
+        req = PackageRequirements(distro=("arch", "ubuntu"))
+        is_met, reason = req.check_requirements(facts={"drift_distro": "arch"})
+        self.assertTrue(is_met)
+        self.assertIsNone(reason)
 
-        with patch.dict(os.environ, {"drift_distro": "fedora"}):
-            is_met, reason = req.check_requirements()
-            self.assertFalse(is_met)
-            self.assertIsNotNone(reason)
-            assert reason is not None
-            self.assertIn("Linux distribution 'fedora' not in required list", reason)
+        is_met, reason = req.check_requirements(facts={"drift_distro": "fedora"})
+        self.assertFalse(is_met)
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertIn("Linux distribution 'fedora' not in required list", reason)
 
-    def test_binaries_requirement_matching(self) -> None:
-        req = PackageRequirements(binaries=["git", "nonexistent_binary_xyz_123"])
+    def test_binary_requirement_matching(self) -> None:
+        req = PackageRequirements(binary=("git", "nonexistent_binary_xyz_123"))
         with patch("shutil.which", side_effect=lambda b: "/usr/bin/" + b if b == "git" else None):
             is_met, reason = req.check_requirements()
             self.assertFalse(is_met)
@@ -89,7 +83,7 @@ class TestPackageRequirements(unittest.TestCase):
             self.assertIsNone(reason)
 
     def test_env_requirement_matching(self) -> None:
-        req = PackageRequirements(env=["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"])
+        req = PackageRequirements(env=("WAYLAND_DISPLAY", "XDG_RUNTIME_DIR"))
         with patch.dict(os.environ, {"WAYLAND_DISPLAY": "wayland-0", "XDG_RUNTIME_DIR": "/run/user/1000"}):
             is_met, reason = req.check_requirements()
             self.assertTrue(is_met)
@@ -109,10 +103,14 @@ class TestPackageRequirements(unittest.TestCase):
         self.assertTrue(match_ip_address("192.168.1.1", "192.168.1.1"))
         self.assertFalse(match_ip_address("192.168.1.1", "192.168.1.2"))
 
-        # Wildcard match
+        # Wildcard match (including middle/suffix glob and IPv6 case-insensitivity)
         self.assertTrue(match_ip_address("10.0.*", "10.0.1.5"))
         self.assertTrue(match_ip_address("192.168.*", "192.168.100.1"))
         self.assertFalse(match_ip_address("10.0.*", "10.1.0.5"))
+        self.assertTrue(match_ip_address("192.*.1.10", "192.168.1.10"))
+        self.assertFalse(match_ip_address("192.*.1.10", "192.168.2.9"))
+        self.assertTrue(match_ip_address("2001:DB8:*", "2001:db8:abcd::1"))
+        self.assertTrue(match_ip_address("2001:DB8::1", "2001:db8:0:0:0:0:0:1"))
 
         # CIDR match
         self.assertTrue(match_ip_address("192.168.1.0/24", "192.168.1.254"))
@@ -186,77 +184,130 @@ class TestPackageRequirements(unittest.TestCase):
         self.assertEqual(envs["drift_ip_addresses"], "192.168.1.100;10.0.0.5")
 
     def test_ip_exact_requirement_matching(self) -> None:
-        req = PackageRequirements(ip=["192.168.1.50"])
-        with patch.dict(os.environ, {"drift_ip_addresses": "192.168.1.50;10.0.0.1"}):
-            is_met, reason = req.check_requirements()
-            self.assertTrue(is_met)
-            self.assertIsNone(reason)
+        req = PackageRequirements(ip=("192.168.1.50",))
+        is_met, reason = req.check_requirements(facts={"drift_ip_addresses": "192.168.1.50;10.0.0.1"})
+        self.assertTrue(is_met)
+        self.assertIsNone(reason)
 
-        with patch.dict(os.environ, {"drift_ip_addresses": "172.16.0.1;10.0.0.1"}):
-            is_met, reason = req.check_requirements()
-            self.assertFalse(is_met)
-            self.assertIsNotNone(reason)
-            assert reason is not None
-            self.assertIn("Host IP addresses", reason)
-            self.assertIn("192.168.1.50", reason)
+        is_met, reason = req.check_requirements(facts={"drift_ip_addresses": "172.16.0.1;10.0.0.1"})
+        self.assertFalse(is_met)
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertIn("Host IP addresses", reason)
+        self.assertIn("192.168.1.50", reason)
 
     def test_ip_cidr_subnet_requirement_matching(self) -> None:
-        req = PackageRequirements(ip=["192.168.1.0/24", "10.0.0.0/8"])
-        with patch.dict(os.environ, {"drift_ip_addresses": "192.168.1.150"}):
-            is_met, reason = req.check_requirements()
-            self.assertTrue(is_met)
-            self.assertIsNone(reason)
+        req = PackageRequirements(ip=("192.168.1.0/24", "10.0.0.0/8"))
+        is_met, reason = req.check_requirements(facts={"drift_ip_addresses": "192.168.1.150"})
+        self.assertTrue(is_met)
+        self.assertIsNone(reason)
 
-        with patch.dict(os.environ, {"drift_ip_addresses": "10.50.1.20"}):
-            is_met, reason = req.check_requirements()
-            self.assertTrue(is_met)
-            self.assertIsNone(reason)
+        is_met, reason = req.check_requirements(facts={"drift_ip_addresses": "10.50.1.20"})
+        self.assertTrue(is_met)
+        self.assertIsNone(reason)
 
-        with patch.dict(os.environ, {"drift_ip_addresses": "172.16.0.1"}):
-            is_met, reason = req.check_requirements()
-            self.assertFalse(is_met)
-            self.assertIsNotNone(reason)
-            assert reason is not None
-            self.assertIn("192.168.1.0/24", reason)
+        is_met, reason = req.check_requirements(facts={"drift_ip_addresses": "172.16.0.1"})
+        self.assertFalse(is_met)
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertIn("192.168.1.0/24", reason)
 
     def test_ip_wildcard_requirement_matching(self) -> None:
-        req = PackageRequirements(ip=["192.168.*"])
-        with patch.dict(os.environ, {"drift_ip_addresses": "192.168.5.12"}):
-            is_met, reason = req.check_requirements()
-            self.assertTrue(is_met)
-            self.assertIsNone(reason)
+        req = PackageRequirements(ip=("192.168.*",))
+        is_met, reason = req.check_requirements(facts={"drift_ip_addresses": "192.168.5.12"})
+        self.assertTrue(is_met)
+        self.assertIsNone(reason)
 
-        with patch.dict(os.environ, {"drift_ip_addresses": "10.0.0.1"}):
-            is_met, reason = req.check_requirements()
-            self.assertFalse(is_met)
+        is_met, reason = req.check_requirements(facts={"drift_ip_addresses": "10.0.0.1"})
+        self.assertFalse(is_met)
 
-    def test_from_dict_parsing(self) -> None:
+    def test_from_dict_parsing_and_canonical_keys(self) -> None:
         data = {
             "os": ["linux"],
             "arch": "x86_64",
             "distro": ["arch", "ubuntu"],
-            "binaries": ["sway", "waybar"],
+            "binary": ["sway", "waybar"],
             "env": ["WAYLAND_DISPLAY"],
-            "ip": ["192.168.1.0/24", "10.0.0.*"]
+            "ip": ["192.168.1.0/24", "10.0.0.*"],
         }
         req = PackageRequirements.from_dict(data, package_name="sway")
-        self.assertEqual(req.os, ["linux"])
-        self.assertEqual(req.arch, ["x86_64"])
-        self.assertEqual(req.distro, ["arch", "ubuntu"])
-        self.assertEqual(req.binaries, ["sway", "waybar"])
-        self.assertEqual(req.env, ["WAYLAND_DISPLAY"])
-        self.assertEqual(req.ip, ["192.168.1.0/24", "10.0.0.*"])
+        self.assertEqual(req.os, ("linux",))
+        self.assertEqual(req.arch, ("x86_64",))
+        self.assertEqual(req.distro, ("arch", "ubuntu"))
+        self.assertEqual(req.binary, ("sway", "waybar"))
+        self.assertEqual(req.env, ("WAYLAND_DISPLAY",))
+        self.assertEqual(req.ip, ("192.168.1.0/24", "10.0.0.*"))
+        self.assertEqual(PackageRequirements.from_dict({"binary": "git"}).binary, ("git",))
+        self.assertEqual(PackageRequirements.from_dict({"os": []}).os, ())
 
-        # Test aliases: ips and ip_addresses
-        req_alias1 = PackageRequirements.from_dict({"ips": "192.168.1.1"})
-        self.assertEqual(req_alias1.ip, ["192.168.1.1"])
+        # Removed aliases raise ConfigError with 'Did you mean' hints
+        for bad_key, expected_hint in (
+            ("ips", "Did you mean 'ip'?"),
+            ("ip_addresses", "Did you mean 'ip'?"),
+            ("binaries", "Did you mean 'binary'?"),
+        ):
+            with self.assertRaises(ConfigError) as cm_alias:
+                PackageRequirements.from_dict({bad_key: ["val"]}, package_name="sway")
+            self.assertIn(expected_hint, str(cm_alias.exception))
 
-        req_alias2 = PackageRequirements.from_dict({"ip_addresses": ["10.0.0.1"]})
-        self.assertEqual(req_alias2.ip, ["10.0.0.1"])
+        # Empty strings in scalar or list are rejected (fail-closed)
+        for bad_empty in ({"os": ""}, {"os": "   "}, {"os": [""]}, {"binary": ["git", ""]}):
+            with self.assertRaises(ConfigError):
+                PackageRequirements.from_dict(bad_empty, package_name="sway")
+
+        # create() strips whitespace and rejects bare strings/bytes; validate() rejects untrimmed strings
+        created = PackageRequirements.create(os=[" linux "], binary=(" git ",))
+        self.assertEqual(created.os, ("linux",))
+        self.assertEqual(created.binary, ("git",))
+        with self.assertRaises(ConfigError) as cm_bare:
+            PackageRequirements.create(os="linux", binary=b"git")  # type: ignore[arg-type]
+        self.assertIn("'os' in PackageRequirements.create()", str(cm_bare.exception))
+        self.assertIn("'binary' in PackageRequirements.create()", str(cm_bare.exception))
+        with self.assertRaises(ConfigError):
+            PackageRequirements(os=(" linux ",))
 
     def test_from_dict_validation_unknown_keys(self) -> None:
         with self.assertRaises(ConfigError):
             PackageRequirements.from_dict({"unknown_key": "val"}, package_name="test")
+
+    def test_validate_multi_error_aggregation_and_docstring(self) -> None:
+        """Verifies PackageRequirements.validate aggregates all field errors functionally and documents its invariants."""
+        self.assertIsNotNone(PackageRequirements.validate.__doc__)
+        assert PackageRequirements.validate.__doc__ is not None
+        self.assertIn("REQUIREMENT_FIELDS", PackageRequirements.validate.__doc__)
+        self.assertIn("tuple", PackageRequirements.validate.__doc__)
+
+        with self.assertRaises(ConfigError) as cm:
+            PackageRequirements(
+                os=["linux"],  # type: ignore[arg-type]
+                arch="x86_64",  # type: ignore[arg-type]
+                binary=("git", "", 123),  # type: ignore[arg-type]
+            )
+        err_msg = str(cm.exception)
+        self.assertIn("'os' under requirements must be a sequence of non-empty strings.", err_msg)
+        self.assertIn("'arch' under requirements must be a sequence of non-empty strings.", err_msg)
+        self.assertIn("'binary' under requirements must be a sequence of non-empty strings.", err_msg)
+
+    def test_binary_requirement_explicit_empty_env_and_windows_case_insensitive_path(self) -> None:
+        """Regression test (P0-3): explicit env={} must not fall back to host os.environ['PATH']; Windows looks up Path case-insensitively."""
+        from unittest.mock import patch
+        from drift.utils.env_utils import get_env_path_value
+
+        # 1. Explicit empty env={} must never fall back to host PATH for a standard binary like python3/sh
+        req = PackageRequirements(binary=("python3",))
+        is_met, reason = req.check_requirements(facts={}, env={})
+        self.assertFalse(is_met)
+        self.assertIsNotNone(reason)
+        assert reason is not None
+        self.assertIn("python3", reason)
+
+        # 2. Windows case-insensitive PATH lookup via get_env_path_value
+        with patch("drift.utils.env_utils.sys.platform", "win32"):
+            self.assertEqual(get_env_path_value({"Path": "C:\\Tools;C:\\Bin"}), "C:\\Tools;C:\\Bin")
+            self.assertEqual(get_env_path_value({}), "")
+        with patch("drift.utils.env_utils.sys.platform", "linux"):
+            self.assertEqual(get_env_path_value({"Path": "/ignored"}), "")
+            self.assertEqual(get_env_path_value({"PATH": "/usr/bin"}), "/usr/bin")
 
 
 class TestPackageProbeAndRenderPipeline(unittest.TestCase):
@@ -543,9 +594,9 @@ class TestPackageProbeAndRenderPipeline(unittest.TestCase):
     def test_render_package_templated_probe_hook(self) -> None:
         from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
 
-        self.workspace_config.render_engine_configs = RenderEngineRegistry({
-            "envst": RenderEngineConfig(name="envst", suffix="envst", render_command=["internal"])
-        })
+        self.workspace_config.render_engine_configs = RenderEngineRegistry([
+            RenderEngineConfig(name="envst", suffix="envst", render_command=("internal",))
+        ])
 
         pkg_dir = self.drift_root / "src" / "templated_probe_pkg"
         pkg_dir.mkdir(parents=True)
@@ -614,6 +665,164 @@ fi
             res = render_package(self.workspace_config, pkg_dir)
             self.assertEqual(res.status, "SUCCESS")
             self.assertTrue((self.drift_root / "render" / "lan_pkg" / "lan_app.conf").exists())
+
+    def test_package_requirements_from_dict_aggregates_multiple_type_errors(self) -> None:
+        """Verifies PackageRequirements.from_dict collects all simultaneous field errors into one ConfigError."""
+        from drift.config.package_requirements import PackageRequirements
+        from drift.core.exceptions import ConfigError
+
+        with self.assertRaises(ConfigError) as cm:
+            PackageRequirements.from_dict(
+                {"os": 123, "arch": True, "ip": 456},
+                package_name="bad_reqs_pkg",
+            )
+        err_msg = str(cm.exception)
+        self.assertIn("'os' under requirements", err_msg)
+        self.assertIn("'arch' under requirements", err_msg)
+        self.assertIn("'ip' under requirements", err_msg)
+
+    def test_58a_host_startup_isolation_and_skipped_deploy_stage_plan_contract(self) -> None:
+        """Verifies 58A (pure host facts & startup env without package [env] self-satisfaction)
+        and full downstream SKIPPED handling across render, stage, deploy, and plan.
+        """
+        from drift.core.exceptions import MissingDependencyError
+        from drift.primitives.deploy_repo import execute_deploy_pipeline
+        from drift.primitives.plan_repo import preview_deploy
+        from drift.primitives.stage_repo import prepare_stage_packages
+        from drift.utils.git_utils import configure_repo_git_user, git_init_repo
+
+        for repo_name in ("render", "install"):
+            repo_dir = self.drift_root / repo_name
+            git_init_repo(repo_dir, repo_name)
+            configure_repo_git_user(repo_dir, "Test User", "test@example.com")
+
+        ws_cfg = WorkspaceConfig(
+            drift_root=self.drift_root,
+            packages_enable_default=True,
+        )
+        host_os = get_cached_system_facts()["drift_os"]
+        other_os = "darwin" if host_os != "darwin" else "linux"
+        target_dir = self.drift_root.parent / f"{self.drift_root.name}_host_target"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            # 1. 58A: [env.default]/[env.fallback]/[env.override] cannot spoof drift_os or self-satisfy requirements.env
+            self_sat_dir = self.drift_root / "src" / "self_sat_pkg"
+            self_sat_dir.mkdir(parents=True)
+            (self_sat_dir / "drift_package.toml").write_text(
+                f"""
+[package]
+install_method = "copy"
+target_directory = "{target_dir.as_posix()}"
+
+[package.requirements]
+os = ["{host_os}"]
+env = ["UNSET_HOST_STARTUP_VAR_58A"]
+
+[env.override]
+drift_os = "{other_os}"
+UNSET_HOST_STARTUP_VAR_58A = "injected_by_package_env"
+""",
+                encoding="utf-8",
+            )
+            (self_sat_dir / "payload.txt").write_text("hello", encoding="utf-8")
+
+            # Standalone evaluate_requirements works without outer package_envs() and rejects unset startup var
+            standalone_cfg = PackageConfig.from_source_dir(self_sat_dir, ws_cfg, dry_run=True)
+            is_ok, skip_msg = standalone_cfg.evaluate_requirements()
+            self.assertFalse(is_ok)
+            assert skip_msg is not None
+            self.assertIn("UNSET_HOST_STARTUP_VAR_58A", skip_msg)
+
+            # Cold render_package returns SKIPPED and leaves NO newly created render/<pkg>/ stub behind
+            res_cold_skip = render_package(ws_cfg, self_sat_dir)
+            self.assertEqual(res_cold_skip.status, "SKIPPED")
+            self.assertFalse((self.drift_root / "render" / "self_sat_pkg").exists())
+
+            # Remove self_sat_pkg before multi-package deploy/plan tests
+            shutil.rmtree(self_sat_dir)
+
+            # 2. Deploy & Stage & Plan with SKIPPED package + optional vs required dependent packages
+            skip_pkg = self.drift_root / "src" / "skip_pkg"
+            skip_pkg.mkdir(parents=True)
+            (skip_pkg / "drift_package.toml").write_text(
+                f"""
+[package]
+install_method = "copy"
+target_directory = "{target_dir.as_posix()}"
+
+[package.requirements]
+os = ["{other_os}"]
+
+[hooks]
+post_install = "nonexistent_host_binary_for_other_os_xyz --reload"
+""",
+                encoding="utf-8",
+            )
+            (skip_pkg / "skip_only.conf").write_text("skip", encoding="utf-8")
+
+            # Deploying ONLY a skipped package completes cleanly without staging, installing, or HookMissingError
+            deploy_only_skip = execute_deploy_pipeline(ws_cfg, packages_to_deploy=["skip_pkg"])
+            self.assertEqual(deploy_only_skip.deployed_packages, [])
+            self.assertFalse((self.drift_root / "install" / "skip_pkg").exists())
+            self.assertFalse((target_dir / "skip_only.conf").exists())
+
+            # Package with OPTIONAL dependency on skip_pkg deploys cleanly while skip_pkg stays skipped
+            opt_dep = self.drift_root / "src" / "opt_dep_pkg"
+            opt_dep.mkdir(parents=True)
+            (opt_dep / "drift_package.toml").write_text(
+                f"""
+[package]
+install_method = "copy"
+target_directory = "{target_dir.as_posix()}"
+dependencies = [{{ name = "skip_pkg", optional = true }}]
+""",
+                encoding="utf-8",
+            )
+            (opt_dep / "opt.conf").write_text("opt_ok", encoding="utf-8")
+
+            deploy_opt = execute_deploy_pipeline(ws_cfg)
+            self.assertEqual([p.package for p in deploy_opt.deployed_packages], ["opt_dep_pkg"])
+            self.assertTrue((target_dir / "opt.conf").is_file())
+            self.assertFalse((self.drift_root / "install" / "skip_pkg").exists())
+
+            # Even if a pre-existing render/skip_pkg/.drift/drift_package.toml exists (e.g. shared Git render/ repo),
+            # standalone prepare_stage_packages excludes it because its declarative requirements are unmet
+            preexisting_render_skip = self.drift_root / "render" / "skip_pkg" / DRIFT_INTERNAL_DIR_NAME
+            preexisting_render_skip.mkdir(parents=True, exist_ok=True)
+            (preexisting_render_skip / "drift_package.toml").write_text(
+                f'[package]\nname = "skip_pkg"\ninstall_method = "copy"\ntarget_directory = "{target_dir.as_posix()}"\n'
+                f'[package.requirements]\nos = ["{other_os}"]\n',
+                encoding="utf-8",
+            )
+            stage_plan = prepare_stage_packages(ws_cfg)
+            self.assertNotIn("skip_pkg", stage_plan.pkg_metadata)
+            shutil.rmtree(self.drift_root / "render" / "skip_pkg")
+
+            # Package with REQUIRED (optional = false) dependency on skipped uninstalled skip_pkg fails fast
+            # in BOTH drift plan (preview_deploy) and drift deploy (execute_deploy_pipeline)
+            req_dep = self.drift_root / "src" / "req_dep_pkg"
+            req_dep.mkdir(parents=True)
+            (req_dep / "drift_package.toml").write_text(
+                f"""
+[package]
+install_method = "copy"
+target_directory = "{target_dir.as_posix()}"
+dependencies = ["skip_pkg"]
+""",
+                encoding="utf-8",
+            )
+            (req_dep / "req.conf").write_text("req_fail", encoding="utf-8")
+
+            preview = preview_deploy(ws_cfg)
+            self.assertEqual(preview.status, "FAILED")
+            self.assertTrue(any(isinstance(err, MissingDependencyError) for err in preview.global_errors))
+
+            with self.assertRaises(RuntimeError) as cm_dep:
+                execute_deploy_pipeline(ws_cfg)
+            self.assertIsInstance(cm_dep.exception.__cause__, MissingDependencyError)
+            self.assertFalse((target_dir / "req.conf").exists())
+        finally:
+            shutil.rmtree(target_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

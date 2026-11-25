@@ -4,7 +4,12 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 2: High-Level Stage Discovery & Pipeline Loaders
+Layer 2: High-Level Stage Discovery, Readiness Guards & Pipeline Loaders
+    - find_source_package_config_files(): Resolves source drift_package[.local].toml or template paths
+    - check_has_source_package_config(): Checks if src/<pkg>/ contains a package config or template
+    - check_has_compiled_package_config(): Checks if render/<pkg>/ or install/<pkg>/ contains .drift/drift_package.toml
+    - assert_package_tier_has_config(): Asserts tier directory and package config existence for SOURCE/RENDER/INSTALL
+    - compile_package_config_from_source_dir(): Phase 1 DAG compiler returning (PackageConfig, DigestionResult)
     - load_package_config_from_source_dir(): Full 6-stage loading pipeline for src/<pkg>/
     - load_package_config_from_render_dir(): Render sandbox loader for render/<pkg>/
     - load_package_config_for_install(): Install state loader for install/<pkg>/
@@ -15,14 +20,16 @@ Layer 1: Low-Level TOML & Variable Interpolation Helpers
 ===============================================================================
 """
 
+from contextlib import nullcontext
 import logging
+import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import (
     Any,
     Dict,
     List,
-    Optional,
     Tuple,
     TYPE_CHECKING,
 )
@@ -33,21 +40,29 @@ from ..core.constants import (
     DRIFT_INTERNAL_DIR_NAME,
     DRIFT_INTERNAL_RENDER_DIR_NAME,
     DRIFT_INTERNAL_PACKAGE_INPUT_DIR_NAME,
+    PackageTier,
 )
 from ..core.exceptions import ConfigError
 from ..utils.env_utils import (
-    EnvConfig,
     EnvResolve,
     interpolate_config_dict,
     parse_env_dict,
     resolve_env_configs,
 )
-from ..utils.toml_utils import merge_toml, parse_toml
+from ..utils.func_utils import branch, star_filter
+from ..utils.toml_utils import parse_toml
 from .package_config import PackageConfig
 
 if TYPE_CHECKING:
+    from .render_engine_config import RenderEngineRegistry
     from .workspace_config import WorkspaceConfig
     from ..render.render_cache import RenderCache
+    from ..render.render_digester import DigestionResult
+
+CANDIDATE_SOURCE_PACKAGE_CONFIG_NAMES: Tuple[str, ...] = (
+    PACKAGE_CONFIG_FILE_NAME,
+    PACKAGE_CONFIG_LOCAL_FILE_NAME,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,26 +70,24 @@ logger = logging.getLogger(__name__)
 def resolve_and_interpolate_package_config(
     data: dict,
     package_name: str,
-    workspace_config: Optional["WorkspaceConfig"] = None,
+    workspace_config: "WorkspaceConfig",
 ) -> Tuple[Dict[str, Any], EnvResolve]:
     """Resolves environment variables and interpolates references across a package config dictionary.
 
     Args:
         data: Parsed TOML dictionary of the package configuration.
         package_name: Name of the package.
-        workspace_config: Optional workspace configuration for deriving directory facts and workspace envs.
+        workspace_config: Workspace configuration for deriving directory facts and workspace envs.
 
     Returns:
         A tuple of (stitched_config_dict, resolved_env_resolve).
     """
-    pkg_facts = (workspace_config.get_drift_package_facts(package_name)
-                 if workspace_config is not None
-                 else {"drift_package_name": package_name})
+    pkg_facts = workspace_config.get_drift_package_facts(package_name)
 
     env_config = parse_env_dict(data.get("env", {}), context_desc=f"package '{package_name}'")
     resolved_env = resolve_env_configs(
         env_config,
-        lower_layer=workspace_config.env_resolve.effective if workspace_config is not None else None,
+        lower_layer=workspace_config.env_resolve.effective,
         package_facts=pkg_facts,
     )
 
@@ -87,8 +100,8 @@ def resolve_and_interpolate_package_config(
 
     env_dict = resolved_env.current.to_env_dict()
     stitched_data = {
-        **{k: v for k, v in interpolated_data.items() if k != "env"},
-        **({"env": env_dict} if env_dict else {}),
+        **dict(star_filter(lambda k, _v: k != "env", interpolated_data.items())),
+        **branch(bool(env_dict), lambda: {"env": env_dict}, dict),
     }
     return stitched_data, resolved_env
 
@@ -96,111 +109,233 @@ def resolve_and_interpolate_package_config(
 def load_package_config_rendered(
     package_toml_path: Path,
     package_name: str,
-    package_dir: Path,
-    workspace_config: Optional["WorkspaceConfig"] = None,
+    workspace_config: "WorkspaceConfig",
+    tier: PackageTier = PackageTier.RENDER,
 ) -> PackageConfig:
     """Loads and parses a package configuration from drift_package.toml.
 
     Args:
         package_toml_path: Absolute path to the rendered drift_package.toml file.
         package_name: Required canonical name of the package.
-        package_dir: Required package root directory (e.g. render/<pkg> or install/<pkg>).
-        workspace_config: Optional active WorkspaceConfig providing workspace layout and environment for effective resolution.
+        workspace_config: Active WorkspaceConfig providing workspace layout and environment for effective resolution.
+        tier: Workspace tier from which the rendered configuration is loaded (RENDER or INSTALL).
     """
     if not package_toml_path.exists():
-        raise FileNotFoundError(f"Package configuration file not found: {package_toml_path}")
+        raise FileNotFoundError(f"Package configuration file not found: {package_toml_path.as_posix()}")
     content = package_toml_path.read_text(encoding="utf-8")
     data = parse_toml(content)
     try:
         config = PackageConfig.from_dict(
             data,
             package_name=package_name,
-            source_files=[package_toml_path],
-            base_dir=package_dir,
             workspace_config=workspace_config,
+            source_files=[package_toml_path],
+            tier=tier,
         )
     except ConfigError:
         raise
     except (TypeError, ValueError) as e:
-        raise ConfigError(f"Invalid package configuration for '{package_name}' in '{package_toml_path}': {e}") from e
+        raise ConfigError(
+            f"Invalid package configuration for '{package_name}' in '{package_toml_path.as_posix()}': {e}"
+        ) from e
     return config
 
 
-def load_package_config_from_source_dir(
+def find_source_package_config_files(
     package_dir: Path,
-    workspace_config: Optional["WorkspaceConfig"] = None,
-    dry_run: bool = False,
-    silent: bool = False,
-) -> PackageConfig:
-    """Loads, transforms, and validates the package configuration from its source directory."""
-    if workspace_config is not None:
-        return _load_package_config_with_workspace(package_dir, workspace_config, dry_run=dry_run, silent=silent)
-    return _load_package_config_static_fallback(package_dir)
+    engines: "RenderEngineRegistry",
+) -> Tuple[Path, ...]:
+    """Resolves all existing source package configuration files (static and templated base + local) in package_dir."""
+    return engines.find_source_paths_for_rendered_names(
+        package_dir,
+        CANDIDATE_SOURCE_PACKAGE_CONFIG_NAMES,
+    )
 
 
-def _load_package_config_with_workspace(
+def check_has_source_package_config(
+    workspace_config: "WorkspaceConfig",
+    package_dir: Path,
+) -> bool:
+    """Checks whether a source package directory contains drift_package.toml/local.toml or a template."""
+    return bool(find_source_package_config_files(package_dir, workspace_config.render_engine_configs))
+
+
+def compiled_package_config_path(pkg_tier_dir: Path) -> Path:
+    """Returns the canonical `.drift/drift_package.toml` path inside a `render/` or `install/` package directory."""
+    return pkg_tier_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME
+
+
+def check_has_compiled_package_config(pkg_tier_dir: Path) -> bool:
+    """Checks whether a render/ or install/ package directory contains a readable .drift/drift_package.toml."""
+    cfg_path = compiled_package_config_path(pkg_tier_dir)
+    return cfg_path.is_file() and os.access(cfg_path, os.R_OK)
+
+
+def assert_package_tier_has_config(
+    workspace_config: "WorkspaceConfig",
+    package_name: str,
+    tier: PackageTier,
+) -> None:
+    """Asserts that `package_name` has both a package directory and a package configuration file in `tier`.
+
+    Args:
+        workspace_config: Active workspace configuration providing tier base directories and render engines.
+        package_name: Canonical name of the target package.
+        tier: Target tier (`SOURCE`, `RENDER`, or `INSTALL`).
+
+    Raises:
+        ConfigError: If `tier` is not a `PackageTier` instance.
+        FileNotFoundError: If the tier directory or its package configuration file is missing.
+    """
+    if not isinstance(tier, PackageTier):
+        raise ConfigError(f"tier must be a PackageTier instance, got {type(tier).__name__}")
+    if tier == PackageTier.SOURCE:
+        src_pkg_dir = workspace_config.source_path / package_name
+        if not src_pkg_dir.is_dir():
+            raise FileNotFoundError(
+                f"Package '{package_name}' source directory not found: '{src_pkg_dir.as_posix()}'"
+            )
+        if not check_has_source_package_config(workspace_config, src_pkg_dir):
+            raise FileNotFoundError(
+                f"Package configuration file not found in [{', '.join(CANDIDATE_SOURCE_PACKAGE_CONFIG_NAMES)}] "
+                f"or their templates in '{src_pkg_dir.as_posix()}'."
+            )
+        return
+
+    if tier == PackageTier.RENDER:
+        render_pkg_dir = workspace_config.render_path / package_name
+        if not render_pkg_dir.is_dir() or not check_has_compiled_package_config(render_pkg_dir):
+            raise FileNotFoundError(
+                f"Package '{package_name}' is not rendered in the render sandbox. "
+                f"Compiled configuration not found under '{render_pkg_dir.as_posix()}'. "
+                f"Please run 'drift render {package_name}' first."
+            )
+        return
+
+    if tier == PackageTier.INSTALL:
+        install_pkg_dir = workspace_config.install_path / package_name
+        if not install_pkg_dir.is_dir() or not check_has_compiled_package_config(install_pkg_dir):
+            raise FileNotFoundError(
+                f"Package '{package_name}' is not installed in the state database. "
+                f"Compiled configuration not found under '{install_pkg_dir.as_posix()}'. "
+                f"Please run 'drift deploy {package_name}' or 'drift apply {package_name}' first."
+            )
+        return
+
+    raise ConfigError(f"Unsupported PackageTier: {tier!r}")
+
+
+def compile_package_config_from_source_dir(
     package_dir: Path,
     workspace_config: "WorkspaceConfig",
     dry_run: bool = False,
     silent: bool = False,
-) -> PackageConfig:
-    """Full Phase 1 Merkle DAG compilation pipeline for package configuration."""
+    no_cache: bool = False,
+) -> Tuple[PackageConfig, "DigestionResult"]:
+    """Compiles the Phase 1 package configuration DAG and returns (PackageConfig, DigestionResult).
+
+    When dry_run is True, pre-seeds an ephemeral directory with any existing .drift/ control-plane
+    baseline from render/<pkg>/ so cache hits and config diffs match canonical render/ without
+    writing to disk, rebasing all emitted FileAction paths back to canonical render/<pkg>/.
+    """
+    if workspace_config is None:
+        raise ConfigError(
+            f"workspace_config must be provided when loading package configuration from '{package_dir.as_posix()}'."
+        )
+    from ..core.file_action import format_action_line, is_mutating_action
     from ..render.render_cache import RenderCache
 
-    if dry_run:
-        with tempfile.TemporaryDirectory(prefix=f"{package_dir.name}_cfg_dry_") as tmp_dir:
-            temp_pkg_render_dir = Path(tmp_dir) / package_dir.name
-            return _execute_load_package_config_dag(
-                package_dir=package_dir,
-                workspace_config=workspace_config,
-                pkg_render_dir=temp_pkg_render_dir,
-                silent=silent,
-                # Use an isolated ephemeral cache to prevent leaking temporary sandbox paths
-                # and orphan entries into the persistent workspace_config.render_cache.
-                cache=RenderCache(),
-            )
-    return _execute_load_package_config_dag(
+    real_pkg_render_dir = workspace_config.render_path / package_dir.name
+    dry_run_ctx = branch(
+        dry_run,
+        lambda: tempfile.TemporaryDirectory(prefix=f"{package_dir.name}_cfg_dry_"),
+        nullcontext,
+    )
+    with dry_run_ctx as tmp_dir:
+        dag_render_dir = branch(
+            tmp_dir is not None,
+            lambda: Path(tmp_dir).resolve() / package_dir.name,  # type: ignore[arg-type]
+            lambda: real_pkg_render_dir,
+        )
+        if tmp_dir is not None:
+            real_internal_dir = real_pkg_render_dir / DRIFT_INTERNAL_DIR_NAME
+            if real_internal_dir.is_dir():
+                shutil.copytree(
+                    real_internal_dir,
+                    dag_render_dir / DRIFT_INTERNAL_DIR_NAME,
+                    symlinks=True,
+                )
+        dag_cache = branch(
+            tmp_dir is not None or no_cache,
+            RenderCache,
+            lambda: workspace_config.render_cache,
+        )
+        pkg_config, dig_res = _execute_load_package_config_dag(
+            package_dir=package_dir,
+            workspace_config=workspace_config,
+            pkg_render_dir=dag_render_dir,
+            render_cache=dag_cache,
+            silent=silent or (tmp_dir is not None),
+            no_cache=no_cache,
+        )
+        if tmp_dir is not None:
+            rebased_res = dig_res.rebase(dag_render_dir, real_pkg_render_dir)
+            if not silent:
+                tuple(map(
+                        lambda a: logger.info(format_action_line(a, drift_root=workspace_config.drift_root)),
+                        filter(is_mutating_action, rebased_res.actions),
+                    ))
+            return pkg_config, rebased_res
+        return pkg_config, dig_res
+
+
+def load_package_config_from_source_dir(
+    package_dir: Path,
+    workspace_config: "WorkspaceConfig",
+    dry_run: bool = False,
+    silent: bool = False,
+    no_cache: bool = False,
+) -> PackageConfig:
+    """Loads, transforms, and validates the package configuration from its source directory."""
+    pkg_config, _ = compile_package_config_from_source_dir(
         package_dir=package_dir,
         workspace_config=workspace_config,
-        pkg_render_dir=workspace_config.render_path / package_dir.name,
+        dry_run=dry_run,
         silent=silent,
+        no_cache=no_cache,
     )
+    return pkg_config
 
 
 def _execute_load_package_config_dag(
     package_dir: Path,
     workspace_config: "WorkspaceConfig",
     pkg_render_dir: Path,
+    render_cache: "RenderCache",
     silent: bool = False,
-    cache: Optional["RenderCache"] = None,
-) -> PackageConfig:
-    """Executes the Phase 1 Merkle DAG compilation pipeline into specified pkg_render_dir.
+    no_cache: bool = False,
+) -> Tuple[PackageConfig, "DigestionResult"]:
+    """Executes the Phase 1 Merkle DAG compilation pipeline into pkg_render_dir while binding PackageConfig to workspace_config.
 
     Args:
         package_dir: Path to the package source directory (e.g. src/<package>/).
-        workspace_config: Validated WorkspaceConfig instance.
-        pkg_render_dir: Target render directory where config artifacts are generated.
+        workspace_config: Validated WorkspaceConfig instance bound to the resulting PackageConfig.
+        pkg_render_dir: Destination package render directory for DAG digestion (canonical render/<pkg> or ephemeral dry-run dir).
+        render_cache: RenderCache used during DAG digestion.
         silent: If True, suppresses digestion progress messages.
-        cache: Optional explicit RenderCache instance. Defaults to workspace_config.render_cache
-            when None. Providing an isolated instance ensures temporary compilation scratchpaths
-            do not pollute the persistent workspace session cache.
+        no_cache: If True, forces re-digestion bypassing cached lockfile entries.
 
     Returns:
-        The parsed and validated PackageConfig instance.
+        Tuple of the parsed and validated PackageConfig instance and Phase 1 DigestionResult.
     """
     pkg_name = package_dir.name
-    candidate_rendered_names = [PACKAGE_CONFIG_FILE_NAME, PACKAGE_CONFIG_LOCAL_FILE_NAME]
-    candidate_source_files: List[Path] = []
-
-    engines = workspace_config.render_engine_configs
-    for cand_name in candidate_rendered_names:
-        file_match = engines.find_source_file_for_rendered_names(package_dir, [cand_name])
-        if file_match:
-            candidate_source_files.append(file_match.path)
+    candidate_source_files = list(
+        find_source_package_config_files(package_dir, workspace_config.render_engine_configs)
+    )
 
     if not candidate_source_files:
         raise FileNotFoundError(
-            f"Package configuration file not found in [{', '.join(candidate_rendered_names)}] "
+            f"Package configuration file not found in [{', '.join(CANDIDATE_SOURCE_PACKAGE_CONFIG_NAMES)}] "
             "or their templates."
         )
 
@@ -227,25 +362,22 @@ def _execute_load_package_config_dag(
         None,
         package_facts=pkg_facts,
     )
-    effective_cache = cache or workspace_config.render_cache
     env_node = JsonNode(env_res.impact.restricted_env())
     exp_ctx = ExpansionContext(
         package_name=pkg_name,
         enable_render=True,
         env_node=env_node,
         render_engines=workspace_config.render_engine_configs,
-        cache=effective_cache,
+        cache=render_cache,
         path_translation=translation_map,
         drift_root=workspace_config.drift_root,
         package_render_dir=pkg_render_dir,
         package_src_dir=package_dir,
     )
 
-    cand_nodes: List[Node] = []
-    for cand in candidate_source_files:
-        cand_nodes.append(UnknownPathNode(cand))
+    cand_nodes: List[Node] = list(map(UnknownPathNode, candidate_source_files))
 
-    dst_path = pkg_render_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME
+    dst_path = compiled_package_config_path(pkg_render_dir)
     cfg_node = PackageConfigNode(
         dst_path=dst_path,
         sources=cand_nodes,
@@ -263,81 +395,35 @@ def _execute_load_package_config_dag(
         package_render_dir=pkg_render_dir,
         lockfile=lockfile,
         bucket=RenderBucket.CONFIG,
-        cache=effective_cache,
+        cache=render_cache,
+        force=no_cache,
         silent=silent,
+        env_impact=env_res.impact,
     )
 
-    with env_res.impact.scope():
-        digest_render_dag(cfg_node, ctx)
+    digest_render_dag(cfg_node, ctx)
 
     assert cfg_node.package_config is not None, "PackageConfigNode failed to instantiate PackageConfig"
-    return cfg_node.package_config
-
-
-def _load_package_config_static_fallback(package_dir: Path) -> PackageConfig:
-    """Static file parsing fallback without workspace context (used in isolated unit tests)."""
-    pkg_name = package_dir.name
-    from ..hooks.package_config_hook import apply_package_hook
-
-    candidate_rendered_names = [PACKAGE_CONFIG_FILE_NAME, PACKAGE_CONFIG_LOCAL_FILE_NAME]
-    candidate_source_files: List[Path] = [
-        package_dir / cand_name for cand_name in candidate_rendered_names if (package_dir / cand_name).is_file()
-    ]
-
-    if not candidate_source_files:
-        raise FileNotFoundError(
-            f"Package configuration file not found in [{', '.join(candidate_rendered_names)}] "
-            "or their templates."
-        )
-
-    combined_dict: Dict[str, Any] = {}
-    source_files = list(candidate_source_files)
-    for cand in candidate_source_files:
-        combined_dict = merge_toml(combined_dict, parse_toml(cand.read_text(encoding="utf-8")))
-
-    combined_dict, hook_path = apply_package_hook(package_dir, combined_dict, None)
-    if hook_path:
-        source_files.append(hook_path)
-
-    stitched_dict, _ = resolve_and_interpolate_package_config(combined_dict, package_name=pkg_name, workspace_config=None)
-    return PackageConfig.from_dict(
-        stitched_dict,
-        package_name=pkg_name,
-        source_files=source_files,
-        base_dir=package_dir,
-        workspace_config=None,
-    )
+    return cfg_node.package_config, ctx.result
 
 
 def load_package_config_from_render_dir(
     package_dir: Path,
-    workspace_config: Optional["WorkspaceConfig"] = None,
+    workspace_config: "WorkspaceConfig",
 ) -> PackageConfig:
-    """Loads package configuration strictly from the render/ sandbox package directory.
-    The name of package_dir is treated as the package name.
-
-    Args:
-        package_dir: Path to the package directory inside render/ (e.g. render/<pkg>).
-        workspace_config: Optional active WorkspaceConfig for deriving stage paths and effective environment.
-    """
+    """Loads package configuration strictly from `<package_dir>/.drift/drift_package.toml` in `render/`."""
     pkg_name = package_dir.name
-    config_file = package_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME
-    if not config_file.exists():
-        legacy_file = package_dir / PACKAGE_CONFIG_FILE_NAME
-        if legacy_file.exists():
-            logger.warning(
-                f"⚠️ [DEPRECATION] Package '{pkg_name}' in render/ contains legacy root '{PACKAGE_CONFIG_FILE_NAME}'. "
-                f"Please run 'drift repair' to migrate metadata into '{DRIFT_INTERNAL_DIR_NAME}/'."
-            )
-            config_file = legacy_file
-        else:
-            raise RuntimeError(f"Failed to find {PACKAGE_CONFIG_FILE_NAME} in .drift/ for '{pkg_name}' in render sandbox")
+    config_file = compiled_package_config_path(package_dir)
+    if not config_file.is_file():
+        raise RuntimeError(
+            f"Failed to find {PACKAGE_CONFIG_FILE_NAME} in {DRIFT_INTERNAL_DIR_NAME}/ for '{pkg_name}' in render sandbox"
+        )
     try:
         return load_package_config_rendered(
             package_toml_path=config_file,
             package_name=pkg_name,
-            package_dir=package_dir,
             workspace_config=workspace_config,
+            tier=PackageTier.RENDER,
         )
     except Exception as e:
         raise RuntimeError(f"Failed to load package configuration for '{pkg_name}' from render sandbox: {e}")
@@ -345,38 +431,28 @@ def load_package_config_from_render_dir(
 
 def load_package_config_for_install(
     package_dir: Path,
-    workspace_config: Optional["WorkspaceConfig"] = None,
+    workspace_config: "WorkspaceConfig",
 ) -> PackageConfig:
-    """Loads package configuration strictly from the install/ base package directory.
-    The name of package_dir is treated as the package name.
-
-    Args:
-        package_dir: Path to the package directory inside install/ (e.g. install/<pkg>).
-        workspace_config: Optional active WorkspaceConfig for deriving stage paths and effective environment.
-    """
+    """Loads package configuration strictly from `<package_dir>/.drift/drift_package.toml` in `install/`."""
     pkg_name = package_dir.name
-    install_config_file = package_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME
-    if not install_config_file.exists():
-        legacy_file = package_dir / PACKAGE_CONFIG_FILE_NAME
-        if legacy_file.exists():
-            logger.warning(
-                f"⚠️ [DEPRECATION] Package '{pkg_name}' in install/ contains legacy root '{PACKAGE_CONFIG_FILE_NAME}'. "
-                f"Please run 'drift repair' to migrate metadata into '{DRIFT_INTERNAL_DIR_NAME}/'."
-            )
-            install_config_file = legacy_file
-        else:
-            raise FileNotFoundError(f"Missing required '{PACKAGE_CONFIG_FILE_NAME}' in .drift/ of install base for '{pkg_name}'.")
+    install_config_file = compiled_package_config_path(package_dir)
+    if not install_config_file.is_file():
+        raise FileNotFoundError(
+            f"Missing required '{PACKAGE_CONFIG_FILE_NAME}' in {DRIFT_INTERNAL_DIR_NAME}/ of install base for '{pkg_name}'."
+        )
     try:
         return load_package_config_rendered(
             package_toml_path=install_config_file,
             package_name=pkg_name,
-            package_dir=package_dir,
             workspace_config=workspace_config,
+            tier=PackageTier.INSTALL,
         )
     except Exception as e:
-        src_str = "the source directory"
-        if workspace_config is not None and (workspace_config.source_path / pkg_name).exists():
-            src_str = f"'{((workspace_config.workspace.source_directory) / pkg_name).as_posix()}/'"
+        src_str = branch(
+            (workspace_config.source_path / pkg_name).exists(),
+            lambda: f"'{(workspace_config.workspace.source_directory / pkg_name).as_posix()}/'",
+            lambda: "the source directory",
+        )
         raise RuntimeError(
             f"Failed to load package configuration for '{pkg_name}' from install base: {e}\n"
             f"👉 Hint: Update the package configuration in {src_str} and run 'drift deploy {pkg_name}' to refresh its staged configuration."

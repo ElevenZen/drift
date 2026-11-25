@@ -10,8 +10,11 @@ for tilde expansion). They operate on path representations only.
     as_posix(path) — Converts Path, PurePath, or str into a POSIX path string.
     as_windows(path) — Converts Path, PurePath, or str into a Windows backslash path string.
     expand_path(path_input) — Expands ~, $VAR, %VAR% in path strings.
+    check_has_path_separator(token) — True iff token contains '/' or '\\'.
     check_is_relative_path(path) — True iff path has no drive or root anchor (State 1).
     check_is_partially_anchored_path(path) — True iff path has an anchor but is not absolute (State 2 on Windows).
+    check_is_absolute_path(path) — True iff path is a real absolute path (State 3: root on POSIX, drive/UNC + root on Windows).
+    resolve_hybrid_path(path, base_dir, field_desc, error_cls) — Resolves a 3-state hybrid path against base_dir.
     is_relative_to(path, other) — Polyfill for Path.is_relative_to (Python <3.9).
     encode_dot_prefix(relative_path) — Converts 'dot-config' → '.config' in path segments.
     decode_dot_prefix(relative_path) — Converts '.config' → 'dot-config' in path segments.
@@ -27,7 +30,9 @@ import posixpath
 import sys
 import re
 from pathlib import Path, PurePath, PureWindowsPath
-from typing import Union, Optional
+from typing import Optional, Type, Union
+
+from .func_utils import branch
 
 
 COMMON_WINDOWS_PATH_ENVS = {
@@ -103,14 +108,52 @@ def expand_path(path_input: Union[str, Path]) -> Path:
     return Path(raw).expanduser()
 
 
-def check_is_relative_path(path: Path) -> bool:
+def check_has_path_separator(token: str) -> bool:
+    """Returns True if token contains a POSIX ('/') or Windows ('\\') path separator."""
+    return "/" in token or "\\" in token
+
+
+def check_is_relative_path(path: PurePath) -> bool:
     """Returns True if path is strictly relative (State 1: has neither drive nor root anchor)."""
     return not path.anchor
 
 
-def check_is_partially_anchored_path(path: Path) -> bool:
+def check_is_partially_anchored_path(path: PurePath) -> bool:
     """Returns True if path has a drive or root anchor without being a full absolute path (State 2 on Windows)."""
     return bool(path.anchor) and not path.is_absolute()
+
+
+def check_is_absolute_path(path: PurePath) -> bool:
+    """Returns True if path is a real absolute path (State 3: root on POSIX, drive/UNC + root on Windows)."""
+    return path.is_absolute()
+
+
+def check_is_confined_relative_path(path: PurePath, allow_dot: bool = True) -> bool:
+    """Returns True if `path` is strictly relative (State 1) and does not escape upward via `..`
+    (nor collapse to `.` when `allow_dot=False`).
+    """
+    if not check_is_relative_path(path):
+        return False
+    norm = posixpath.normpath(as_posix(path).replace("\\", "/"))
+    if norm == ".." or norm.startswith("../"):
+        return False
+    return allow_dot or norm not in ("", ".")
+
+
+def resolve_hybrid_path(
+    path: Path,
+    base_dir: Path,
+    field_desc: str = "path",
+    error_cls: Type[Exception] = ValueError,
+) -> Path:
+    """Resolves a 3-state hybrid path: returns path if strictly absolute, joins onto base_dir if relative,
+    or raises error_cls if partially anchored (State 2 on Windows).
+    """
+    if check_is_partially_anchored_path(path):
+        raise error_cls(
+            f"{field_desc} '{path.as_posix()}' must be a relative or valid absolute path."
+        )
+    return branch(check_is_absolute_path(path), lambda: path, lambda: base_dir / path)
 
 
 def is_relative_to(path: Path, other: Path) -> bool:
@@ -127,7 +170,9 @@ def encode_dot_prefix(relative_path: Path) -> Path:
 
     Does not translate 'dot-' or 'dot-.' segments (only segments with suffix after 'dot-').
     """
-    assert not relative_path.anchor, f"encode_dot_prefix expects a strictly relative path without anchor, got '{relative_path}'."
+    assert check_is_relative_path(relative_path), (
+        f"encode_dot_prefix expects a strictly relative path without anchor, got '{relative_path.as_posix()}'."
+    )
     translated_parts = ["." + p[4:]
                         if p.startswith("dot-") and p not in ("dot-", "dot-.") else p
                         for p in relative_path.parts]
@@ -140,7 +185,9 @@ def decode_dot_prefix(relative_path: Path) -> Path:
 
     Does not translate '.' and '..' segments.
     """
-    assert not relative_path.anchor, f"decode_dot_prefix expects a strictly relative path without anchor, got '{relative_path}'."
+    assert check_is_relative_path(relative_path), (
+        f"decode_dot_prefix expects a strictly relative path without anchor, got '{relative_path.as_posix()}'."
+    )
     translated_parts = ["dot-" + p[1:]
                         if p.startswith(".") and p not in (".", "..") else p
                         for p in relative_path.parts]

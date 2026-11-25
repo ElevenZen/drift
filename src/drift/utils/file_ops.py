@@ -407,14 +407,16 @@ def _resolve_write_permission(dst: Path, permission: Optional[int]) -> Optional[
     try:
         st_mode = dst.lstat().st_mode
     except OSError as exc:
-        logger.debug(f"Could not read existing permissions of '{dst}': {exc}")
+        logger.debug(f"Could not read existing permissions of '{dst.as_posix()}': {exc}")
         return None
     return choose(stat.S_ISREG(st_mode), stat.S_IMODE(st_mode), None)
 
 
 def _to_bytes(content: Union[str, bytes]) -> bytes:
     """Encodes str content as UTF-8; passes bytes through unchanged."""
-    return branch(isinstance(content, str), lambda: str(content).encode("utf-8"), lambda: bytes(content))
+    if isinstance(content, str):
+        return content.encode("utf-8")
+    return bytes(content)
 
 
 def _create_umask_temp_file(dst: Path, temp_dir: Optional[Path]) -> Path:

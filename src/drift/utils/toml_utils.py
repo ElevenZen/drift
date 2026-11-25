@@ -77,10 +77,13 @@ Layer 2: Decomposed Fallback Parsing & Serialization Pipelines
             - Coerces booleans, integers, floats, and unquoted fallback strings
 
     Document Serializer Helpers:
-        _dump_table(table_name, table_dict) -> List[str]
-            - Formats section tables `[name]` and 1-level nested subtables `[name.sub]`
+        _dump_table(table_name, table_dict, is_array_entry) -> List[str]
+            - Recursively formats section tables (`[name]`), arbitrary-depth nested
+              subtables (`[name.sub.leaf]`), and arrays of tables (`[[name.items]]`)
+        _format_toml_key_segment(key) -> str
+            - Formats bare `[A-Za-z0-9_-]+` keys verbatim and quotes special keys
         _format_toml_value(val) -> Optional[str]
-            - Formats scalar types, strings, and lists into valid TOML syntax
+            - Formats scalar types, strings, lists, and inline dicts into valid TOML syntax
         _escape_toml_string(val) -> str
             - Escapes special characters, control codes, and line breaks for string literals
 
@@ -99,9 +102,13 @@ Layer 1: Lexical State & Delimiter Tracking Primitives
 """
 
 from dataclasses import dataclass
+from itertools import chain, starmap
 from pathlib import Path
 import re
 from typing import Any, List, Optional
+
+from .func_utils import branch, choose, star_partition, when_not_none
+from .path_utils import as_posix
 
 try:
     import tomllib  # type: ignore[import-not-found, unused-ignore] # pyright: ignore[reportMissingImports]
@@ -643,6 +650,19 @@ def _strip_line_comment(raw_line: str, state: _ParserState) -> str:
     return result if state.in_multiline else result.strip()
 
 
+def _split_dotted_table_keys(raw: str) -> List[str]:
+    """Splits a TOML dotted key or table header name on unquoted dots and unquotes each segment."""
+    segments: List[str] = []
+    rest = raw
+    while True:
+        idx = _find_unquoted(rest, ".")
+        if idx < 0:
+            segments.append(_unquote_simple_key(rest.strip()))
+            return segments
+        segments.append(_unquote_simple_key(rest[:idx].strip()))
+        rest = rest[idx + 1:]
+
+
 def _apply_logical_line(
     logical_line: str,
     root: dict,
@@ -661,13 +681,13 @@ def _apply_logical_line(
     # 1. Array of tables header: `[[name]]`
     if logical_line.startswith('[[') and logical_line.endswith(']]'):
         table_name = logical_line[2:-2].strip()
-        keys = [k.strip() for k in table_name.split('.')]
+        keys = _split_dotted_table_keys(table_name)
         return _navigate_toml_table(root, keys, is_array_entry=True)
 
     # 2. Standard table header: `[name]`
     if logical_line.startswith('[') and logical_line.endswith(']'):
         table_name = logical_line[1:-1].strip()
-        keys = [k.strip() for k in table_name.split('.')]
+        keys = _split_dotted_table_keys(table_name)
         return _navigate_toml_table(root, keys, is_array_entry=False)
 
     # 3. Key-value assignment: `key = val`
@@ -796,9 +816,11 @@ def merge_toml(dict_a: dict, dict_b: dict) -> dict:
     return result
 
 
+_BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _escape_toml_string(val: Any) -> str:
     """Escapes special characters in TOML string literals (including newlines and control characters)."""
-    from .path_utils import as_posix
     raw = as_posix(val)
     return (
         raw
@@ -812,49 +834,93 @@ def _escape_toml_string(val: Any) -> str:
     )
 
 
+def _format_toml_key_segment(key: str) -> str:
+    """Formats a single TOML key or table path segment, quoting keys outside `[A-Za-z0-9_-]+`."""
+    return branch(
+        bool(_BARE_TOML_KEY_RE.match(key)),
+        lambda: key,
+        lambda: f'"{_escape_toml_string(key)}"',
+    )
+
+
+def _is_array_of_tables(val: Any) -> bool:
+    """Returns True when `val` is a non-empty list or tuple whose elements are all dicts."""
+    return isinstance(val, (list, tuple)) and bool(val) and all(map(lambda item: isinstance(item, dict), val))
+
+
+def _is_section_value(val: Any) -> bool:
+    """Returns True when `val` should be emitted as a nested `[table]` or `[[array_of_tables]]` block."""
+    return isinstance(val, dict) or _is_array_of_tables(val)
+
+
+def _format_toml_kv_pair(key: Any, val: Any) -> Optional[str]:
+    """Formats a `key = val` line (or inline-table entry), returning None when `val` is None."""
+    return when_not_none(
+        _format_toml_value(val),
+        lambda fv: f"{_format_toml_key_segment(str(key))} = {fv}",
+    )
+
+
 def _format_toml_value(val: Any) -> Optional[str]:
-    """Formats a scalar Python value or list into a valid TOML value string representation."""
+    """Formats a scalar Python value, list/tuple, or inline dict into a valid TOML value string representation."""
     if val is None:
         return None
     if isinstance(val, bool):
         return str(val).lower()
     if isinstance(val, (int, float)):
         return str(val)
-    if isinstance(val, list):
-        formatted_items = [_format_toml_value(item) for item in val]
-        return f"[{', '.join(x for x in formatted_items if x is not None)}]"
+    if isinstance(val, dict):
+        inline_pairs = filter(None, starmap(_format_toml_kv_pair, val.items()))
+        return "{ " + ", ".join(inline_pairs) + " }"
+    if isinstance(val, (list, tuple)):
+        formatted_items = filter(None, map(_format_toml_value, val))
+        return f"[{', '.join(formatted_items)}]"
     return f'"{_escape_toml_string(val)}"'
 
 
-def _dump_table(table_name: str, table_dict: dict) -> List[str]:
-    """Formats a TOML table and any 1-level nested subtables into lines."""
-    table_lines = [f"[{table_name}]"]
-    sub_table_blocks: List[str] = []
+def _dump_section_entry(parent_prefix: str, key: str, val: Any) -> List[str]:
+    """Formats a nested dict or array-of-dicts entry under `parent_prefix`."""
+    seg = _format_toml_key_segment(str(key))
+    full_name = branch(bool(parent_prefix), lambda: f"{parent_prefix}.{seg}", lambda: seg)
+    if isinstance(val, dict):
+        return _dump_table(full_name, val, is_array_entry=False)
+    return list(
+        chain.from_iterable(
+            map(lambda item: _dump_table(full_name, item, is_array_entry=True), val)
+        )
+    )
 
-    for k, v in table_dict.items():
-        if isinstance(v, dict):
-            sub_lines = [f"[{table_name}.{k}]"]
-            for sk, sv in v.items():
-                formatted_sub = _format_toml_value(sv)
-                if formatted_sub is not None:
-                    sub_lines.append(f"{sk} = {formatted_sub}")
-            sub_table_blocks.append("\n".join(sub_lines))
-        else:
-            formatted = _format_toml_value(v)
-            if formatted is not None:
-                table_lines.append(f"{k} = {formatted}")
 
-    if sub_table_blocks:
-        table_lines.extend(sub_table_blocks)
-
-    return table_lines
+def _dump_table(table_name: str, table_dict: dict, is_array_entry: bool = False) -> List[str]:
+    """Recursively formats a TOML table (or `[[array_of_tables]]` entry) and all nested subtables."""
+    section_items, scalar_items = star_partition(
+        lambda _k, v: _is_section_value(v),
+        table_dict.items(),
+    )
+    scalar_lines = list(filter(None, starmap(_format_toml_kv_pair, scalar_items)))
+    child_lines = list(
+        chain.from_iterable(
+            starmap(lambda k, v: _dump_section_entry(table_name, k, v), section_items)
+        )
+    )
+    emit_header = is_array_entry or bool(scalar_lines) or not bool(child_lines)
+    own_lines: List[str] = branch(
+        emit_header,
+        lambda: [
+            branch(is_array_entry, lambda: f"[[{table_name}]]", lambda: f"[{table_name}]"),
+            *scalar_lines,
+        ],
+        list,
+    )
+    sep: List[str] = branch(bool(own_lines) and bool(child_lines), lambda: [""], list)
+    return [*own_lines, *sep, *child_lines]
 
 
 def dump_toml(data: dict) -> str:
-    """Serializes a dictionary of basic package/workspace settings back to TOML format.
+    """Serializes a dictionary of package/workspace settings back to TOML v1.0 format.
 
-    Serializes any top-level scalar values first, followed by section tables (`[name]`)
-    and any 1-level nested subtables (`[name.sub]`).
+    Serializes any top-level scalar values first, followed by section tables (`[name]`),
+    arbitrary-depth nested subtables (`[name.sub.leaf]`), and arrays of tables (`[[name.items]]`).
 
     Args:
         data: Dictionary to serialize.
@@ -862,20 +928,20 @@ def dump_toml(data: dict) -> str:
     Returns:
         Formatted TOML document string with a trailing newline.
     """
-    lines: List[str] = []
-
-    # 1. Top-level key-values (outside tables)
-    for k, v in data.items():
-        if not isinstance(v, dict):
-            formatted = _format_toml_value(v)
-            if formatted is not None:
-                lines.append(f"{k} = {formatted}")
-
-    # 2. Section tables and nested tables
-    for table_name, table_dict in data.items():
-        if isinstance(table_dict, dict):
-            if lines:
-                lines.append("")  # Empty line separator
-            lines.extend(_dump_table(table_name, table_dict))
-
-    return "\n".join(lines) + "\n"
+    section_items, scalar_items = star_partition(
+        lambda _k, v: _is_section_value(v),
+        data.items(),
+    )
+    scalar_lines = list(filter(None, starmap(_format_toml_kv_pair, scalar_items)))
+    section_blocks = list(
+        filter(
+            bool,
+            starmap(lambda k, v: _dump_section_entry("", k, v), section_items),
+        )
+    )
+    scalar_block = branch(bool(scalar_lines), lambda: ("\n".join(scalar_lines),), lambda: ())
+    blocks: List[str] = [
+        *scalar_block,
+        *map("\n".join, section_blocks),
+    ]
+    return "\n\n".join(blocks) + "\n"

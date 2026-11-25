@@ -616,6 +616,57 @@ class TestDumpToml(unittest.TestCase):
         self.assertEqual(parsed["config"]["int_list"], [10, 20, 30])
         self.assertEqual(parsed["config"]["bool_list"], [True, False, True])
 
+    def test_dump_toml_deep_nested_subtables_and_arrays_of_tables(self) -> None:
+        data = {
+            "package": {"name": "pkg_deep"},
+            "render": {
+                "engine": [
+                    {"name": "envst", "suffix": "envst", "render_command": ["internal"]},
+                    {"name": "j2", "suffix": "j2", "render_command": ["j2", "%s"]},
+                ]
+            },
+            "hooks": {
+                "timeout": 45,
+                "post_install": {
+                    "command": "drift_hooks/post.sh",
+                    "failure_is_fatal": False,
+                },
+                "custom": {
+                    "build": {
+                        "tier": "source",
+                        "timeout": 120,
+                        "command": ["drift_hooks/step1.sh", "drift_hooks/step2.sh"],
+                    }
+                },
+                "windows": {
+                    "custom": {
+                        "build": {
+                            "command": "drift_hooks/build.ps1",
+                        }
+                    }
+                },
+            },
+            "quoted": {
+                "a.b": {"k v": "ok"},
+            },
+        }
+        toml_str = dump_toml(data)
+        self.assertIn("[[render.engine]]", toml_str)
+        self.assertIn("[hooks.custom.build]", toml_str)
+        self.assertIn("[hooks.windows.custom.build]", toml_str)
+        parsed = parse_toml(toml_str)
+        self.assertEqual(parsed, data)
+        # Also verify the Python < 3.11 fallback parser handles quoted dotted headers & nested subtables
+        from drift.utils.toml_utils import _parse_toml_fallback
+        self.assertEqual(_parse_toml_fallback(toml_str), data)
+
+        # Verify tuple sequences in Python hooks serialize identically to TOML arrays
+        tuple_data = {"hooks": {"post_install": ("drift_hooks/a.sh", "drift_hooks/b.sh")}}
+        self.assertEqual(
+            parse_toml(dump_toml(tuple_data)),
+            {"hooks": {"post_install": ["drift_hooks/a.sh", "drift_hooks/b.sh"]}},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

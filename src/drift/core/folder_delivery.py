@@ -57,10 +57,10 @@ class DeliveryInspectionContext:
     source_dir_mask: Optional[Path] = None
     reverse_mode: bool = False
     reinstall: bool = False
-    abs_drift_root: Path = field(init=False)
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "abs_drift_root", self.drift_root.resolve())
+    def check_is_symlink_pointing_into_drift_root(self, symlink_path: Path) -> bool:
+        """Returns True if symlink_path resolves to a location inside drift_root."""
+        return is_symlink_pointing_into(symlink_path, self.drift_root)
 
     def mask_source_path(self, rel_path: Path) -> Path:
         """Masks relative path with source_dir_mask (e.g. in install/)."""
@@ -131,7 +131,7 @@ def assert_target_dir_outside_drift_root(target_dir: Path, drift_root: Path) -> 
 def is_symlink_pointing_into(symlink_path: Path, base_dir: Path) -> bool:
     """Checks if a host symlink resolves to a location inside base_dir."""
     try:
-        return is_relative_to(symlink_path.resolve(), base_dir)
+        return is_relative_to(symlink_path.resolve(), base_dir.resolve())
     except Exception:
         return False
 
@@ -208,7 +208,7 @@ def _inspect_directory_node(
 
     # Blocked by an internal symlink, foreign symlink, or physical file
     if target_dir.is_symlink():
-        is_internal = is_symlink_pointing_into(target_dir, context.abs_drift_root)
+        is_internal = context.check_is_symlink_pointing_into_drift_root(target_dir)
         reason = "Internal ancestor symlink conflict" if is_internal else "Symlink blocking directory"
     else:
         reason = "File blocking directory"
@@ -352,7 +352,7 @@ def _inspect_symlink_leaf(
         ]
 
     # Symlink points elsewhere (internal conflict vs external collision)
-    points_into_drift = is_symlink_pointing_into(system_target, context.abs_drift_root)
+    points_into_drift = context.check_is_symlink_pointing_into_drift_root(system_target)
     reason = "Conflicting internal symlink" if points_into_drift else "Colliding external symlink"
     return [
         _plan_backup_or_delete(context, system_target, rel_file, reason=reason),

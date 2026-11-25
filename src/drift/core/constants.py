@@ -5,7 +5,8 @@ import os
 import sys
 from enum import Enum, IntEnum
 from pathlib import Path
-from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Union, Tuple
+from types import MappingProxyType
+from typing import Dict, FrozenSet, List, Mapping, Optional, Tuple, Union
 
 def add_suffix_filename(filename: str, suffix: str) -> str:
     """Returns a filename string with the given suffix injected before the file extension.
@@ -109,9 +110,6 @@ FORBIDDEN_PACKAGE_NAMES: frozenset = frozenset({
 MIDWAY_TRANSACTION_STATES: frozenset = frozenset({"staging", "installing"})
 ROLLBACK_ELIGIBLE_STATES: frozenset = frozenset({"staging", "staged", "installing"})
 
-WINDOWS_PLATFORM_ALIASES = ("windows", "win32", "winos", "win")
-WINDOWS_OS_ALIASES = WINDOWS_PLATFORM_ALIASES
-
 DEFAULT_WORKSPACE_HOOK_FILE_NAME = "drift_workspace.py"
 WORKSPACE_HOOK_FUNCTION_NAME = "configure_workspace"
 
@@ -126,25 +124,28 @@ DRIFT_PACKAGE_FACT_KEYS: FrozenSet[str] = frozenset({
 })
 
 
-class PackageStage(str, Enum):
-    """Enumeration of package stages and workspace directory bases."""
+class PackageTier(str, Enum):
+    """Enumeration of package workspace tiers (source, render, install)."""
     SOURCE = "source"
+    RENDER = "render"
     INSTALL = "install"
 
     def __str__(self) -> str:
         return self.value
 
     @classmethod
-    def from_str(cls, val: Union[str, "PackageStage"]) -> "PackageStage":
-        """Parses a stage string (e.g. 'source', 'src', 'install') into a PackageStage member."""
+    def from_str(cls, val: Union[str, "PackageTier"]) -> "PackageTier":
+        """Parses a tier string (e.g. 'source', 'src', 'render', 'install') into a PackageTier member."""
         if isinstance(val, cls):
             return val
         s = str(val).strip().lower()
         if s in ("source", "src"):
             return cls.SOURCE
+        if s in ("render", "rendered"):
+            return cls.RENDER
         if s in ("install", "installed"):
             return cls.INSTALL
-        raise ValueError(f"Unknown package stage '{val}'. Valid choices: 'source', 'install'.")
+        raise ValueError(f"Unknown package tier '{val}'. Valid choices: 'source', 'render', 'install'.")
 
 
 class LineEnding(str, Enum):
@@ -410,7 +411,7 @@ DEFAULT_JUNK_IGNORE_PATTERNS: List[str] = parse_ignore_pattern_lines(DEFAULT_DRI
 # Supported package lifecycle hook event names
 LIFECYCLE_HOOK_NAMES = (
     "probe",
-    "pre_source",
+    "prepare_source",
     "post_render",
     "pre_install",
     "post_install",
@@ -420,6 +421,19 @@ LIFECYCLE_HOOK_NAMES = (
     "post_uninstall",
     "health",
 )
+
+LIFECYCLE_HOOK_DEFAULT_TIERS: Mapping[str, PackageTier] = MappingProxyType({
+    "probe": PackageTier.SOURCE,
+    "prepare_source": PackageTier.SOURCE,
+    "post_render": PackageTier.RENDER,
+    "pre_install": PackageTier.INSTALL,
+    "post_install": PackageTier.INSTALL,
+    "pre_update": PackageTier.INSTALL,
+    "post_update": PackageTier.INSTALL,
+    "pre_uninstall": PackageTier.INSTALL,
+    "post_uninstall": PackageTier.INSTALL,
+    "health": PackageTier.INSTALL,
+})
 
 INSTALLATION_HOOK_NAMES = (
     "pre_install",
@@ -436,14 +450,11 @@ UNINSTALL_HOOK_NAMES = (
 # Pre-flight hooks permitted to execute during dry-run when hooks are explicitly enabled (--with-hooks)
 DRY_RUN_ENABLED_HOOKS = (
     "probe",
-    "pre_source",
+    "prepare_source",
 )
 
-HOOK_CONFIG_OPTIONS = (*LIFECYCLE_HOOK_NAMES, "timeout", "failure_is_fatal")
-HOOK_CONFIG_OPTION_SET = set(HOOK_CONFIG_OPTIONS)
-
-DEFAULT_HOOK_TIMEOUT: int = 120
-DEFAULT_HOOK_TIMEOUT_SECONDS: int = DEFAULT_HOOK_TIMEOUT
+DEFAULT_HOOK_TIMEOUT: float = 120.0
+DEFAULT_HOOK_TIMEOUT_SECONDS: float = DEFAULT_HOOK_TIMEOUT
 
 IN_TEST_MODE: bool = os.environ.get("drift_test_mode", os.environ.get("DRIFT_TEST_MODE", "0")) == "1"
 
@@ -630,11 +641,6 @@ def get_default_drift_ignore_content() -> str:
     return DEFAULT_DRIFT_IGNORE_CONTENT
 
 
-def get_default_drift_workspace_local_toml_content() -> str:
-    """Gets default drift_workspace.local.toml template content."""
-    return DEFAULT_DRIFT_WORKSPACE_LOCAL_TOML_CONTENT
-
-
 def get_default_secrets_env_content() -> str:
     """Gets default secrets.env template content."""
     return DEFAULT_SECRETS_ENV_CONTENT
@@ -706,10 +712,6 @@ def set_test_mode(enabled: bool, enable_logging: bool = False) -> None:
         logging.disable(logging.CRITICAL)
     else:
         logging.disable(logging.NOTSET)
-
-
-def in_test_mode() -> bool:
-    return IN_TEST_MODE
 
 
 

@@ -1,22 +1,32 @@
-"""Render engine configuration model, registry collection, and source matching.
+"""Render engine configuration model, override schema, registry collection, and source matching.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
 Layer 2: First-Class Collection Registry
-    RenderEngineRegistry (MutableMapping[str, RenderEngineConfig])
+    RenderEngineRegistry (Mapping[str, RenderEngineConfig])
         - overlay(overrides): Field-level inheritance and engine patching
         - from_dict(render_data): Declarative dictionary constructor
         - find_engine_for_file(filename): Suffix-matching engine locator
         - make_new_template_name(old, new): Template naming for reverse-sync / add
-        - find_source_file_for_rendered_names(dir, names): Multi-engine source match
+        - find_source_files_for_rendered_names(dir, names): Multi-match source & template locator
+        - find_source_paths_for_rendered_names(dir, names): Path-projected multi-match locator
+        - find_source_file_for_rendered_names(dir, names): First-match source & template locator
         - find_conflict_in_source_dir(dir, rel_path): Path conflict & blocking detector
+    parse_render_engine_overrides(config_dict, base_dir)
+        - Parses package-level [render.<name>] partial overrides / engine definitions
 
-Layer 1: Individual Engine Model & Data Structures
+Layer 1: Individual Engine Model, Override Schema & Data Structures
+    RenderEngineOverride (Dataclass)
+        - Partial package-level override validated on construction (__post_init__)
+        - to_config(): Promotes a standalone package engine definition to RenderEngineConfig
     RenderEngineConfig (Dataclass)
+        - Complete workspace/effective engine validated on construction (__post_init__)
         - patch(override): Pure field-level patching helper
-        - validate(): Strict validation of engine fields
+        - validate(): Pure validation of complete engine fields
+        - matches_filename(filename): Checks whether filename carries this engine's suffix
+        - candidate_template_names(target_name): Candidate template filenames for target_name
         - strip_suffix(filename): Removes engine suffix from filename
     RenderSourceMatch (Dataclass)
         - Encapsulates matched source file, engine, and status (match / block)
@@ -24,10 +34,12 @@ Layer 1: Individual Engine Model & Data Structures
 """
 
 import logging
-from collections.abc import MutableMapping, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
+from itertools import chain, starmap
 from pathlib import Path
-from typing import ClassVar, Dict, List, Optional, Tuple, Any, Union, Sequence, cast
+from types import MappingProxyType
+from typing import ClassVar, Dict, FrozenSet, List, Optional, Tuple, Any, Sequence, Union
 
 from ..core.constants import INTERNAL_RENDER_COMMAND, FORBIDDEN_RENDER_ENGINE_SUFFIXES
 from ..core.exceptions import ConfigError
@@ -35,13 +47,16 @@ from ..core.mixins import AlwaysTruthy
 from ..utils.func_utils import (
     branch,
     choose,
+    star_filter,
     when_none,
-    when_not_none,
 )
 from ..utils.config_utils import (
+    capture_config_error,
+    check_duplicate_keys,
+    load_known_table_fields,
     parse_command_tokens,
     parse_optional_config_path,
-    validate_known_keys,
+    partition_config_outcomes,
 )
 from ..utils.path_utils import check_is_partially_anchored_path
 
@@ -52,6 +67,27 @@ def parse_render_command(raw_cmd: Any, engine_name: str = "") -> List[str]:
     """Parses a raw render_command value (string or sequence of strings) into a List[str]."""
     ctx = choose(bool(engine_name), f"for render engine '{engine_name}'", "")
     return parse_command_tokens(raw_cmd, field_name="render_command", context=ctx)
+
+
+def _parse_engine_dict_fields(
+    name: str,
+    config_dict: Any,
+    base_dir: Path,
+    known_keys: Tuple[str, ...],
+) -> Dict[str, Any]:
+    """Validates `[render.<name>]` keys and parses `input_file`, `suffix`, and `render_command` in one pass."""
+    if not isinstance(config_dict, dict):
+        raise ConfigError(f"Render engine '{name}' configuration must be a dictionary.")
+    return load_known_table_fields(
+        config_dict,
+        {
+            "input_file": lambda v: parse_render_input_file(v, base_dir=base_dir, engine_name=name),
+            "suffix": lambda v: when_none(v, ""),
+            "render_command": lambda v: tuple(parse_render_command(v, name)),
+        },
+        known_keys=known_keys,
+        context=f"render.{name}",
+    )
 
 
 def parse_render_input_file(
@@ -71,105 +107,273 @@ def parse_render_input_file(
     )
 
 
-@dataclass
-class RenderEngineConfig(AlwaysTruthy):
-    """Represents a render engine configuration inside workspace configuration."""
+def _check_engine_name(name: Any) -> Optional[str]:
+    """Returns an error message if render engine name is missing or invalid, else None."""
+    if not name or not isinstance(name, str):
+        return "Render engine must have a non-empty 'name'."
+    return None
+
+
+def _check_engine_suffix(suffix: Any, allow_empty: bool = False) -> Optional[str]:
+    """Returns an error message if render engine suffix format or reserved restriction is violated."""
+    if not isinstance(suffix, str):
+        return choose(allow_empty, "suffix must be a string.", "suffix must be a non-empty string.")
+    if not allow_empty and not suffix:
+        return "suffix must be a non-empty string."
+    if suffix:
+        if "." in suffix:
+            return f"Render engine suffix '{suffix}' cannot contain dots ('.')."
+        if suffix.lower() in FORBIDDEN_RENDER_ENGINE_SUFFIXES:
+            return f"Render engine suffix '{suffix}' is a forbidden reserved keyword."
+    return None
+
+
+def _check_engine_command(render_command: Any, allow_empty: bool = False) -> Optional[str]:
+    """Returns an error message if render_command token tuple structure is invalid."""
+    if (
+        not isinstance(render_command, tuple)
+        or (not allow_empty and not render_command)
+        or not all(isinstance(token, str) and bool(token) for token in render_command)
+    ):
+        return "render_command must be a non-empty list of strings."
+    return None
+
+
+def _check_engine_input_file(input_file: Any, engine_name: str) -> Optional[str]:
+    """Returns an error message if optional input_file violates Path type or 3-state hybrid path discipline."""
+    if input_file is None:
+        return None
+    if not isinstance(input_file, Path):
+        return (
+            f"Render engine '{engine_name}' input_file must be a Path or None, "
+            f"got {type(input_file).__name__}."
+        )
+    if check_is_partially_anchored_path(input_file):
+        return (
+            f"Render engine '{engine_name}' input_file '{input_file.as_posix()}' "
+            "must be a relative or valid absolute path."
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class RenderEngineOverride(AlwaysTruthy):
+    """Represents a package-level [render.<name>] partial override or engine definition."""
     KNOWN_KEYS: ClassVar[Tuple[str, ...]] = ("input_file", "suffix", "render_command")
 
     name: str
     input_file: Optional[Path] = None
     suffix: str = ""
-    render_command: List[str] = field(default_factory=list)
+    render_command: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        """Normalizes input_file into a non-empty Path object, or None if empty/dot."""
-        self.input_file = parse_optional_config_path(
-            self.input_file,
-            field_name="input_file",
-            dot_as_none=True,
+        """Validates canonical partial render engine override fields."""
+        self.validate()
+
+    @classmethod
+    def create(
+        cls,
+        name: str,
+        input_file: Optional[Union[Path, str]] = None,
+        suffix: str = "",
+        render_command: Sequence[str] = (),
+    ) -> "RenderEngineOverride":
+        """Normalizes path/command inputs and constructs a validated RenderEngineOverride."""
+        if not isinstance(render_command, (list, tuple)):
+            raise ConfigError("render_command must be a non-empty list of strings.")
+        return cls(
+            name=name,
+            input_file=parse_optional_config_path(
+                input_file,
+                field_name="input_file",
+                dot_as_none=True,
+            ),
+            suffix=suffix,
+            render_command=tuple(render_command),
+        )
+
+    def validate(self) -> None:
+        """Validates RenderEngineOverride invariants (allowing omitted fields for inheritance):
+        - `name` must be a non-empty `str`.
+        - `suffix` must be a `str` (empty allowed; if non-empty, no `.` and not in `FORBIDDEN_RENDER_ENGINE_SUFFIXES`).
+        - `render_command` must be a `tuple` of non-empty `str` tokens (empty tuple allowed).
+        - `input_file` must be `None` or a non-partially-anchored `Path`.
+        Collects all independent errors and raises ConfigError.
+        """
+        errors = tuple(
+            filter(
+                None,
+                (
+                    _check_engine_name(self.name),
+                    _check_engine_suffix(self.suffix, allow_empty=True),
+                    _check_engine_command(self.render_command, allow_empty=True),
+                    _check_engine_input_file(self.input_file, str(self.name)),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+    @classmethod
+    def from_dict(cls, name: str, config_dict: Any, base_dir: Path) -> "RenderEngineOverride":
+        """Builds a RenderEngineOverride instance from a parsed package [render.<name>] TOML dictionary."""
+        parsed = _parse_engine_dict_fields(name, config_dict, base_dir=base_dir, known_keys=cls.KNOWN_KEYS)
+        return cls(name=name, **parsed)
+
+    def copy(self) -> "RenderEngineOverride":
+        """Returns self (RenderEngineOverride is deeply immutable)."""
+        return self
+
+    def to_config(self) -> "RenderEngineConfig":
+        """Promotes this override into a complete RenderEngineConfig (validating full completeness)."""
+        return RenderEngineConfig(
+            name=self.name,
+            input_file=self.input_file,
+            suffix=self.suffix,
+            render_command=tuple(self.render_command),
+        )
+
+
+def parse_render_engine_overrides(config_dict: Any, base_dir: Path) -> Tuple[RenderEngineOverride, ...]:
+    """Parses package-level [render.*] TOML entries into validated RenderEngineOverride objects (collecting all errors)."""
+    if not config_dict:
+        return ()
+    if not isinstance(config_dict, dict):
+        raise ConfigError("'[render]' must be a TOML table.")
+    base = branch(isinstance(base_dir, Path), lambda: base_dir, lambda: Path(base_dir))
+
+    overrides, errs = partition_config_outcomes(
+        starmap(
+            lambda name, engine_dict: capture_config_error(
+                lambda: RenderEngineOverride.from_dict(name, engine_dict, base_dir=base)
+            ),
+            config_dict.items(),
+        )
+    )
+    if errs:
+        raise ConfigError("\n".join(errs))
+    return overrides
+
+
+@dataclass(frozen=True)
+class RenderEngineConfig(AlwaysTruthy):
+    """Represents a complete render engine configuration inside workspace or resolved package context."""
+    KNOWN_KEYS: ClassVar[Tuple[str, ...]] = ("input_file", "suffix", "render_command")
+
+    name: str
+    input_file: Optional[Path] = None
+    suffix: str = ""
+    render_command: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Validates canonical complete render engine configuration fields."""
+        self.validate()
+
+    @classmethod
+    def create(
+        cls,
+        name: str,
+        input_file: Optional[Union[Path, str]] = None,
+        suffix: str = "",
+        render_command: Sequence[str] = (),
+    ) -> "RenderEngineConfig":
+        """Normalizes path/command inputs and constructs a validated RenderEngineConfig."""
+        if not isinstance(render_command, (list, tuple)):
+            raise ConfigError("render_command must be a non-empty list of strings.")
+        return cls(
+            name=name,
+            input_file=parse_optional_config_path(
+                input_file,
+                field_name="input_file",
+                dot_as_none=True,
+            ),
+            suffix=suffix,
+            render_command=tuple(render_command),
         )
 
     @property
     def is_internal(self) -> bool:
         """Returns True if the engine uses Drift's built-in Python substitution renderer."""
-        return self.render_command == [INTERNAL_RENDER_COMMAND]
+        return tuple(self.render_command) == (INTERNAL_RENDER_COMMAND,)
 
     @property
     def requires_input_file(self) -> bool:
         """Returns True if the render command references the '%i' input file placeholder."""
-        if self.is_internal:
+        if not isinstance(self.render_command, tuple) or self.is_internal:
             return False
-        return any("%i" in token for token in self.render_command)
+        return any(isinstance(token, str) and "%i" in token for token in self.render_command)
 
     def validate(self) -> None:
-        """Validates render engine configuration values."""
-        if not self.name or not isinstance(self.name, str):
-            raise ConfigError("Render engine must have a non-empty 'name'.")
-        if not self.suffix or not isinstance(self.suffix, str):
-            raise ConfigError("suffix must be a non-empty string.")
-        if "." in self.suffix:
-            raise ConfigError(f"Render engine suffix '{self.suffix}' cannot contain dots ('.').")
-        if self.suffix.lower() in FORBIDDEN_RENDER_ENGINE_SUFFIXES:
-            raise ConfigError(f"Render engine suffix '{self.suffix}' is a forbidden reserved keyword.")
-        if (
-            not self.render_command
-            or not isinstance(self.render_command, list)
-            or not all(isinstance(token, str) and bool(token) for token in self.render_command)
-        ):
-            raise ConfigError("render_command must be a non-empty list of strings.")
-        if self.requires_input_file and self.input_file is None:
-            raise ConfigError("input_file must be specified for render engine when '%i' is used in render_command.")
-        if self.input_file is not None and check_is_partially_anchored_path(self.input_file):
-            raise ConfigError(
-                f"Render engine '{self.name}' input_file '{self.input_file}' must be a relative or valid absolute path."
+        """Validates complete RenderEngineConfig invariants:
+        - `name` must be a non-empty `str`.
+        - `suffix` must be a non-empty `str` containing no `.` and not in `FORBIDDEN_RENDER_ENGINE_SUFFIXES`.
+        - `render_command` must be a non-empty `tuple` of non-empty `str` tokens.
+        - `input_file` must be `None` or a non-partially-anchored `Path`, and is required when `%i` is used.
+        Collects all independent errors and raises ConfigError.
+        """
+        missing_input_err = choose(
+            self.requires_input_file and self.input_file is None,
+            "input_file must be specified for render engine when '%i' is used in render_command.",
+            None,
+        )
+        errors = tuple(
+            filter(
+                None,
+                (
+                    _check_engine_name(self.name),
+                    _check_engine_suffix(self.suffix, allow_empty=False),
+                    _check_engine_command(self.render_command, allow_empty=False),
+                    missing_input_err,
+                    _check_engine_input_file(self.input_file, str(self.name)),
+                ),
             )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(cls, name: str, config_dict: Any, base_dir: Path) -> "RenderEngineConfig":
         """Builds a RenderEngineConfig instance from a parsed [render.<name>] TOML dictionary."""
-        if not isinstance(config_dict, dict):
-            raise ConfigError(f"Render engine '{name}' configuration must be a dictionary.")
-        validate_known_keys(
-            config_dict,
-            cls.KNOWN_KEYS,
-            context=f"render.{name}",
-        )
-        return cls(
-            name=name,
-            input_file=parse_render_input_file(
-                config_dict.get("input_file"),
-                base_dir=base_dir,
-                engine_name=name,
-            ),
-            suffix=str(config_dict.get("suffix", "")),
-            render_command=parse_render_command(config_dict.get("render_command"), name),
-        )
+        parsed = _parse_engine_dict_fields(name, config_dict, base_dir=base_dir, known_keys=cls.KNOWN_KEYS)
+        return cls(name=name, **parsed)
 
     def copy(self) -> "RenderEngineConfig":
-        """Returns a copy of the RenderEngineConfig."""
-        return replace(self, render_command=list(self.render_command))
+        """Returns self (RenderEngineConfig is deeply immutable)."""
+        return self
 
-    def patch(self, override: Union["RenderEngineConfig", Mapping[str, Any]]) -> "RenderEngineConfig":
-        """Creates a new RenderEngineConfig by applying non-empty override fields onto this config."""
-        if isinstance(override, Mapping):
-            override = RenderEngineConfig(
-                name=self.name,
-                input_file=override.get("input_file"),
-                suffix=str(override.get("suffix", "")),
-                render_command=parse_render_command(override.get("render_command"), self.name),
+    def patch(self, override: RenderEngineOverride) -> "RenderEngineConfig":
+        """Creates a new RenderEngineConfig by applying non-empty RenderEngineOverride fields onto this config."""
+        if not isinstance(override, RenderEngineOverride):
+            raise ConfigError(
+                f"Cannot patch render engine '{self.name}': expected RenderEngineOverride, got {type(override).__name__}."
             )
-        elif not isinstance(override, RenderEngineConfig):
-            raise ConfigError(f"Cannot patch render engine '{self.name}' with {type(override).__name__}")
-
         return replace(
             self,
             input_file=when_none(override.input_file, self.input_file),
             suffix=choose(bool(override.suffix), override.suffix, self.suffix),
             render_command=branch(
                 bool(override.render_command),
-                lambda: list(override.render_command),
-                lambda: list(self.render_command),
+                lambda: tuple(override.render_command),
+                lambda: tuple(self.render_command),
             ),
+        )
+
+    def matches_filename(self, filename: str) -> bool:
+        """Returns True if `filename` carries this engine's suffix (`<name>.<suffix>` or `<stem>.<suffix>.<ext>`)."""
+        if not self.suffix:
+            return False
+        return filename.endswith(f".{self.suffix}") or f".{self.suffix}." in filename
+
+    def candidate_template_names(self, target_name: str) -> Tuple[str, ...]:
+        """Returns candidate template filenames in priority order that render to `target_name`."""
+        if not self.suffix:
+            return ()
+        form_end = f"{target_name}.{self.suffix}"
+        dot_idx = target_name.rfind(".")
+        return branch(
+            dot_idx == -1,
+            lambda: (form_end,),
+            lambda: (form_end, f"{target_name[:dot_idx]}.{self.suffix}{target_name[dot_idx:]}"),
         )
 
     def strip_suffix(self, filename: str) -> str:
@@ -177,7 +381,7 @@ class RenderEngineConfig(AlwaysTruthy):
         suffix = self.suffix
         if filename.endswith(f".{suffix}"):
             return filename[:-len(f".{suffix}")]
-        
+
         pattern = f".{suffix}."
         idx = filename.rfind(pattern)
         if idx != -1:
@@ -186,7 +390,7 @@ class RenderEngineConfig(AlwaysTruthy):
         return filename
 
 
-@dataclass
+@dataclass(frozen=True)
 class RenderSourceMatch:
     """Encapsulates a match or blocking entry found in the source directory."""
     path: Path
@@ -200,44 +404,55 @@ class RenderSourceMatch:
         return self.engine is not None
 
 
-class RenderEngineRegistry(AlwaysTruthy, MutableMapping[str, RenderEngineConfig]):
-    """First-class collection registry managing multiple named RenderEngineConfig objects.
+class RenderEngineRegistry(AlwaysTruthy, Mapping[str, RenderEngineConfig]):
+    """Immutable collection registry managing multiple named RenderEngineConfig objects.
 
-    Uses composition (has-a Dict[str, RenderEngineConfig]) and implements MutableMapping
-    to provide full dictionary ergonomics with strict validation, template resolution,
-    and conflict detection methods.
+    Implements Mapping[str, RenderEngineConfig] backed by a read-only MappingProxyType view,
+    with strict validation, overlay patching, template resolution, and conflict detection.
     """
 
     def __init__(
         self,
-        engines: Mapping[str, RenderEngineConfig] = {},
-        **kwargs: RenderEngineConfig
+        engines: Sequence[RenderEngineConfig] = (),
     ) -> None:
-        if engines is not None and not isinstance(engines, (RenderEngineRegistry, dict, Mapping)):
-            raise ConfigError(f"engines must be a Mapping, got {type(engines).__name__}")
-        self._engines: Dict[str, RenderEngineConfig] = {}
-        if engines:
-            if isinstance(engines, RenderEngineRegistry):
-                self._engines.update(engines._engines)
-            else:
-                for k, v in engines.items():
-                    self[k] = v
-        if kwargs:
-            for k, v in kwargs.items():
-                self[k] = v
+        if not isinstance(engines, Sequence) or isinstance(engines, (str, bytes, bytearray, Mapping)):
+            raise ConfigError(
+                f"engines must be a Sequence of RenderEngineConfig instances, got {type(engines).__name__}."
+            )
+
+        type_errors = tuple(
+            starmap(
+                lambda idx, item: (
+                    f"engines[{idx}] must be a RenderEngineConfig instance, got {type(item).__name__}."
+                ),
+                star_filter(lambda _idx, item: not isinstance(item, RenderEngineConfig), enumerate(engines)),
+            )
+        )
+        valid_engines: Tuple[RenderEngineConfig, ...] = tuple(
+            item for item in engines if isinstance(item, RenderEngineConfig)
+        )
+        val_errors = tuple(
+            filter(
+                None,
+                map(lambda eng: capture_config_error(eng.validate)[1], valid_engines),
+            )
+        )
+        dup_errors = check_duplicate_keys(
+            valid_engines,
+            lambda eng: eng.name,
+            lambda name: f"Duplicate render engine '{name}' in RenderEngineRegistry.",
+        )
+        errors = (*type_errors, *val_errors, *dup_errors)
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+        self._engines: Mapping[str, RenderEngineConfig] = MappingProxyType(
+            dict(map(lambda eng: (eng.name, eng), valid_engines))
+        )
+        self.validate()
 
     def __getitem__(self, key: str) -> RenderEngineConfig:
         return self._engines[key]
-
-    def __setitem__(self, key: str, value: RenderEngineConfig) -> None:
-        if not isinstance(value, RenderEngineConfig):
-            raise ConfigError(
-                f"render engine value for '{key}' must be a RenderEngineConfig instance, got {type(value).__name__}."
-            )
-        self._engines[key] = value
-
-    def __delitem__(self, key: str) -> None:
-        del self._engines[key]
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._engines)
@@ -249,167 +464,213 @@ class RenderEngineRegistry(AlwaysTruthy, MutableMapping[str, RenderEngineConfig]
         return key in self._engines
 
     def __repr__(self) -> str:
-        return f"RenderEngineRegistry({self._engines!r})"
+        return f"RenderEngineRegistry({tuple(self._engines.values())!r})"
 
     def __eq__(self, other: object) -> bool:
         if isinstance(other, RenderEngineRegistry):
-            return self._engines == other._engines
-        if isinstance(other, dict):
-            return self._engines == other
+            return dict(self._engines) == dict(other._engines)
+        if isinstance(other, Mapping):
+            return dict(self._engines) == dict(other)
         return False
 
     def copy(self) -> "RenderEngineRegistry":
-        return RenderEngineRegistry(self._engines.copy())
+        return self
 
     def overlay(
         self,
-        overrides: Optional[Union["RenderEngineRegistry", Mapping[str, Any]]] = None
+        overrides: Sequence[RenderEngineOverride] = (),
     ) -> "RenderEngineRegistry":
-        """Creates a new RenderEngineRegistry by overlaying package-level overrides onto this registry.
+        """Creates a new RenderEngineRegistry by overlaying package-level RenderEngineOverride entries onto this registry.
 
         Implements field-level inheritance/patching:
         - Inherits base engine fields from self, overriding only specified non-empty fields from overrides.
-        - Adds new engine definitions declared in overrides.
-        - Validates the resulting merged registry.
+        - Promotes new engine definitions declared in overrides via RenderEngineOverride.to_config().
+        - Returns a validated RenderEngineRegistry (or self when overrides is empty).
         """
-        if not overrides or len(overrides) == 0:
-            return self.copy()
-
-        override_items = dict(overrides)
-        merged: Dict[str, RenderEngineConfig] = {
-            name: branch(
-                name in override_items,
-                lambda: engine.patch(override_items[name]),
-                lambda: engine.copy(),
+        if not isinstance(overrides, Sequence) or isinstance(overrides, (str, bytes, bytearray, Mapping)):
+            raise ConfigError(
+                f"overrides must be a Sequence of RenderEngineOverride instances, got {type(overrides).__name__}."
             )
-            for name, engine in self._engines.items()
-        }
+        if len(overrides) == 0:
+            return self
 
-        # Add new engines from overrides that are not in self
-        new_engines: Dict[str, RenderEngineConfig] = {
-            name: branch(
-                isinstance(override, RenderEngineConfig),
-                lambda: cast(RenderEngineConfig, override).copy(),
-                lambda: RenderEngineConfig(
-                    name=name,
-                    input_file=cast(Mapping[str, Any], override).get("input_file"),
-                    suffix=str(cast(Mapping[str, Any], override).get("suffix", "")),
-                    render_command=parse_render_command(
-                        cast(Mapping[str, Any], override).get("render_command"),
-                        name,
-                    ),
+        type_errors = tuple(
+            starmap(
+                lambda idx, item: (
+                    f"overrides[{idx}] must be a RenderEngineOverride instance, got {type(item).__name__}."
                 ),
+                star_filter(lambda _idx, item: not isinstance(item, RenderEngineOverride), enumerate(overrides)),
             )
-            for name, override in override_items.items()
-            if name not in self._engines
-        }
-        merged.update(new_engines)
+        )
+        valid_overrides: Tuple[RenderEngineOverride, ...] = tuple(
+            item for item in overrides if isinstance(item, RenderEngineOverride)
+        )
+        dup_errors = check_duplicate_keys(
+            valid_overrides,
+            lambda ov: ov.name,
+            lambda name: f"Duplicate render engine override '{name}'.",
+        )
+        structural_errors = (*type_errors, *dup_errors)
+        if structural_errors:
+            raise ConfigError("\n".join(structural_errors))
 
-        result = RenderEngineRegistry(merged)
-        result.validate()
-        return result
+        override_map: Dict[str, RenderEngineOverride] = dict(
+            map(lambda ov: (ov.name, ov), valid_overrides)
+        )
+
+        existing_outcomes = starmap(
+            lambda name, engine: branch(
+                name in override_map,
+                lambda: capture_config_error(lambda: engine.patch(override_map[name])),
+                lambda: (engine.copy(), None),
+            ),
+            self._engines.items(),
+        )
+        new_outcomes = map(
+            lambda ov: capture_config_error(ov.to_config),
+            filter(lambda ov: ov.name not in self._engines, valid_overrides),
+        )
+        resolved_configs, resolution_errors = partition_config_outcomes(chain(existing_outcomes, new_outcomes))
+        if resolution_errors:
+            raise ConfigError("\n".join(resolution_errors))
+
+        return RenderEngineRegistry(resolved_configs)
 
     def validate(self) -> None:
-        """Validates all contained RenderEngineConfig instances."""
-        for name, engine in self._engines.items():
+        """Validates RenderEngineRegistry invariants: every entry must have a non-empty `str` key
+        matching a valid `RenderEngineConfig` instance (`key == engine.name`), raising ConfigError on all failures.
+        """
+        def _check_entry(name: Any, engine: Any) -> Optional[str]:
+            if not isinstance(name, str) or not name:
+                return "Render engine registry key must be a non-empty string."
             if not isinstance(engine, RenderEngineConfig):
-                raise ConfigError(f"Render engine value for '{name}' must be a RenderEngineConfig instance.")
-            engine.validate()
+                return f"Render engine value for '{name}' must be a RenderEngineConfig instance."
+            if name != engine.name:
+                return f"Render engine registry key '{name}' must match engine.name '{engine.name}'."
+            return capture_config_error(engine.validate)[1]
+
+        errors = tuple(filter(None, starmap(_check_entry, self._engines.items())))
+        if errors:
+            raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(cls, config_dict: Any, base_dir: Path) -> "RenderEngineRegistry":
         """Builds a RenderEngineRegistry collection from parsed [render.*] TOML dictionary,
         resolving any relative input_file to base_dir.
         """
+        # type guards
         if not config_dict:
             return cls()
         if not isinstance(config_dict, dict):
             raise ConfigError("'[render]' must be a TOML table.")
         base = branch(isinstance(base_dir, Path), lambda: base_dir, lambda: Path(base_dir))
 
-        configs = {
-            name: RenderEngineConfig.from_dict(name, engine_dict, base_dir=base)
-            for name, engine_dict in config_dict.items()
-            if isinstance(engine_dict, dict)
-        }
+        configs, errs = partition_config_outcomes(
+            starmap(
+                lambda name, engine_dict: capture_config_error(
+                    lambda: RenderEngineConfig.from_dict(name, engine_dict, base_dir=base)
+                ),
+                config_dict.items(),
+            )
+        )
+        if errs:
+            raise ConfigError("\n".join(errs))
         return cls(configs)
 
     def find_engine_for_file(self, filename: str) -> Optional[RenderEngineConfig]:
         """Finds which engine (if any) should render the given file based on suffix patterns."""
-        for engine in self._engines.values():
-            suffix = engine.suffix
-            if not suffix:
-                continue
-            if filename.endswith(f".{suffix}"):
-                return engine
-            if f".{suffix}." in filename:
-                return engine
-        return None
+        return next(
+            filter(lambda engine: engine.matches_filename(filename), self._engines.values()),
+            None,
+        )
 
     def make_new_template_name(self, old_template_name: str, new_rendered_name: str) -> str:
         """Calculates the new template filename based on the old template's engine suffix and the new target filename.
-        
+
         Example: old_template_name = "dot-old.envst.sh", new_rendered_name = "dot-new.sh"
                  Returns: "dot-new.envst.sh"
                  old_template_name = "dot-old.envst", new_rendered_name = "dot-new"
                  Returns: "dot-new.envst"
         """
-        old_parts = old_template_name.split(".")
-        
-        # Determine engine config suffixes dynamically from workspace configurations
-        valid_suffixes = {engine.suffix for engine in self._engines.values() if engine.suffix}
-        
-        # Search the old parts for any valid engine suffix
-        engine_suffix = next((part for part in reversed(old_parts) if part in valid_suffixes), None)
+        valid_suffixes: FrozenSet[str] = frozenset(
+            filter(bool, map(lambda engine: engine.suffix, self._engines.values()))
+        )
+        engine_suffix: Optional[str] = next(
+            filter(valid_suffixes.__contains__, reversed(old_template_name.split("."))),
+            None,
+        )
         if not engine_suffix:
-            return new_rendered_name  # No engine suffix found, return the new name as is
+            return new_rendered_name
 
-        dot_idx = new_rendered_name.rfind('.')
-        if dot_idx == -1:
-            return f"{new_rendered_name}.{engine_suffix}"
-        else:
-            return new_rendered_name[:dot_idx] + f".{engine_suffix}" + new_rendered_name[dot_idx:]
+        dot_idx = new_rendered_name.rfind(".")
+        return branch(
+            dot_idx <= 0,
+            lambda: f"{new_rendered_name}.{engine_suffix}",
+            lambda: f"{new_rendered_name[:dot_idx]}.{engine_suffix}{new_rendered_name[dot_idx:]}",
+        )
+
+    def find_source_files_for_rendered_names(
+        self,
+        directory: Path,
+        target_names: Sequence[str],
+    ) -> Tuple[RenderSourceMatch, ...]:
+        """Locates all existing source files and templates in `directory` that render to `target_names`.
+
+        Iterates `target_names` in priority order (checking static `directory / name` first, then each
+        engine's candidate template filenames for `name`), deduplicating by `match.path` and ignoring
+        directories. Keeping `target_names` as the outer order guarantees layered overrides such as
+        `drift_package.envst.toml` + `drift_package.local.toml` preserve base-before-local precedence.
+        """
+        if not directory.is_dir() or not target_names:
+            return ()
+
+        def _candidates_for_name(name: str) -> Iterator[RenderSourceMatch]:
+            static_match = RenderSourceMatch(
+                path=directory / name,
+                engine=None,
+                target_name=name,
+                status="match",
+            )
+            templated_matches: Iterator[RenderSourceMatch] = chain.from_iterable(
+                map(
+                    lambda engine: map(
+                        lambda cand_name: RenderSourceMatch(
+                            path=directory / cand_name,
+                            engine=engine,
+                            target_name=name,
+                            status="match",
+                        ),
+                        engine.candidate_template_names(name),
+                    ),
+                    self._engines.values(),
+                )
+            )
+            return chain((static_match,), templated_matches)
+
+        matches_seq: Tuple[RenderSourceMatch, ...] = tuple(
+            filter(lambda m: m.path.is_file(), chain.from_iterable(map(_candidates_for_name, target_names)))
+        )
+        first_by_path: Dict[Path, RenderSourceMatch] = dict(
+            map(lambda m: (m.path, m), reversed(matches_seq))
+        )
+        unique_paths: Dict[Path, None] = dict.fromkeys(map(lambda m: m.path, matches_seq))
+        return tuple(map(first_by_path.__getitem__, unique_paths))
+
+    def find_source_paths_for_rendered_names(
+        self,
+        directory: Path,
+        target_names: Sequence[str],
+    ) -> Tuple[Path, ...]:
+        """Returns all existing source file and template paths in `directory` targeting `target_names`."""
+        return tuple(map(lambda m: m.path, self.find_source_files_for_rendered_names(directory, target_names)))
 
     def find_source_file_for_rendered_names(
-        self, 
-        directory: Path, 
-        target_names: Sequence[str]
+        self,
+        directory: Path,
+        target_names: Sequence[str],
     ) -> Optional[RenderSourceMatch]:
-        """
-        Locates a source file in the given directory that will render to one of the rendered names.
-        Checks for static files first, then for templates using defined render engines.
-        Returns a RenderSourceMatch or None if no match is found.
-
-        The callers include package_config_render, drift_new, reverse_sync.
-        """
-        # 1. Static check (files only, never directories)
-        for name in target_names:
-            p = directory / name
-            if p.is_file():
-                return RenderSourceMatch(path=p, engine=None, target_name=name, status="match")
-
-        # 2. Template check (using defined engines)
-        # Only normal file templates are considered for rendering; directories are not rendered.
-        # So directories with a template suffix won't conflict.
-        for engine in self._engines.values():
-            suffix = engine.suffix
-            if not suffix:
-                continue
-            for name in target_names:
-                # Check for template form 1: name.suffix (e.g., config.envst)
-                template_name_1 = f"{name}.{suffix}"
-                p1 = directory / template_name_1
-                if p1.is_file():
-                    return RenderSourceMatch(path=p1, engine=engine, target_name=name, status="match")
-
-                # Check for template form 2: name with suffix inserted before last dot (e.g., config.envst.toml)
-                dot_idx = name.rfind('.')
-                if dot_idx != -1:
-                    template_name_2 = name[:dot_idx] + f".{suffix}" + name[dot_idx:]
-                    p2 = directory / template_name_2
-                    if p2.is_file():
-                        return RenderSourceMatch(path=p2, engine=engine, target_name=name, status="match")
-        return None
+        """Locates the first source file or template in `directory` that renders to one of `target_names`."""
+        return next(iter(self.find_source_files_for_rendered_names(directory, target_names)), None)
 
     def find_conflict_in_source_dir(
         self,
@@ -433,8 +694,7 @@ class RenderEngineRegistry(AlwaysTruthy, MutableMapping[str, RenderEngineConfig]
                 # Intermediate segment: check if blocked by template/file
                 render_match = self.find_source_file_for_rendered_names(current_dir, [part])
                 if render_match and render_match.path.is_file():
-                    render_match.status = "block"
-                    return render_match
+                    return replace(render_match, status="block")
 
                 # Descend concrete directory
                 next_dir = current_dir / part
@@ -452,8 +712,7 @@ class RenderEngineRegistry(AlwaysTruthy, MutableMapping[str, RenderEngineConfig]
                 # Leaf segment: exact match check for file/template
                 render_match = self.find_source_file_for_rendered_names(current_dir, [part])
                 if render_match:
-                    render_match.status = "match"
-                    return render_match
+                    return replace(render_match, status="match")
 
                 # Broken symlink blocking check
                 if leaf_path.is_symlink() and not leaf_path.exists():

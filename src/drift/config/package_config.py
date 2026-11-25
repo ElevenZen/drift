@@ -6,19 +6,21 @@ Architecture & Call Chain Overview
 
 Layer 2: Top-Level Package Model Container
     PackageConfig (Dataclass)
-        - validate(): Strict validation of sub-sections, files, and engines
-        - from_dict(): Factory constructor from parsed TOML table
-        - from_source_dir(), from_render_dir(), ...: Stage-aware factory methods
+        - validate(): Shallow structural validation of sub-sections, context, hooks, and overrides
+        - from_dict(): 4-stage factory constructor from parsed TOML table
+        - from_tier(), from_source_dir(), from_render_dir(), from_install_dir(), from_rendered_file()
+        - with_context(), with_workspace(), with_source_dir(), with_render_dir(), with_install_dir()
         - evaluate_requirements(): Declarative & probe validation evaluator
-        - package_envs(): Environment activation context manager (powered by EnvImpact.scope())
+        - package_envs(): Environment activation context manager (powered by PackageContext.package_envs())
         - get_drift_package_facts(): Injected package context variables
 
 Layer 1: Package Metadata & Section Specifications
     PackageDependency (Dataclass)
         - Declares a single package dependency with optionality flag
+        - from_dict() / parse_raw(): Validates dependency tables and shorthand strings
     PackageDependencies (Dataclass Container)
         - Encapsulates dependency declarations with validation and inspection helpers
-        - from_list(): Factory constructor from raw TOML lists
+        - from_list(): Multi-error factory constructor from raw TOML lists
         - required_names, optional_names, all_names: Querying properties
     PackageSectionConfig (Dataclass)
         - [package] section options (name, target_dir, install_method, dependencies, etc.)
@@ -29,11 +31,11 @@ Layer 1: Package Metadata & Section Specifications
 from __future__ import annotations
 
 import logging
-import os
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass, field, replace
+from itertools import starmap
+from pathlib import Path, PureWindowsPath
 from typing import (
     Any,
     ClassVar,
@@ -44,7 +46,6 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
-    Set,
     Tuple,
     Union,
     TYPE_CHECKING,
@@ -52,7 +53,7 @@ from typing import (
 
 from ..core.constants import (
     InstallMethod,
-    WINDOWS_PLATFORM_ALIASES,
+    PackageTier,
 )
 from ..core.exceptions import ConfigError
 from ..core.mixins import AlwaysTruthy
@@ -63,29 +64,43 @@ from ..utils.env_utils import (
 )
 from ..utils.file_inspect import check_can_symlink
 from ..utils.func_utils import (
+    branch,
     choose,
+    star_filter,
     when_none,
     when_not_none,
 )
 from ..utils.config_utils import (
-    get_first_from,
+    capture_config_error,
+    check_bool_fields,
+    check_duplicate_keys,
+    check_field_types,
     parse_bool_value,
     parse_config_path,
     parse_optional_config_path,
+    partition_config_outcomes,
     validate_known_keys,
 )
 from ..utils.path_utils import (
     as_posix,
+    check_is_absolute_path,
+    check_is_confined_relative_path,
+    check_is_partially_anchored_path,
     check_is_relative_path,
     expand_path,
-    is_relative_to,
 )
+from .package_context import PackageContext
 from .package_hooks import PackageHooks
 from .package_requirements import PackageRequirements
-from .render_engine_config import RenderEngineRegistry
+from .render_engine_config import (
+    RenderEngineOverride,
+    RenderEngineRegistry,
+    parse_render_engine_overrides,
+)
 
 if TYPE_CHECKING:
     from ..hooks.lifecycle_hooks import HookExecFlags
+    from ..render.render_cache import RenderCache
     from .workspace_config import WorkspaceConfig
 
 logger = logging.getLogger(__name__)
@@ -94,29 +109,197 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class PackageDependency(AlwaysTruthy):
     """Declares a dependency on another package for install ordering and prerequisite validation."""
+
+    KNOWN_KEYS: ClassVar[Tuple[str, ...]] = ("name", "optional")
+
     name: str
     optional: bool = False
 
+    def __post_init__(self) -> None:
+        self.validate()
 
-@dataclass
+    def validate(self) -> None:
+        """Validates PackageDependency invariants: `name` must be a non-empty trimmed `str`
+        and `optional` must be a strict `bool` instance.
+        """
+        errors = tuple(
+            filter(
+                None,
+                (
+                    choose(
+                        not isinstance(self.name, str) or not self.name.strip(),
+                        "PackageDependency.name must be a non-empty string.",
+                        None,
+                    ),
+                    *check_bool_fields(self, ("optional",), prefix="PackageDependency."),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Any,
+        package_name: str,
+        index: Optional[int] = None,
+    ) -> "PackageDependency":
+        """Parses and validates a dependency table (`{ name = '...', optional = ... }`)."""
+        label = choose(index is not None, f"dependencies[{index}]", "dependency")
+        if not isinstance(data, Mapping):
+            raise ConfigError(f"{label} must be a table for package '{package_name}'.")
+
+        _, unknown_err = capture_config_error(
+            lambda: validate_known_keys(
+                data,
+                cls.KNOWN_KEYS,
+                message_prefix=f"Unknown key(s) in {label}",
+                suffix=f" for package '{package_name}'",
+            )
+        )
+
+        raw_name = data.get("name")
+        has_valid_name = isinstance(raw_name, str) and bool(raw_name.strip())
+        name_err = choose(
+            not has_valid_name,
+            f"{label} must have a non-empty string 'name' key for package '{package_name}'.",
+            None,
+        )
+
+        raw_opt = data.get("optional")
+        parsed_opt, opt_err = branch(
+            raw_opt is None,
+            lambda: (False, None),
+            not isinstance(raw_opt, (bool, str)),
+            lambda: (
+                False,
+                f"'optional' in {label} must be a boolean or boolean string for package '{package_name}', "
+                f"got {type(raw_opt).__name__}.",
+            ),
+            lambda: capture_config_error(
+                lambda: parse_bool_value(
+                    raw_opt,
+                    default=False,
+                    strict=True,
+                    context=f"{label}.optional for package '{package_name}'",
+                )
+            ),
+        )
+
+        errors = tuple(filter(None, (name_err, opt_err, unknown_err)))
+        if errors or parsed_opt is None or not isinstance(raw_name, str):
+            raise ConfigError("\n".join(errors))
+        return cls(name=raw_name.strip(), optional=parsed_opt)
+
+    @classmethod
+    def parse_raw(
+        cls,
+        raw_item: Any,
+        package_name: str,
+        index: Optional[int] = None,
+    ) -> "PackageDependency":
+        """Parses either a dependency shorthand string or a dependency table (`from_dict`)."""
+        label = choose(index is not None, f"dependencies[{index}]", "dependency")
+        if isinstance(raw_item, str):
+            dep_name = raw_item.strip()
+            if not dep_name:
+                raise ConfigError(f"{label} cannot be empty for package '{package_name}'.")
+            return cls(name=dep_name, optional=False)
+        if isinstance(raw_item, Mapping):
+            return cls.from_dict(raw_item, package_name=package_name, index=index)
+        raise ConfigError(f"{label} must be a string or table for package '{package_name}'.")
+
+
+@dataclass(frozen=True)
 class PackageDependencies:
     """Encapsulates package dependency declarations with inspection helpers."""
-    items: List[PackageDependency] = field(default_factory=list)
+
+    items: Tuple[PackageDependency, ...] = ()
+    package_name: str = ""
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates PackageDependencies invariants:
+        - `package_name` must be a `str`.
+        - `items` must be a `tuple` whose elements are all `PackageDependency` instances.
+        - `items` must not contain duplicate dependency names, and when `package_name` is non-empty,
+          no dependency may equal `package_name` (no self-dependency).
+        Collects all independent errors and raises ConfigError.
+        """
+        pkg_name_ok = isinstance(self.package_name, str)
+        pkg_name_err = choose(
+            not pkg_name_ok,
+            f"PackageDependencies.package_name must be a string, got {type(self.package_name).__name__}.",
+            None,
+        )
+        if not isinstance(self.items, tuple):
+            errors = tuple(
+                filter(
+                    None,
+                    (pkg_name_err, "PackageDependencies.items must be a tuple of PackageDependency instances."),
+                )
+            )
+            raise ConfigError("\n".join(errors))
+
+        has_non_dep = any(not isinstance(d, PackageDependency) for d in self.items)
+        items_type_err = choose(
+            has_non_dep,
+            "PackageDependencies.items must be a tuple of PackageDependency instances.",
+            None,
+        )
+        valid_items: Tuple[PackageDependency, ...] = tuple(
+            d for d in self.items if isinstance(d, PackageDependency)
+        )
+        has_owner_name = pkg_name_ok and bool(self.package_name)
+        self_dep_err = choose(
+            has_owner_name and any(dep.name == self.package_name for dep in valid_items),
+            f"Package '{self.package_name}' cannot depend on itself.",
+            None,
+        )
+        dup_suffix = choose(has_owner_name, f" in package '{self.package_name}'", "")
+        dup_errs = check_duplicate_keys(
+            valid_items,
+            lambda dep: dep.name,
+            lambda dep_name: f"Duplicate dependency '{dep_name}'{dup_suffix}.",
+        )
+        errors = tuple(filter(None, (pkg_name_err, items_type_err, self_dep_err, *dup_errs)))
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+    @classmethod
+    def create(
+        cls,
+        items: Iterable[PackageDependency] = (),
+        package_name: str = "",
+    ) -> "PackageDependencies":
+        """Normalizes a sequence of PackageDependency items into a validated PackageDependencies tuple."""
+        if isinstance(items, (str, bytes, bytearray)) or not isinstance(items, Iterable):
+            raise ConfigError("PackageDependencies.items must be a sequence of PackageDependency instances.")
+        return cls(items=tuple(items), package_name=package_name)
+
+    def with_package_name(self, package_name: str) -> "PackageDependencies":
+        """Returns an identity-preserving copy bound to `package_name` (enforcing self-dependency checks)."""
+        if self.package_name == package_name:
+            return self
+        return replace(self, package_name=package_name)
 
     @property
     def required_names(self) -> List[str]:
         """Names of all non-optional (required) dependencies."""
-        return [dep.name for dep in self.items if not dep.optional]
+        return list(map(lambda dep: dep.name, filter(lambda dep: not dep.optional, self.items)))
 
     @property
     def optional_names(self) -> List[str]:
         """Names of all optional dependencies."""
-        return [dep.name for dep in self.items if dep.optional]
+        return list(map(lambda dep: dep.name, filter(lambda dep: dep.optional, self.items)))
 
     @property
     def all_names(self) -> List[str]:
         """Names of all declared dependencies."""
-        return [dep.name for dep in self.items]
+        return list(map(lambda dep: dep.name, self.items))
 
     def __iter__(self) -> Iterator[PackageDependency]:
         return iter(self.items)
@@ -129,188 +312,255 @@ class PackageDependencies:
 
     @classmethod
     def from_list(cls, raw_deps: Any, package_name: str) -> "PackageDependencies":
-        """Parses and validates a TOML list of dependency strings or tables."""
+        """Parses and validates a TOML list of dependency strings or tables, aggregating all errors."""
         if not isinstance(raw_deps, list):
             raise ConfigError(f"dependencies must be a list for package '{package_name}'.")
 
-        seen_names: Set[str] = set()
-        parsed: List[PackageDependency] = []
-
-        for i, item in enumerate(raw_deps):
-            if isinstance(item, str):
-                dep_name, dep_optional = item.strip(), False
-                if not dep_name:
-                    raise ConfigError(f"dependencies[{i}] cannot be empty for package '{package_name}'.")
-            elif isinstance(item, dict):
-                dep_name = str(item.get("name") or "").strip()
-                if not dep_name:
-                    raise ConfigError(
-                        f"dependencies[{i}] must have a non-empty string 'name' key for package '{package_name}'."
-                    )
-                dep_optional = parse_bool_value(item.get("optional", False), default=False)
-                known_dep_keys = {"name", "optional"}
-                unknown = set(item.keys()) - known_dep_keys
-                if unknown:
-                    raise ConfigError(
-                        f"Unknown key(s) {unknown} in dependencies[{i}] for package '{package_name}'. "
-                        f"Known keys: {sorted(known_dep_keys)}"
-                    )
-            else:
-                raise ConfigError(
-                    f"dependencies[{i}] must be a string or table for package '{package_name}'."
-                )
-
-            if dep_name == package_name:
-                raise ConfigError(f"Package '{package_name}' cannot depend on itself.")
-            if dep_name in seen_names:
-                raise ConfigError(f"Duplicate dependency '{dep_name}' in package '{package_name}'.")
-
-            seen_names.add(dep_name)
-            parsed.append(PackageDependency(name=dep_name, optional=dep_optional))
-
-        return cls(items=parsed)
+        outcomes: Tuple[Tuple[Optional[PackageDependency], Optional[str]], ...] = tuple(
+            starmap(
+                lambda idx, item: capture_config_error(
+                    lambda: PackageDependency.parse_raw(item, package_name=package_name, index=idx)
+                ),
+                enumerate(raw_deps),
+            )
+        )
+        parsed_deps, item_errs = partition_config_outcomes(outcomes)
+        validated_deps, container_err = capture_config_error(
+            lambda: cls(items=parsed_deps, package_name=package_name)
+        )
+        errors = tuple(filter(None, (*item_errs, container_err)))
+        if errors or validated_deps is None:
+            raise ConfigError("\n".join(errors))
+        return validated_deps
 
 
-@dataclass
+@dataclass(frozen=True)
 class PackageSectionConfig(AlwaysTruthy):
     """Represents package-level metadata and behaviors configured inside the [package] section of drift_package.toml."""
+
     KNOWN_KEYS: ClassVar[Tuple[str, ...]] = (
         "name",
-        "source_directory",
-        "enable_render",
-        "enable_install",
         "install_method",
         "target_directory",
+        "target_directory_windows",
+        "source_directory",
+        "hook_file",
         "sudo",
         "auto_rollback",
         "fully_controlled_dirs",
-        "requirements",
-        "hook_file",
+        "enable_render",
+        "enable_install",
         "dependencies",
-        *(f"target_directory_{alias}" for alias in WINDOWS_PLATFORM_ALIASES),
+        "requirements",
     )
 
     name: str
+    install_method: InstallMethod = InstallMethod.DEFAULT
+    target_directory: Path = field(default_factory=lambda: expand_path("~"))
     source_directory: Path = Path(".")
-    enable_render: bool = True
-    enable_install: bool = True
-    install_method: Optional[InstallMethod] = None
-    target_directory: Optional[Path] = None
+    hook_file: Optional[Path] = None
     sudo: bool = False
     auto_rollback: bool = False
-    fully_controlled_dirs: List[Path] = field(default_factory=list)
-    hook_file: Optional[Path] = None
+    fully_controlled_dirs: Tuple[Path, ...] = ()
+    enable_render: bool = True
+    enable_install: bool = True
     dependencies: PackageDependencies = field(default_factory=PackageDependencies)
 
-    def __init__(
-        self,
+    def __post_init__(self) -> None:
+        self.validate()
+
+    @classmethod
+    def create(
+        cls,
         name: str,
-        source_directory: Optional[Union[str, Path]] = None,
-        enable_render: bool = True,
-        enable_install: bool = True,
         install_method: Optional[InstallMethod] = None,
         target_directory: Optional[Union[str, Path]] = None,
+        source_directory: Optional[Union[str, Path]] = None,
+        hook_file: Optional[Union[Path, str]] = None,
         sudo: bool = False,
         auto_rollback: bool = False,
         fully_controlled_dirs: Iterable[Path] = (),
-        hook_file: Optional[Union[Path, str]] = None,
+        enable_render: bool = True,
+        enable_install: bool = True,
         dependencies: Optional[PackageDependencies] = None,
-    ) -> None:
+    ) -> "PackageSectionConfig":
+        """Normalizes optional/path/sequence inputs and constructs a validated PackageSectionConfig."""
         if not isinstance(name, str):
             raise ConfigError(f"Package name must be a string, got {type(name).__name__}")
         if install_method is not None and not isinstance(install_method, InstallMethod):
             raise ConfigError(f"install_method must be an InstallMethod instance, got {type(install_method).__name__}")
-        if not isinstance(enable_render, bool):
-            raise ConfigError(f"enable_render must be a boolean, got {type(enable_render).__name__}")
-        if not isinstance(enable_install, bool):
-            raise ConfigError(f"enable_install must be a boolean, got {type(enable_install).__name__}")
-        if not isinstance(sudo, bool):
-            raise ConfigError(f"sudo must be a boolean, got {type(sudo).__name__}")
-        if not isinstance(auto_rollback, bool):
-            raise ConfigError(f"auto_rollback must be a boolean, got {type(auto_rollback).__name__}")
         if dependencies is not None and not isinstance(dependencies, PackageDependencies):
             raise ConfigError(f"dependencies must be a PackageDependencies instance, got {type(dependencies).__name__}")
+        if isinstance(fully_controlled_dirs, (str, bytes, bytearray)) or not isinstance(fully_controlled_dirs, Iterable):
+            raise ConfigError(f"fully_controlled_dirs must be a sequence for package '{name}'.")
 
         pkg_ctx = choose(bool(name), f"for package '{name}'", "")
-        self.name = name
-        self.source_directory = parse_config_path(
-            source_directory,
-            "source_directory",
-            default=Path("."),
-            context=pkg_ctx,
+        non_null_deps = when_none(dependencies, lambda: PackageDependencies(package_name=name))
+        resolved_deps = branch(
+            not non_null_deps.package_name,
+            lambda: non_null_deps.with_package_name(name),
+            lambda: non_null_deps,
         )
-        self.enable_render = enable_render
-        self.enable_install = enable_install
-        self.install_method = install_method
-        self.target_directory = parse_optional_config_path(
-            target_directory,
-            "target_directory",
-            expand=True,
-            dot_as_none=True,
-            context=pkg_ctx,
+        return cls(
+            name=name,
+            install_method=when_none(install_method, InstallMethod.DEFAULT),
+            target_directory=when_none(
+                parse_optional_config_path(
+                    target_directory,
+                    "target_directory",
+                    expand=True,
+                    dot_as_none=True,
+                    context=pkg_ctx,
+                ),
+                lambda: expand_path("~"),
+            ),
+            source_directory=parse_config_path(
+                source_directory,
+                "source_directory",
+                default=Path("."),
+                context=pkg_ctx,
+            ),
+            hook_file=parse_optional_config_path(
+                hook_file,
+                "hook_file",
+                dot_as_none=False,
+                context=pkg_ctx,
+            ),
+            sudo=sudo,
+            auto_rollback=auto_rollback,
+            fully_controlled_dirs=tuple(fully_controlled_dirs),
+            enable_render=enable_render,
+            enable_install=enable_install,
+            dependencies=resolved_deps,
         )
-        self.sudo = sudo
-        self.auto_rollback = auto_rollback
-        self.fully_controlled_dirs = list(fully_controlled_dirs) if fully_controlled_dirs else []
-        self.hook_file = parse_optional_config_path(
-            hook_file,
-            "hook_file",
-            dot_as_none=False,
-            context=pkg_ctx,
-        )
-        self.dependencies = when_none(dependencies, PackageDependencies)
 
     def validate(self) -> None:
-        """Validates [package] section configuration values."""
-        if not self.name or not isinstance(self.name, str):
-            raise ConfigError("Package config must have a non-empty 'name'.")
-        if not isinstance(self.source_directory, Path):
-            raise ConfigError(f"source_directory must be a Path for package '{self.name}'.")
-        if self.source_directory.anchor:
-            raise ConfigError(f"Package '{self.name}' source_directory '{self.source_directory}' must be a relative path.")
-        norm_src = os.path.normpath(self.source_directory)
-        if norm_src == ".." or norm_src.startswith(".." + os.sep) or norm_src.startswith("../"):
-            raise ConfigError(f"Package '{self.name}' source_directory '{self.source_directory}' escapes package root.")
-        if self.install_method is not None and not isinstance(self.install_method, InstallMethod):
-            raise ConfigError(
-                f"Invalid install_method '{self.install_method}' for package '{self.name}'. "
-                "Must be an InstallMethod instance."
-            )
-        if not isinstance(self.enable_render, bool):
-            raise ConfigError(f"enable_render must be a boolean for package '{self.name}'.")
-        if not isinstance(self.enable_install, bool):
-            raise ConfigError(f"enable_install must be a boolean for package '{self.name}'.")
-        if not isinstance(self.sudo, bool):
-            raise ConfigError(f"sudo must be a boolean for package '{self.name}'.")
-        if not isinstance(self.auto_rollback, bool):
-            raise ConfigError(f"auto_rollback must be a boolean for package '{self.name}'.")
-        if not isinstance(self.fully_controlled_dirs, list):
-            raise ConfigError(f"fully_controlled_dirs must be a list for package '{self.name}'.")
-        if not isinstance(self.dependencies, PackageDependencies):
-            raise ConfigError(f"dependencies must be a PackageDependencies instance for package '{self.name}'.")
-        for d in self.fully_controlled_dirs:
-            if not isinstance(d, Path):
-                raise ConfigError(f"fully_controlled_dirs entries must be Path objects for package '{self.name}'.")
-            if d.anchor:
-                raise ConfigError(f"fully_controlled_dirs entry '{d}' must be a relative path for package '{self.name}'.")
-        if self.hook_file is not None:
+        """Validates canonical PackageSectionConfig invariants (ordered per drift_package_default.toml):
+        - `name` must be a non-empty `str`.
+        - `install_method` must be an `InstallMethod` enum instance.
+        - `target_directory` must be a non-partially-anchored `Path`.
+        - `source_directory` must be a strictly relative `Path` that does not traverse outside the package root (`..`).
+        - `hook_file` must be `None` or a strictly absolute `Path`.
+        - `sudo`, `auto_rollback`, `enable_render`, and `enable_install` must be strict `bool` instances.
+        - `fully_controlled_dirs` must be a `tuple` of non-`.`, non-`..`-escaping strictly relative `Path` instances.
+        - `dependencies` must be a `PackageDependencies` instance with no self-dependency (`dep.name != self.name`)
+          and `dependencies.package_name in ("", self.name)`.
+        Collects all independent errors in a single pass and raises ConfigError.
+        """
+        name_ok = isinstance(self.name, str) and bool(self.name)
+        pkg_label = choose(isinstance(self.name, str), self.name, repr(self.name))
+
+        def _check_target_dir() -> Optional[str]:
+            if not isinstance(self.target_directory, Path):
+                return f"target_directory must be a Path for package '{pkg_label}'."
+            if check_is_partially_anchored_path(self.target_directory):
+                return (
+                    f"Package '{pkg_label}' target_directory '{self.target_directory.as_posix()}' "
+                    "must be a relative or valid absolute path."
+                )
+            return None
+
+        def _check_source_dir() -> Optional[str]:
+            if not isinstance(self.source_directory, Path):
+                return f"source_directory must be a Path for package '{pkg_label}'."
+            if not check_is_relative_path(self.source_directory):
+                return f"Package '{pkg_label}' source_directory '{self.source_directory.as_posix()}' must be a relative path."
+            if not check_is_confined_relative_path(self.source_directory, allow_dot=True):
+                return f"Package '{pkg_label}' source_directory '{self.source_directory.as_posix()}' escapes package root."
+            return None
+
+        def _check_hook_file() -> Optional[str]:
+            if self.hook_file is None:
+                return None
             if not isinstance(self.hook_file, Path):
-                raise ConfigError(f"hook_file must be a Path for package '{self.name}'.")
-            if not self.hook_file.is_absolute():
-                raise ConfigError(f"hook_file must be an absolute Path for package '{self.name}'.")
+                return f"hook_file must be a Path for package '{pkg_label}'."
+            if not check_is_absolute_path(self.hook_file):
+                return f"hook_file must be an absolute Path for package '{pkg_label}'."
+            return None
+
+        def _check_fcd_entry(d: Any) -> Optional[str]:
+            if not isinstance(d, Path):
+                return f"fully_controlled_dirs entries must be Path objects for package '{pkg_label}'."
+            if not check_is_relative_path(d):
+                return f"fully_controlled_dirs entry '{d.as_posix()}' must be a relative path for package '{pkg_label}'."
+            if not check_is_confined_relative_path(d, allow_dot=False):
+                return (
+                    f"fully_controlled_dirs entry '{d.as_posix()}' must be a non-dot relative subdirectory "
+                    f"inside target_directory for package '{pkg_label}'."
+                )
+            return None
+
+        def _check_dependencies() -> Tuple[Optional[str], ...]:
+            if not isinstance(self.dependencies, PackageDependencies):
+                return (f"dependencies must be a PackageDependencies instance for package '{pkg_label}'.",)
+            owner_mismatch_err = choose(
+                name_ok and bool(self.dependencies.package_name) and self.dependencies.package_name != self.name,
+                (
+                    f"dependencies.package_name '{self.dependencies.package_name}' must match "
+                    f"package name '{self.name}'."
+                ),
+                None,
+            )
+            self_dep_err = choose(
+                name_ok and any(dep.name == self.name for dep in self.dependencies.items),
+                f"Package '{self.name}' cannot depend on itself.",
+                None,
+            )
+            return (owner_mismatch_err, self_dep_err)
+
+        bool_errs = check_bool_fields(
+            self,
+            ("sudo", "auto_rollback", "enable_render", "enable_install"),
+            context=f"for package '{pkg_label}'",
+        )
+        fcd_errs = branch(
+            isinstance(self.fully_controlled_dirs, tuple),
+            lambda: tuple(map(_check_fcd_entry, self.fully_controlled_dirs)),
+            lambda: (f"fully_controlled_dirs must be a tuple for package '{pkg_label}'.",),
+        )
+        errors = tuple(
+            filter(
+                None,
+                (
+                    choose(
+                        not name_ok,
+                        "Package config must have a non-empty 'name'.",
+                        None,
+                    ),
+                    choose(
+                        not isinstance(self.install_method, InstallMethod),
+                        (
+                            f"Invalid install_method '{self.install_method}' for package '{pkg_label}'. "
+                            "Must be an InstallMethod instance."
+                        ),
+                        None,
+                    ),
+                    _check_target_dir(),
+                    _check_source_dir(),
+                    _check_hook_file(),
+                    *bool_errs,
+                    *fcd_errs,
+                    *_check_dependencies(),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(
         cls,
         data: Any,
         package_name: str,
-        base_dir: Optional[Path] = None,
+        workspace_config: "WorkspaceConfig",
     ) -> "PackageSectionConfig":
         """Builds a PackageSectionConfig instance from a parsed TOML [package] dictionary."""
         if not isinstance(data, dict):
             raise ConfigError(f"[package] must be a TOML table for package '{package_name}'.")
+        if workspace_config is None:
+            raise ConfigError(f"workspace_config must be provided when constructing PackageSectionConfig for package '{package_name}'.")
 
-        name_str = f" for package '{package_name}'" if package_name else ""
+        name_str = choose(bool(package_name), f" for package '{package_name}'", "")
         validate_known_keys(
             data,
             cls.KNOWN_KEYS,
@@ -318,48 +568,110 @@ class PackageSectionConfig(AlwaysTruthy):
             suffix=name_str,
         )
 
-        name = str(data.get("name") or package_name)
+        raw_name = data.get("name")
+        if raw_name is not None:
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise ConfigError(
+                    f"[package] 'name' must be a non-empty string{name_str}, got {raw_name!r}."
+                )
+            if package_name and raw_name != package_name:
+                raise ConfigError(
+                    f"[package] name '{raw_name}' does not match package directory '{package_name}'."
+                )
+        name = str(raw_name or package_name)
         pkg_ctx = choose(bool(name), f"for package '{name}'", "")
 
         raw_deps = data.get("dependencies", [])
         deps = PackageDependencies.from_list(raw_deps, package_name=name)
 
         fcd = data.get("fully_controlled_dirs", [])
-        if isinstance(fcd, str):
-            fcd_list = [Path(fcd)]
-        elif isinstance(fcd, list):
-            fcd_list = [Path(d) for d in fcd]
-        else:
+        if not isinstance(fcd, list):
             raise ConfigError(f"fully_controlled_dirs must be a list of strings for package '{name}'.")
 
-        target_dir_keys = (
-            *((f"target_directory_{alias}" for alias in WINDOWS_PLATFORM_ALIASES) if sys.platform == "win32" else ()),
-            "target_directory",
+        def _parse_fcd_item(idx: int, item: Any) -> Tuple[Optional[Path], Optional[str]]:
+            if not isinstance(item, (str, Path)):
+                return (
+                    None,
+                    f"fully_controlled_dirs[{idx}] must be a non-empty string for package '{name}', got {type(item).__name__}.",
+                )
+            text = as_posix(item).strip()
+            if not text:
+                return None, f"fully_controlled_dirs[{idx}] cannot be empty for package '{name}'."
+            return Path(text), None
+
+        fcd_list, fcd_item_errs = partition_config_outcomes(starmap(_parse_fcd_item, enumerate(fcd)))
+        if fcd_item_errs:
+            raise ConfigError("\n".join(fcd_item_errs))
+
+        raw_win_target = data.get("target_directory_windows")
+        if raw_win_target is not None:
+            if not isinstance(raw_win_target, (str, Path)):
+                raise ConfigError(
+                    f"target_directory_windows for package '{name}' must be a Path or str, got {type(raw_win_target).__name__}."
+                )
+            win_text = as_posix(raw_win_target).strip()
+            if not win_text or check_is_partially_anchored_path(PureWindowsPath(win_text)):
+                raise ConfigError(
+                    f"Package '{name}' target_directory_windows '{win_text}' must be a relative or valid Windows absolute path."
+                )
+
+        raw_target_dir = branch(
+            sys.platform == "win32" and raw_win_target is not None,
+            lambda: raw_win_target,
+            lambda: data.get("target_directory"),
         )
+        pkg_source_dir = workspace_config.source_path / name
         resolved_hook_file = parse_optional_config_path(
             data.get("hook_file"),
             "hook_file",
             dot_as_none=False,
-            base_dir=base_dir,
+            base_dir=pkg_source_dir,
             context=pkg_ctx,
         )
 
         raw_install_method = data.get("install_method")
-        parsed_install_method: Optional[InstallMethod] = None
         if raw_install_method is not None:
             try:
                 parsed_install_method = InstallMethod.from_str(raw_install_method)
             except ValueError as e:
                 raise ConfigError(f"Invalid install_method '{raw_install_method}' for package '{name}'. Must be 'symlink' or 'copy'.") from e
+        else:
+            parsed_install_method = workspace_config.workspace.default_install_method
 
-        sec = cls(
+        if (
+            sys.platform == "win32"
+            and not workspace_config.settings.enable_symlink_on_windows
+            and parsed_install_method == InstallMethod.SYMLINK
+        ):
+            logger.debug(
+                f"Demoting install_method from 'symlink' to 'copy' for package '{name}' "
+                "on Windows because enable_symlink_on_windows is false."
+            )
+            parsed_install_method = InstallMethod.COPY
+
+        sec = cls.create(
             name=name,
             source_directory=data.get("source_directory"),
-            enable_render=parse_bool_value(data.get("enable_render", True), default=True),
-            enable_install=parse_bool_value(data.get("enable_install", True), default=True),
+            enable_render=parse_bool_value(
+                data.get("enable_render", True),
+                default=True,
+                strict=True,
+                context=f"Package '{name}' [package] enable_render",
+            ),
+            enable_install=parse_bool_value(
+                data.get("enable_install", True),
+                default=True,
+                strict=True,
+                context=f"Package '{name}' [package] enable_install",
+            ),
             install_method=parsed_install_method,
-            target_directory=get_first_from(data, target_dir_keys),
-            sudo=parse_bool_value(data.get("sudo", False), default=False),
+            target_directory=when_none(raw_target_dir, lambda: workspace_config.default_target_path),
+            sudo=parse_bool_value(
+                data.get("sudo", False),
+                default=False,
+                strict=True,
+                context=f"Package '{name}' [package] sudo",
+            ),
             auto_rollback=parse_bool_value(
                 data.get("auto_rollback", False),
                 default=False,
@@ -370,123 +682,303 @@ class PackageSectionConfig(AlwaysTruthy):
             hook_file=resolved_hook_file,
             dependencies=deps,
         )
-        sec.validate()
         return sec
 
 
-@dataclass
+@dataclass(frozen=True)
 class PackageConfig(AlwaysTruthy):
-    """Represents the complete package configuration container inside src/<pkg>/drift_package.toml."""
+    """Represents the complete, immutable package configuration container."""
     KNOWN_TOP_SECTIONS: ClassVar[Tuple[str, ...]] = (
         "package",
         "hooks",
         "env",
-        "requirements",
         "render",
     )
     KNOWN_PACKAGE_KEYS: ClassVar[Tuple[str, ...]] = PackageSectionConfig.KNOWN_KEYS
 
     package: PackageSectionConfig
-    source_files: List[Path] = field(default_factory=list)
-    hooks: PackageHooks = field(default_factory=PackageHooks)
+    ctx: PackageContext = field(repr=False)
+    hooks: PackageHooks
+    source_files: Tuple[Path, ...] = ()
     requirements: PackageRequirements = field(default_factory=PackageRequirements)
-    env_resolve: EnvResolve = field(default_factory=EnvResolve)
-    render_engine_configs: RenderEngineRegistry = field(default_factory=RenderEngineRegistry)
+    render_engine_overrides: Tuple[RenderEngineOverride, ...] = ()
+    tier: PackageTier = PackageTier.SOURCE
+
+    def __post_init__(self) -> None:
+        self.validate()
 
     @property
     def name(self) -> str:
         """Canonical name of the package."""
         return self.package.name
 
-    def assert_hooks_exist(
-        self,
-        base_dir: Path,
-        is_source: bool,
-        hook_names: Sequence[str] = ()
-    ) -> None:
-        """Validates that configured lifecycle hook files exist in base_dir and are regular files."""
-        self.hooks.assert_hooks_exist(base_dir, is_source=is_source, hook_names=hook_names)
+    @property
+    def env_resolve(self) -> EnvResolve:
+        """Returns the resolved environment configuration from PackageContext."""
+        return self.ctx.env_resolve
 
-    def __init__(
-        self,
+    @property
+    def pkg_tier_dir(self) -> Path:
+        """Returns the package root directory for the active tier from PackageContext."""
+        return self.ctx.tier_dir(self.tier)
+
+    @classmethod
+    def create(
+        cls,
         package: PackageSectionConfig,
+        ctx: PackageContext,
         source_files: Iterable[Path] = (),
         hooks: Optional[PackageHooks] = None,
         requirements: Optional[PackageRequirements] = None,
-        env_resolve: Optional[EnvResolve] = None,
-        render_engine_configs: Optional[RenderEngineRegistry] = None,
-    ) -> None:
+        render_engine_overrides: Sequence[RenderEngineOverride] = (),
+        tier: PackageTier = PackageTier.SOURCE,
+    ) -> "PackageConfig":
+        """Normalizes sequences, aligns PackageHooks to (ctx, tier), and constructs a validated PackageConfig."""
         if not isinstance(package, PackageSectionConfig):
             raise ConfigError(f"package must be a PackageSectionConfig instance, got {type(package).__name__}")
+        if not isinstance(ctx, PackageContext):
+            raise ConfigError(f"ctx must be a PackageContext instance, got {type(ctx).__name__}")
+        if not isinstance(tier, PackageTier):
+            raise ConfigError(f"tier must be a PackageTier instance, got {type(tier).__name__}")
         if hooks is not None and not isinstance(hooks, PackageHooks):
             raise ConfigError(f"hooks must be a PackageHooks instance, got {type(hooks).__name__}")
         if requirements is not None and not isinstance(requirements, PackageRequirements):
             raise ConfigError(f"requirements must be a PackageRequirements instance, got {type(requirements).__name__}")
-        if env_resolve is not None and not isinstance(env_resolve, EnvResolve):
-            raise ConfigError(f"env_resolve must be an EnvResolve instance, got {type(env_resolve).__name__}")
-        if render_engine_configs is not None and not isinstance(render_engine_configs, RenderEngineRegistry):
-            raise ConfigError(f"render_engine_configs must be a RenderEngineRegistry instance, got {type(render_engine_configs).__name__}")
+        if isinstance(source_files, (str, bytes, bytearray)) or not isinstance(source_files, Iterable):
+            raise ConfigError(f"source_files must be a sequence for package '{package.name}'.")
+        if (
+            not isinstance(render_engine_overrides, Sequence)
+            or isinstance(render_engine_overrides, (str, bytes, bytearray, Mapping))
+        ):
+            raise ConfigError(
+                "render_engine_overrides must be a Sequence of RenderEngineOverride instances, "
+                f"got {type(render_engine_overrides).__name__}"
+            )
 
-        self.package = package
-        self.source_files = list(source_files) if source_files else []
-        self.hooks = hooks or PackageHooks()
-        self.hooks.package_config = self
-        self.requirements = requirements or PackageRequirements()
-        self.env_resolve = env_resolve or EnvResolve()
-        self.render_engine_configs = render_engine_configs or RenderEngineRegistry()
+        resolved_hooks = when_none(hooks, lambda: PackageHooks(ctx=ctx, tier=tier))
+        aligned_hooks = branch(
+            resolved_hooks.ctx != ctx or resolved_hooks.tier != tier,
+            lambda: resolved_hooks.with_context(ctx, tier=tier),
+            lambda: resolved_hooks,
+        )
+        return cls(
+            package=package,
+            ctx=ctx,
+            hooks=aligned_hooks,
+            source_files=tuple(source_files),
+            requirements=when_none(requirements, PackageRequirements),
+            render_engine_overrides=tuple(render_engine_overrides),
+            tier=tier,
+        )
+
+    @classmethod
+    def default(
+        cls,
+        package_name: str,
+        workspace_config: "WorkspaceConfig",
+        tier: PackageTier = PackageTier.SOURCE,
+    ) -> "PackageConfig":
+        """Constructs a minimal fallback PackageConfig resolved against workspace_config when no drift_package.toml is present."""
+        return cls.from_dict(
+            {},
+            package_name=package_name,
+            workspace_config=workspace_config,
+            tier=tier,
+        )
+
+    def with_context(
+        self,
+        new_ctx: PackageContext,
+        tier: Optional[PackageTier] = None,
+    ) -> "PackageConfig":
+        """Returns a cloned PackageConfig with its PackageContext, PackageHooks, and optional tier rebound (or self when unchanged)."""
+        target_tier = when_none(tier, self.tier)
+        if new_ctx == self.ctx and target_tier == self.tier:
+            return self
+        rebound_hooks = self.hooks.with_context(new_ctx, tier=target_tier)
+        return replace(
+            self,
+            hooks=rebound_hooks,
+            ctx=new_ctx,
+            tier=target_tier,
+        )
+
+    def with_env_resolve(self, env_resolve: EnvResolve) -> "PackageConfig":
+        """Returns a cloned PackageConfig with its PackageContext's env_resolve rebound (or self when unchanged)."""
+        if env_resolve == self.ctx.env_resolve:
+            return self
+        return self.with_context(replace(self.ctx, env_resolve=env_resolve))
+
+    def with_source_dir(self, source_dir: Path) -> "PackageConfig":
+        """Returns a cloned PackageConfig with ctx.source_dir rebound to source_dir."""
+        return self.with_context(self.ctx.with_source_dir(source_dir))
+
+    def with_render_dir(self, render_dir: Path) -> "PackageConfig":
+        """Returns a cloned PackageConfig with ctx.render_dir rebound to render_dir."""
+        return self.with_context(self.ctx.with_render_dir(render_dir))
+
+    def with_install_dir(self, install_dir: Path) -> "PackageConfig":
+        """Returns a cloned PackageConfig with ctx.install_dir rebound to install_dir."""
+        return self.with_context(self.ctx.with_install_dir(install_dir))
+
+    def with_workspace(
+        self,
+        workspace_config: "WorkspaceConfig",
+        tier: Optional[PackageTier] = None,
+    ) -> "PackageConfig":
+        """Returns a cloned PackageConfig rebound to the given workspace_config's paths, engines, and envs."""
+        effective_engines = workspace_config.render_engine_configs.overlay(self.render_engine_overrides)
+        resolved_env = resolve_env_configs(
+            current_layer=self.env_resolve.current,
+            lower_layer=workspace_config.env_resolve.effective,
+            package_facts=self.get_drift_package_facts(workspace_config, check_symlink=False),
+        )
+        new_ctx = PackageContext.create(
+            package_name=self.name,
+            workspace_config=workspace_config,
+            target_dir_override=self.package.target_directory,
+            render_engines_override=effective_engines,
+            env_resolve=resolved_env,
+            source_payload_subdir=self.package.source_directory,
+            enable_render=self.package.enable_render,
+        )
+        return self.with_context(new_ctx, tier=tier)
+
+    def assert_matches_workspace(self, workspace_config: "WorkspaceConfig") -> None:
+        """Asserts that this PackageConfig's PackageContext directories match workspace_config."""
+        expected_source = workspace_config.source_path / self.name
+        expected_render = workspace_config.render_path / self.name
+        expected_install = workspace_config.install_path / self.name
+        if self.tier == PackageTier.SOURCE and self.ctx.source_dir != expected_source:
+            raise ValueError(
+                f"PackageConfig '{self.name}' source_dir '{self.ctx.source_dir.as_posix()}' "
+                f"does not match workspace source_path '{expected_source.as_posix()}'."
+            )
+        if self.tier in (PackageTier.SOURCE, PackageTier.RENDER) and self.ctx.render_dir != expected_render:
+            raise ValueError(
+                f"PackageConfig '{self.name}' render_dir '{self.ctx.render_dir.as_posix()}' "
+                f"does not match workspace render_path '{expected_render.as_posix()}'."
+            )
+        if self.tier == PackageTier.INSTALL and self.ctx.install_dir != expected_install:
+            raise ValueError(
+                f"PackageConfig '{self.name}' install_dir '{self.ctx.install_dir.as_posix()}' "
+                f"does not match workspace install_path '{expected_install.as_posix()}'."
+            )
 
     def validate(self) -> None:
-        """Validates configuration values."""
-        if not isinstance(self.package, PackageSectionConfig):
-            raise ConfigError("package must be a PackageSectionConfig instance.")
-        self.package.validate()
-        if not isinstance(self.source_files, list):
-            raise ConfigError(f"source_files must be a list for package '{self.name}'.")
-        for file in self.source_files:
-            if not isinstance(file, Path):
-                raise ConfigError(f"source_files entries must be Path objects for package '{self.name}'.")
-        if not isinstance(self.hooks, PackageHooks):
-            raise ConfigError(f"hooks must be a PackageHooks instance for package '{self.name}'.")
-        self.hooks.validate(self.name)
-        if not isinstance(self.requirements, PackageRequirements):
-            raise ConfigError(f"requirements must be a PackageRequirements instance for package '{self.name}'.")
-        if not isinstance(self.env_resolve, EnvResolve):
-            raise ConfigError(f"env_resolve must be an EnvResolve instance for package '{self.name}'.")
-        if not isinstance(self.render_engine_configs, RenderEngineRegistry):
-            raise ConfigError(f"render_engine_configs must be a RenderEngineRegistry for package '{self.name}'.")
+        """Validates canonical PackageConfig invariants:
+        - `package`, `ctx`, `tier`, `hooks`, and `requirements` must match their canonical domain types.
+        - `hooks.ctx` must equal `self.ctx` and `hooks.tier` must equal `self.tier`.
+        - `source_files` must be a `tuple` of `Path` objects.
+        - `render_engine_overrides` must be a `tuple` of `RenderEngineOverride` instances with unique engine names.
+        Collects all independent violations and raises ConfigError.
+        """
+        pkg_label = self.package.name if isinstance(self.package, PackageSectionConfig) else "<unknown>"
+
+        def _check_source_files() -> Optional[str]:
+            if not isinstance(self.source_files, tuple):
+                return f"source_files must be a tuple for package '{pkg_label}'."
+            if any(map(lambda file: not isinstance(file, Path), self.source_files)):
+                return f"source_files entries must be Path objects for package '{pkg_label}'."
+            return None
+
+        def _check_hooks_alignment() -> Tuple[Optional[str], ...]:
+            if not isinstance(self.hooks, PackageHooks):
+                return (f"hooks must be a PackageHooks instance for package '{pkg_label}'.",)
+            return (
+                choose(
+                    isinstance(self.ctx, PackageContext) and self.hooks.ctx != self.ctx,
+                    f"hooks.ctx must match PackageConfig.ctx for package '{pkg_label}'.",
+                    None,
+                ),
+                choose(
+                    isinstance(self.tier, PackageTier) and self.hooks.tier != self.tier,
+                    f"hooks.tier '{self.hooks.tier}' must match PackageConfig.tier '{self.tier}' for package '{pkg_label}'.",
+                    None,
+                ),
+            )
+
+        def _check_overrides() -> Tuple[str, ...]:
+            if not isinstance(self.render_engine_overrides, tuple):
+                return (f"render_engine_overrides must be a tuple for package '{pkg_label}'.",)
+            override_type_errs = tuple(starmap(
+                    lambda idx, ov: (
+                        f"render_engine_overrides[{idx}] must be a RenderEngineOverride for package '{pkg_label}', "
+                        f"got {type(ov).__name__}."
+                    ),
+                    star_filter(
+                        lambda _idx, ov: not isinstance(ov, RenderEngineOverride),
+                        enumerate(self.render_engine_overrides),
+                    )))
+            valid_overrides = tuple(
+                ov for ov in self.render_engine_overrides if isinstance(ov, RenderEngineOverride)
+            )
+            override_dup_errs = check_duplicate_keys(
+                valid_overrides,
+                lambda ov: ov.name,
+                lambda name: (
+                    f"Duplicate render engine override '{name}' in render_engine_overrides for package '{pkg_label}'."
+                ),
+            )
+            return (*override_type_errs, *override_dup_errs)
+
+        pkg_ctx = f"for package '{pkg_label}'"
+        errors = tuple(
+            filter(
+                None,
+                (
+                    *check_field_types(self, (("package", PackageSectionConfig),)),
+                    *check_field_types(
+                        self,
+                        (("ctx", PackageContext), ("tier", PackageTier)),
+                        context=pkg_ctx,
+                    ),
+                    _check_source_files(),
+                    *check_field_types(
+                        self,
+                        (("requirements", PackageRequirements),),
+                        context=pkg_ctx,
+                    ),
+                    *_check_hooks_alignment(),
+                    *_check_overrides(),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+    @staticmethod
+    def _build_drift_package_facts(
+        package_section: PackageSectionConfig,
+        workspace_config: WorkspaceConfig,
+        effective_method: InstallMethod,
+    ) -> Dict[str, str]:
+        ws_pkg_facts = workspace_config.get_drift_package_facts(
+            package_section.name,
+            check_symlink=False,
+        )
+        return {
+            **ws_pkg_facts,
+            "drift_package_name": package_section.name,
+            "drift_package_install_method": effective_method.value,
+            "drift_package_target_dir": package_section.target_directory.as_posix(),
+        }
 
     def get_drift_package_facts(
         self,
-        workspace_config: Optional[WorkspaceConfig],
-        render_dir_override: Optional[Path] = None,
-        install_dir_override: Optional[Path] = None,
+        workspace_config: WorkspaceConfig,
         check_symlink: bool = True,
     ) -> Dict[str, str]:
-        ws_pkg_facts = (
-            workspace_config.get_drift_package_facts(
-                self.name,
-                render_dir_override=render_dir_override,
-                install_dir_override=install_dir_override,
-                check_symlink=False,
-            )
-            if workspace_config is not None
-            else {}
+        effective_method = self.get_install_method(check_symlink=check_symlink)
+        return self._build_drift_package_facts(
+            self.package,
+            workspace_config,
+            effective_method=effective_method,
         )
-        effective_method = (
-            self.get_install_method(workspace_config, check_symlink=check_symlink)
-            if workspace_config is not None
-            else self.package.install_method
-        )
-        pkg_facts = { k: as_posix(v) for k, v in {
-            'drift_package_name': self.name,
-            'drift_package_install_method': effective_method,
-            'drift_package_target_dir': self.package.target_directory,
-        }.items() if v is not None }
-        return { **ws_pkg_facts, **pkg_facts }
 
     def evaluate_requirements(
         self,
-        workspace_config: WorkspaceConfig,
+        render_cache: Optional["RenderCache"] = None,
         flags: Optional["HookExecFlags"] = None,
     ) -> Tuple[bool, Optional[str]]:
         """Evaluates declarative requirements and dynamic probe hooks for this package.
@@ -500,12 +992,12 @@ class PackageConfig(AlwaysTruthy):
             return False, reason
 
         from ..hooks.lifecycle_hooks import HookExecFlags
-        exec_flags = HookExecFlags.resolve(flags, settings=workspace_config.settings)
+        exec_flags = HookExecFlags.resolve(flags)
 
         # 2. Dynamic probe hook check (if configured and hooks enabled)
         if self.hooks.probe is not None and not exec_flags.no_hooks:
             res = self.hooks.trigger_probe(
-                workspace_config=workspace_config,
+                render_cache=render_cache,
                 flags=exec_flags,
             )
             if res.status == "FAILED" or res.exit_code != 0:
@@ -518,53 +1010,38 @@ class PackageConfig(AlwaysTruthy):
         """Checks if the given file path is a package config file, its local override, or their template versions."""
         return file_path in self.source_files
 
-    def get_source_directory_to_render(self, package_dir: Path) -> Path:
+    def get_source_directory_to_render(self) -> Path:
         """
-        Returns the path of the subfolder to render within package_dir.
-        The result is always a subdirectory of package_dir, and cannot escape it.
+        Returns the path of the subfolder to render within source_dir (self.ctx.source_payload_dir).
+        The result is always a subdirectory of source_dir, and cannot escape it.
 
         Pure path join. We avoid Path.resolve() here to maintain lexical path identity
         and prevent macOS APFS firmlink mutation (e.g., /home -> /System/Volumes/Data/home).
         """
-        if not self.package.source_directory or self.package.source_directory == Path("."):
-            return package_dir
-        return package_dir / self.package.source_directory
+        return self.ctx.source_payload_dir
 
-    def get_target_directory(self, workspace_config: WorkspaceConfig) -> Path:
-        return self.package.target_directory or workspace_config.default_target_path
+    def get_target_directory(self) -> Path:
+        return self.package.target_directory
 
-    def get_install_method(self, workspace_config: WorkspaceConfig, check_symlink: bool = True) -> InstallMethod:
-        method = self.package.install_method or workspace_config.workspace.default_install_method
-        if sys.platform == "win32":
-            if not workspace_config.settings.enable_symlink_on_windows:
-                if method == InstallMethod.SYMLINK:
-                    logger.debug(
-                        f"Demoting install_method from 'symlink' to 'copy' for package '{self.name}' "
-                        "on Windows because enable_symlink_on_windows is false."
-                    )
-                return InstallMethod.COPY
-            elif check_symlink and method == InstallMethod.SYMLINK and not check_can_symlink():
-                raise ConfigError(
-                    f"Symlink installation on Windows is enabled ('enable_symlink_on_windows = true') for package '{self.name}', "
-                    "but the current process lacks privileges to create symbolic links. "
-                    "Please enable Windows Developer Mode or run with Administrator privileges.",
-                    packages=[self.name],
-                )
-
+    def get_install_method(self, check_symlink: bool = True) -> InstallMethod:
+        method = self.package.install_method
+        if sys.platform == "win32" and check_symlink and method == InstallMethod.SYMLINK and not check_can_symlink():
+            raise ConfigError(
+                f"Symlink installation on Windows is enabled ('enable_symlink_on_windows = true') for package '{self.name}', "
+                "but the current process lacks privileges to create symbolic links. "
+                "Please enable Windows Developer Mode or run with Administrator privileges.",
+                packages=[self.name],
+            )
         return method
 
-    def get_render_engines(self, workspace_config: WorkspaceConfig) -> RenderEngineRegistry:
-        """Computes effective render engines by overlaying package engines onto workspace engines."""
-        return workspace_config.render_engine_configs.overlay(self.render_engine_configs)
-
-    def package_render_engines(self, workspace_config: WorkspaceConfig) -> RenderEngineRegistry:
-        """Alias for get_render_engines."""
-        return self.get_render_engines(workspace_config)
+    def get_render_engines(self) -> RenderEngineRegistry:
+        """Returns effective render engines from PackageContext."""
+        return self.ctx.render_engines
 
     @contextmanager
     def package_envs(self) -> Iterator[None]:
         """Context manager to activate package-specific environment variables and secrets in os.environ."""
-        with self.env_resolve.impact.scope():
+        with self.ctx.package_envs():
             yield
 
     @classmethod
@@ -572,58 +1049,34 @@ class PackageConfig(AlwaysTruthy):
         cls,
         data: dict,
         package_name: str,
-        base_dir: Path,
-        source_files: Sequence[Optional[Path]] = (),
-        workspace_config: Optional["WorkspaceConfig"] = None,
+        workspace_config: "WorkspaceConfig",
+        source_files: Sequence[Path] = (),
+        tier: PackageTier = PackageTier.SOURCE,
     ) -> "PackageConfig":
         """Builds a strongly-typed PackageConfig instance from a parsed TOML dictionary.
 
-        Relationship and Meaning of base_dir vs. workspace_config:
-            - workspace_config (Global Workspace Context): Supplies workspace-wide configuration,
-              multi-stage directory layouts (source_path, render_path, install_path), workspace defaults
-              (default_target_path, default_install_method), and workspace render engine registries.
-              workspace_config is required for lifecycle hooks to bind and execute properly across stage sandboxes
-              (probe, pre_source, post_render in render/, pre_install, post_install, pre_update, post_update,
-              pre_uninstall, post_uninstall, health in install/).
-            - base_dir (Local Package Directory): Required concrete directory of the package (e.g., <source_path>/<package_name>
-              or <render_path>/<package_name>). It is forwarded to sub-parsers such as RenderEngineRegistry.from_dict
-              to resolve relative template input_file paths, and serves as the local package directory for hook_file resolution
-              and fallback hook resolution when workspace_config is absent.
-            - Precedence: When workspace_config is provided (with package_name), stage-specific directories
-              and the package source directory (<workspace.source_path>/<package_name>) are derived automatically
-              and take precedence for multi-stage hook binding and hook_file resolution. base_dir is always required
-              as the local package directory context.
-
-        Args:
-            data: Parsed configuration dictionary from drift_package.toml.
-            package_name: Unique name of the package.
-            base_dir: Required local directory of the package for relative asset/engine resolution.
-            source_files: Candidate or loaded source configuration files.
-            workspace_config: Optional WorkspaceConfig providing workspace layout, defaults, stage paths,
-                and lower-layer workspace environment tables for computing effective package environments and facts.
-
-        Returns:
-            A validated and initialized PackageConfig instance.
+        Parses in 4 ordered stages so PackageContext and HookSpecs have full access to
+        target_directory, effective render engines, and [env.override] keys:
+            1. PackageSectionConfig ([package])
+            2. RenderEngineRegistry ([render.*] overlaid onto workspace engines)
+            3. PackageRequirements & EnvResolve ([package.requirements] and [env])
+            4. PackageContext & PackageHooks ([hooks] & [hooks.custom])
         """
         if not package_name or not isinstance(package_name, str):
             raise ConfigError("Package name must be provided when constructing PackageConfig.")
         if not isinstance(data, dict):
             raise ConfigError(f"Package configuration data must be a dictionary for package '{package_name}'.")
-        if base_dir is None or not isinstance(base_dir, (str, Path)):
-            raise ConfigError(f"base_dir must be provided as a Path or string when constructing PackageConfig for package '{package_name}'.")
-
-        base_dir_path = Path(base_dir)
-        assert base_dir_path.is_absolute(), (
-            f"base_dir must be an absolute path when constructing PackageConfig for package '{package_name}', got: '{base_dir}'."
-        )
+        if workspace_config is None:
+            raise ConfigError(f"workspace_config must be provided when constructing PackageConfig for package '{package_name}'.")
+        if not isinstance(tier, PackageTier):
+            raise ConfigError(f"tier must be a PackageTier instance, got {type(tier).__name__}")
 
         # Error for unknown top-level sections
-        name_str = f" for package '{package_name}'" if package_name else ""
         validate_known_keys(
             data,
             cls.KNOWN_TOP_SECTIONS,
             message_prefix="Unknown top-level package config section",
-            suffix=name_str,
+            suffix=f" for package '{package_name}'",
         )
 
         package_data = data.get("package", {})
@@ -631,68 +1084,117 @@ class PackageConfig(AlwaysTruthy):
         env_data = data.get("env", {})
         render_data = data.get("render", {})
 
-        name = str(package_name)
+        pkg_base = workspace_config.source_path / package_name
 
-        # Resolve common package base directory for hooks and render engines
-        # workspace_config takes priority over base_dir, matching PackageHooks.from_dict() precedence
-        if workspace_config is not None and name:
-            pkg_base = workspace_config.source_path / name
-        else:
-            pkg_base = base_dir_path
-
-        # Parse [package] section
+        # Step 1: Parse [package] section
         package_section = PackageSectionConfig.from_dict(
             package_data,
-            package_name=name,
-            base_dir=pkg_base,
-        )
-
-        # Parse, validate, and resolve lifecycle hooks via PackageHooks.from_dict
-        hooks = PackageHooks.from_dict(
-            hooks_data,
-            package_name=name,
-            base_dir=pkg_base,
+            package_name=package_name,
             workspace_config=workspace_config,
         )
 
-        # Parse declarative requirements ([package.requirements] or top-level [requirements])
-        req_data = package_data.get("requirements") or data.get("requirements") or {}
-        requirements = PackageRequirements.from_dict(req_data, package_name=name)
-
-        # Parse render engines configurations under [render.*]
-        render_engine_configs = RenderEngineRegistry.from_dict(
+        # Step 2: Parse package-level [render.*] overrides and compute effective engines
+        render_engine_overrides = parse_render_engine_overrides(
             render_data,
-            base_dir=pkg_base
+            base_dir=pkg_base,
+        )
+        effective_engines = workspace_config.render_engine_configs.overlay(render_engine_overrides)
+
+        # Step 3: Parse declarative requirements and compute effective environment resolution
+        requirements = PackageRequirements.from_dict(package_data.get("requirements"), package_name=package_name)
+        parsed_env = parse_env_dict(env_data, context_desc=f"package '{package_name}'")
+        pkg_facts = cls._build_drift_package_facts(
+            package_section,
+            workspace_config,
+            effective_method=package_section.install_method,
+        )
+        env_resolve = resolve_env_configs(
+            current_layer=parsed_env,
+            lower_layer=workspace_config.env_resolve.effective,
+            package_facts=pkg_facts,
         )
 
-        config = cls(
+        # Step 4: Build PackageContext, parse lifecycle & custom hooks, and construct PackageConfig
+        ctx = PackageContext.create(
+            package_name=package_name,
+            workspace_config=workspace_config,
+            target_dir_override=package_section.target_directory,
+            render_engines_override=effective_engines,
+            env_resolve=env_resolve,
+            source_payload_subdir=package_section.source_directory,
+            enable_render=package_section.enable_render,
+        )
+        hooks = PackageHooks.from_dict(hooks_data, ctx=ctx, tier=tier)
+        if isinstance(source_files, (str, bytes, bytearray)) or not isinstance(source_files, Sequence):
+            raise ConfigError(f"source_files must be a sequence of Path objects for package '{package_name}'.")
+        return cls(
             package=package_section,
-            source_files=[x for x in source_files if isinstance(x, Path)], # filter out None items.
+            ctx=ctx,
             hooks=hooks,
+            source_files=tuple(source_files),
             requirements=requirements,
-            render_engine_configs=render_engine_configs,
+            render_engine_overrides=render_engine_overrides,
+            tier=tier,
         )
-        parsed_env = parse_env_dict(env_data, context_desc=f"package '{name}'")
-        config.env_resolve = EnvResolve(current=parsed_env)
-        config.compute_effective_envs(workspace_config)
-        config.validate()
-        return config
 
-    def compute_effective_envs(self, workspace_config: Optional[WorkspaceConfig] = None) -> 'PackageConfig':
-        self.env_resolve = resolve_env_configs(
-            current_layer=self.env_resolve.current,
-            lower_layer=when_not_none(workspace_config, lambda ws: ws.env_resolve.effective),
-            package_facts=self.get_drift_package_facts(workspace_config),
+    @classmethod
+    def from_tier(
+        cls,
+        workspace_config: "WorkspaceConfig",
+        package_name: str,
+        tier: PackageTier,
+        dry_run: bool = False,
+        silent: bool = False,
+    ) -> "PackageConfig":
+        """Loads and resolves package configuration from the specified workspace tier."""
+        if not isinstance(tier, PackageTier):
+            raise ConfigError(f"tier must be a PackageTier instance, got {type(tier).__name__}")
+        if tier == PackageTier.SOURCE:
+            return cls.from_source_dir(
+                workspace_config.source_path / package_name,
+                workspace_config=workspace_config,
+                dry_run=dry_run,
+                silent=silent,
+            )
+        if tier == PackageTier.RENDER:
+            return cls.from_render_dir(
+                workspace_config.render_path / package_name,
+                workspace_config=workspace_config,
+            )
+        if tier == PackageTier.INSTALL:
+            return cls.from_install_dir(
+                workspace_config.install_path / package_name,
+                workspace_config=workspace_config,
+            )
+        raise ConfigError(f"Unsupported PackageTier: {tier!r}")
+
+    @classmethod
+    def compile_from_source_dir(
+        cls,
+        package_dir: Path,
+        workspace_config: "WorkspaceConfig",
+        dry_run: bool = False,
+        silent: bool = False,
+        no_cache: bool = False,
+    ) -> Tuple["PackageConfig", Any]:
+        """Compiles Phase 1 package configuration from source directory, returning (PackageConfig, DigestionResult)."""
+        from .package_loader import compile_package_config_from_source_dir
+        return compile_package_config_from_source_dir(
+            package_dir=package_dir,
+            workspace_config=workspace_config,
+            dry_run=dry_run,
+            silent=silent,
+            no_cache=no_cache,
         )
-        return self
 
     @classmethod
     def from_source_dir(
         cls,
         package_dir: Path,
-        workspace_config: Optional["WorkspaceConfig"] = None,
+        workspace_config: "WorkspaceConfig",
         dry_run: bool = False,
         silent: bool = False,
+        no_cache: bool = False,
     ) -> "PackageConfig":
         """Loads and resolves package configuration from a package source directory."""
         from .package_loader import load_package_config_from_source_dir
@@ -701,13 +1203,14 @@ class PackageConfig(AlwaysTruthy):
             workspace_config=workspace_config,
             dry_run=dry_run,
             silent=silent,
+            no_cache=no_cache,
         )
 
     @classmethod
     def from_render_dir(
         cls,
         package_dir: Path,
-        workspace_config: Optional["WorkspaceConfig"] = None,
+        workspace_config: "WorkspaceConfig",
     ) -> "PackageConfig":
         """Loads package configuration strictly from the render/ sandbox package directory.
         The name of package_dir is treated as the package name.
@@ -722,7 +1225,7 @@ class PackageConfig(AlwaysTruthy):
     def from_install_dir(
         cls,
         package_dir: Path,
-        workspace_config: Optional["WorkspaceConfig"] = None,
+        workspace_config: "WorkspaceConfig",
     ) -> "PackageConfig":
         """Loads package configuration strictly from the install/ state database package directory.
         The name of package_dir is treated as the package name.
@@ -738,14 +1241,14 @@ class PackageConfig(AlwaysTruthy):
         cls,
         package_toml_path: Path,
         package_name: str,
-        package_dir: Path,
-        workspace_config: Optional["WorkspaceConfig"] = None,
+        workspace_config: "WorkspaceConfig",
+        tier: PackageTier = PackageTier.RENDER,
     ) -> "PackageConfig":
         """Loads package configuration directly from a rendered drift_package.toml file."""
         from .package_loader import load_package_config_rendered
         return load_package_config_rendered(
             package_toml_path=package_toml_path,
             package_name=package_name,
-            package_dir=package_dir,
             workspace_config=workspace_config,
+            tier=tier,
         )

@@ -7,7 +7,9 @@ import shlex
 import logging
 import subprocess
 import shutil
-from typing import Optional, Union, List, Dict, Mapping, Tuple, Any
+from typing import Optional, Union, List, Dict, Mapping, Any, FrozenSet
+
+from .func_utils import branch, choose, star_filter, when_not_none
 
 logger = logging.getLogger(__name__)
 
@@ -28,13 +30,27 @@ ANSI_ESCAPE_RE = re.compile(
 )
 
 
+def decode_process_stream(
+    val: Optional[Union[str, bytes]],
+    encoding: str = "utf-8",
+) -> str:
+    """Normalizes optional str or bytes from process output into a decoded string."""
+    return branch(
+        val is None,
+        lambda: "",
+        isinstance(val, bytes),
+        lambda: val.decode(encoding, errors="replace"),  # type: ignore[union-attr]
+        lambda: str(val),
+    )
+
+
 def strip_ansi(text: Any) -> str:
     """Removes ANSI color and style decoration escape codes from text or decoded bytes."""
-    if text is None:
-        return ""
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", errors="replace")
-    return ANSI_ESCAPE_RE.sub("", str(text))
+    return branch(
+        text is None,
+        lambda: "",
+        lambda: ANSI_ESCAPE_RE.sub("", decode_process_stream(text)),
+    )
 
 
 def clean_stream_val(stream_val: Any) -> Any:
@@ -53,7 +69,7 @@ def format_output(stream_val: Any) -> Optional[str]:
     if stream_val is None:
         return None
     cleaned = strip_ansi(stream_val).rstrip()
-    return cleaned if cleaned.strip() else None
+    return choose(bool(cleaned.strip()), cleaned, None)
 
 
 def has_admin_privileges() -> bool:
@@ -104,26 +120,44 @@ def assert_can_escalate() -> None:
             ) from e
 
 
-def _find_windows_bash() -> Optional[str]:
-    """Resolves the full path to 'bash' or 'bash.exe' using the current PATH on Windows."""
-    return shutil.which("bash") or shutil.which("bash.exe")
+_WINDOWS_SHELL_STEMS: FrozenSet[str] = frozenset({"bash", "zsh", "fish", "nu", "pwsh", "powershell"})
 
 
-def _resolve_windows_bash_executable(
+def _find_windows_shell_executable(
+    shell_stem: str,
+    path_env: Optional[str] = None,
+) -> Optional[str]:
+    """Resolves the full path to a shell executable (e.g. 'bash', 'zsh', 'fish', 'nu') using PATH on Windows."""
+    return shutil.which(shell_stem, path=path_env) or shutil.which(f"{shell_stem}.exe", path=path_env)
+
+
+def _resolve_windows_shell_executable(
     cmd: List[str],
+    env: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
-    """Resolves leading 'bash' or 'bash.exe' tokens to their full executable path on Windows.
+    """Resolves leading bare shell tokens ('bash', 'zsh', 'fish', 'nu', 'pwsh', 'powershell') to full paths on Windows.
 
     When subprocess.run executes with shell=False on Windows, CreateProcessW searches
     the parent process's Win32 environment rather than Python's updated os.environ["PATH"]
-    (or custom env parameter) when lpApplicationName is omitted. Resolving 'bash' / 'bash.exe'
-    via shutil.which ensures the exact bash binary on PATH is invoked.
+    (or custom env parameter) when lpApplicationName is omitted. Resolving bare shell binaries
+    via shutil.which ensures the exact executable on the effective PATH is invoked.
     """
-    if cmd and cmd[0].lower() in ("bash", "bash.exe"):
-        bash_exe = _find_windows_bash()
-        if bash_exe:
-            return [bash_exe] + list(cmd[1:])
-    return cmd
+    if not cmd:
+        return cmd
+    head_lower = cmd[0].lower()
+    stem = choose(head_lower.endswith(".exe"), head_lower[:-4], head_lower)
+    if stem not in _WINDOWS_SHELL_STEMS:
+        return cmd
+    path_env = when_not_none(
+        env,
+        lambda m: next(map(lambda kv: kv[1], star_filter(lambda k, _v: k.upper() == "PATH", m.items())), None),
+    )
+    resolved_exe = _find_windows_shell_executable(stem, path_env=path_env)
+    return branch(
+        resolved_exe is not None,
+        lambda: [resolved_exe, *cmd[1:]],  # type: ignore[list-item]
+        lambda: cmd,
+    )
 
 
 def normalize_windows_drift_env(
@@ -142,11 +176,11 @@ def normalize_windows_drift_env(
     keys explicitly lowercased ensures CreateProcessW passes exact lowercase 'drift_*' names
     to the child process.
     """
-    source_env = base_env if base_env is not None else os.environ
-    return {
-        (k.lower() if k.lower().startswith("drift_") else k): v
-        for k, v in source_env.items()
-    }
+    source_env = branch(base_env is not None, lambda: base_env, lambda: os.environ)  # type: ignore[return-value]
+    return dict(map(
+            lambda kv: (choose(kv[0].lower().startswith("drift_"), kv[0].lower(), kv[0]), kv[1]),
+            source_env.items(),  # type: ignore[union-attr]
+        ))
 
 
 def run_command(
@@ -193,7 +227,8 @@ def run_command(
     kwargs["shell"] = False
 
     if sys.platform == "win32":
-        cmd = _resolve_windows_bash_executable(cmd)
+        # Lifecycle hooks has their command been resolved before, this is for other external command calls.
+        cmd = _resolve_windows_shell_executable(cmd, env=kwargs.get("env"))
         kwargs["env"] = normalize_windows_drift_env(kwargs.get("env"))
 
     cmd_str = shlex.join(cmd)

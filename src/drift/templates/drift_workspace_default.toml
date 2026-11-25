@@ -105,7 +105,7 @@ render_command = "mustache %i %s"
 # This showcases a multi-level dependency tree: envsubst -> mustache -> jinja2.
 input_file = "jinja2.mustache.json"
 
-# Files with name "file.j2" or "file.jinja" will be rendered using jinja2.
+# Files with name "file.j2.suffix" or "file.j2" will be rendered using jinja2.
 suffix = "j2"
 render_command = "jinja2 %s %i"
 

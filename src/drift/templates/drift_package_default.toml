@@ -18,7 +18,7 @@ install_method = "{install_method}"  # Options: "symlink" (symlink) or "copy" (p
 # os = ["linux"]                # Allowed OS: "linux", "darwin", "windows", "freebsd"
 # arch = ["x86_64", "aarch64"]  # Allowed Arch: "x86_64", "arm64", "aarch64"
 # distro = ["arch", "ubuntu"]   # Allowed Linux Distro IDs
-# binaries = ["git"]            # Required binaries in host env PATH
+# binary = ["git"]              # Required binary(ies) in host env PATH
 # env = ["WAYLAND_DISPLAY"]     # Required environment variables when starting drift
 # ip = ["192.168.1.0/24"]       # Matches host LAN IP address (exact, CIDR, or wildcard)
 
@@ -60,14 +60,17 @@ install_method = "{install_method}"  # Options: "symlink" (symlink) or "copy" (p
 # without capturing volatile ambient session noise (SHLVL, OLDPWD, SSH_AUTH_SOCK, etc.).
 
 
-# Lifecycle Hooks (Optional, set to script path or "disable" to turn off)
+# Lifecycle & Custom Hooks (Optional; shorthand string/list, "disable", or per-hook sub-table)
 # Note: All package-internal hook scripts and their dependencies MUST reside within 'drift_hooks/' (e.g. drift_hooks/setup.sh).
 # If a hook is authored as a template (e.g. drift_hooks/health.sh.envst), configure its rendered name (drift_hooks/health.sh).
 # If you want to install hook files or files needed by hooks, create a symlink inside 'drift_hooks/'.
 # Drift automatically resolves and renders matching template files into .drift/hooks/ before executing hooks.
 [hooks]
+# timeout             = 120          # Default scalar timeout in seconds across hooks
+# preflight_check     = true         # Default pre-flight binary/path existence verification
+# failure_is_fatal    = true         # Default rollback fatality for installation hooks (pre/post_install, pre/post_update)
 # probe               = "drift_hooks/check_deps.sh" # Pre-flight requirement check (Exit 0 = Met, Exit != 0 = Unmet)
-# pre_source          = "drift_hooks/pre_source.sh"
+# prepare_source      = "drift_hooks/prepare_source.sh"
 # post_render         = "drift_hooks/post_render.sh"
 # pre_install         = "drift_hooks/bootstrap.sh"
 # post_install        = "drift_hooks/post_install.sh"
@@ -76,13 +79,18 @@ install_method = "{install_method}"  # Options: "symlink" (symlink) or "copy" (p
 # pre_uninstall       = "drift_hooks/pre_uninstall.sh"
 # post_uninstall      = "drift_hooks/post_uninstall.sh"
 # health              = "drift_hooks/health.sh"
-# timeout             = 120
-# failure_is_fatal    = true         # Set false (or list of install hooks) if hook failure shouldn't abort installation
 
-# Windows-Specific Lifecycle Hooks (Optional overrides, e.g. post_install = "disable")
+# Per-Hook Policy Sub-Table Example (co-locates command with timeout, preflight_check, failure_is_fatal)
+# [hooks.post_install]
+# command          = "drift_hooks/post_install.sh"
+# timeout          = 30
+# preflight_check  = true
+# failure_is_fatal = true
+
+# Windows-Specific Hook Overrides (Optional; inherits omitted fields from [hooks] / [hooks.<name>])
 [hooks.windows]
 # probe               = "drift_hooks/check_deps.bat"
-# pre_source          = "drift_hooks/pre_source.ps1"
+# prepare_source      = "drift_hooks/prepare_source.ps1"
 # post_render         = "drift_hooks/post_render.ps1"
 # pre_install         = "drift_hooks/bootstrap.ps1"
 # post_install        = "drift_hooks/post_install.ps1"
@@ -91,8 +99,18 @@ install_method = "{install_method}"  # Options: "symlink" (symlink) or "copy" (p
 # pre_uninstall       = "drift_hooks/pre_uninstall.ps1"
 # post_uninstall      = "drift_hooks/post_uninstall.ps1"
 # health              = "drift_hooks/health.ps1"
-# timeout             = 120
-# failure_is_fatal    = true
+
+# [hooks.windows.post_install]
+# command = "drift_hooks/post_install.ps1"  # Overrides command; inherits timeout/preflight_check/failure_is_fatal
+
+# Custom On-Demand Hooks (`drift hook <pkg> <name>`; default tier = "install")
+# [hooks.custom]
+# reload = "drift_hooks/reload.sh"
+# [hooks.custom.build]
+# tier            = "source"                # Options: "source", "render", or "install" (default)
+# timeout         = 60
+# preflight_check = true
+# command         = "drift_hooks/build.sh"
 
 # ---------------------------------------------------------------------
 # Package-Level Render Engines (Optional Custom Engines or Overrides)

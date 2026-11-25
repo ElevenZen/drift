@@ -6,157 +6,233 @@ Architecture & Call Chain Overview
 
 Layer 1: Declarative Requirements Model & Matchers
     PackageRequirements (Dataclass)
-        - check_requirements(): Evaluates declarative checks against host facts & environment
-        - from_dict(): Factory parser from [package.requirements] dictionary
+        - validate(): Functional multi-error validation of requirement tuple fields
+        - check_requirements(): Evaluates declarative checks against genuine host facts & startup env
+        - create() / from_dict(): Normalization and [package.requirements] table parsers
     match_ip_address(pattern, ip): Evaluates single IP against exact, CIDR, or wildcard
     match_ip_addresses(patterns, host_ips): Evaluates multiple host IPs against patterns
 ===============================================================================
 """
 
+import fnmatch
 import ipaddress
 import os
 import shutil
-from dataclasses import dataclass, field
-from typing import Any, ClassVar, Iterable, List, Optional, Tuple
+from dataclasses import dataclass
+from itertools import product, starmap
+from typing import Any, Callable, ClassVar, Iterable, Mapping, Optional, Tuple
 
 from ..core.exceptions import ConfigError
 from ..core.mixins import AlwaysTruthy
-from ..utils.config_utils import get_first_from, validate_known_keys
+from ..utils.config_utils import load_known_table_fields, parse_string_or_list_field
+from ..utils.env_utils import get_env_path_value
+from ..utils.func_utils import branch, choose, star_filter, when_none
+from ..utils.host_facts import get_cached_system_facts
+
+_FACT_REQUIREMENT_SPECS: Tuple[Tuple[str, str, str], ...] = (
+    ("os", "drift_os", "Host OS"),
+    ("arch", "drift_arch", "Host architecture"),
+    ("distro", "drift_distro", "Linux distribution"),
+)
 
 
 def match_ip_address(pattern: str, ip: str) -> bool:
     """Matches a single IP address against an exact IP, CIDR subnet, or wildcard pattern."""
-    # Exact match
     if pattern == ip:
         return True
-    # Wildcard match (e.g. 192.168.1.* or 10.0.*)
     if "*" in pattern:
-        prefix = pattern.split("*")[0]
-        if ip.startswith(prefix):
-            return True
-    # CIDR subnet match (e.g. 192.168.1.0/24 or 10.0.0.0/8)
+        return fnmatch.fnmatchcase(ip.lower(), pattern.lower())
     if "/" in pattern:
         try:
             net = ipaddress.ip_network(pattern, strict=False)
             addr = ipaddress.ip_address(ip)
-            if addr in net:
-                return True
+            return addr in net
         except (ValueError, TypeError):
-            pass
-    return False
+            return False
+    try:
+        return ipaddress.ip_address(pattern) == ipaddress.ip_address(ip)
+    except (ValueError, TypeError):
+        return False
 
 
 def match_ip_addresses(patterns: Iterable[str], host_ips: Iterable[str]) -> bool:
     """Returns True if any host IP matches any of the given IP patterns."""
-    resolved_host_ips = tuple(host_ips)
-    return any(
-        match_ip_address(p, ip)
-        for p in patterns
-        for ip in resolved_host_ips
+    return any(starmap(match_ip_address, product(patterns, tuple(host_ips))))
+
+
+def _is_valid_requirement_tuple(val: Any) -> bool:
+    """Returns True iff val is a tuple whose elements are all trimmed, non-empty strings."""
+    return isinstance(val, tuple) and all(
+        isinstance(item, str) and bool(item) and item == item.strip()
+        for item in val
     )
 
 
-@dataclass
+def _normalize_create_field(field_name: str, val: Any) -> Tuple[Optional[Tuple[Any, ...]], Optional[str]]:
+    """Normalizes one sequence input in `PackageRequirements.create()`, rejecting bare strings/bytes."""
+    if isinstance(val, (str, bytes, bytearray)) or not isinstance(val, Iterable):
+        return (
+            None,
+            f"'{field_name}' in PackageRequirements.create() must be a sequence of strings, got {type(val).__name__}.",
+        )
+    normalized: Tuple[Any, ...] = tuple(
+        map(lambda item: branch(isinstance(item, str), lambda: item.strip(), lambda: item), val)
+    )
+    return normalized, None
+
+
+@dataclass(frozen=True)
 class PackageRequirements(AlwaysTruthy):
     """Declarative host platform and environment requirements for a package."""
-    IP_KEYS: ClassVar[Tuple[str, ...]] = ("ip", "ips", "ip_addresses")
-    KNOWN_KEYS: ClassVar[Tuple[str, ...]] = (
-        "os",
-        "arch",
-        "distro",
-        "binaries",
-        "env",
-        *IP_KEYS,
-    )
 
-    os: List[str] = field(default_factory=list)
-    arch: List[str] = field(default_factory=list)
-    distro: List[str] = field(default_factory=list)
-    binaries: List[str] = field(default_factory=list)
-    env: List[str] = field(default_factory=list)
-    ip: List[str] = field(default_factory=list)
+    REQUIREMENT_FIELDS: ClassVar[Tuple[str, ...]] = ("os", "arch", "distro", "binary", "env", "ip")
+    KNOWN_KEYS: ClassVar[Tuple[str, ...]] = REQUIREMENT_FIELDS
 
-    def check_requirements(self) -> Tuple[bool, Optional[str]]:
-        """Evaluates declarative requirements against host facts and environment.
+    os: Tuple[str, ...] = ()
+    arch: Tuple[str, ...] = ()
+    distro: Tuple[str, ...] = ()
+    binary: Tuple[str, ...] = ()
+    env: Tuple[str, ...] = ()
+    ip: Tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    @classmethod
+    def create(
+        cls,
+        os: Iterable[str] = (),
+        arch: Iterable[str] = (),
+        distro: Iterable[str] = (),
+        binary: Iterable[str] = (),
+        env: Iterable[str] = (),
+        ip: Iterable[str] = (),
+    ) -> "PackageRequirements":
+        """Normalizes string sequences (rejecting bare strings/bytes and stripping whitespace) into a PackageRequirements."""
+        raw_inputs: Tuple[Tuple[str, Any], ...] = (
+            ("os", os),
+            ("arch", arch),
+            ("distro", distro),
+            ("binary", binary),
+            ("env", env),
+            ("ip", ip),
+        )
+        outcomes: Tuple[Tuple[str, Tuple[Optional[Tuple[Any, ...]], Optional[str]]], ...] = tuple(
+            starmap(lambda name, val: (name, _normalize_create_field(name, val)), raw_inputs)
+        )
+        errs: Tuple[str, ...] = tuple(
+            filter(None, starmap(lambda _name, outcome: outcome[1], outcomes))
+        )
+        if errs:
+            raise ConfigError("\n".join(errs))
+        kwargs = dict(starmap(lambda name, outcome: (name, outcome[0]), outcomes))
+        return cls(**kwargs)  # type: ignore[arg-type]
+
+    def validate(self) -> None:
+        """Validates canonical PackageRequirements invariants across all requirement fields:
+        - Every field in REQUIREMENT_FIELDS (`os`, `arch`, `distro`, `binary`, `env`, `ip`) must be
+          a `tuple` whose elements are all trimmed, non-empty `str` instances.
+        Collects all failing fields in a single pass and raises ConfigError.
+        """
+        field_pairs = map(lambda field_name: (field_name, getattr(self, field_name)), self.REQUIREMENT_FIELDS)
+        invalid_fields = star_filter(
+            lambda _field_name, val: not _is_valid_requirement_tuple(val),
+            field_pairs,
+        )
+        errors: Tuple[str, ...] = tuple(
+            starmap(
+                lambda field_name, _val: f"'{field_name}' under requirements must be a sequence of non-empty strings.",
+                invalid_fields,
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+    def check_requirements(
+        self,
+        facts: Optional[Mapping[str, str]] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Evaluates declarative requirements against genuine host facts and host startup environment.
+
+        Args:
+            facts: Optional authoritative host facts mapping (`drift_os`, `drift_arch`, `drift_distro`,
+                `drift_ip_addresses`). Defaults to `get_cached_system_facts()`.
+            env: Optional host startup environment mapping (`PATH` for `binary`, variable lookup for `env`).
+                Defaults to `os.environ`.
 
         Returns:
-            Tuple of (is_satisfied: bool, failure_reason: Optional[str]).
+            Tuple of `(is_satisfied: bool, failure_reason: Optional[str])`.
         """
-        # 1. Check OS
-        if self.os:
-            current_os = os.environ.get("drift_os", "")
-            if current_os not in self.os:
-                return False, f"Host OS '{current_os}' not in required list: {self.os}"
+        resolved_facts: Mapping[str, str] = when_none(facts, get_cached_system_facts)
+        resolved_env: Mapping[str, str] = when_none(env, lambda: os.environ)
 
-        # 2. Check Architecture
-        if self.arch:
-            current_arch = os.environ.get("drift_arch", "")
-            if current_arch not in self.arch:
-                return False, f"Host architecture '{current_arch}' not in required list: {self.arch}"
+        def _check_fact(field_name: str, fact_key: str, label: str) -> Optional[str]:
+            allowed: Tuple[str, ...] = getattr(self, field_name)
+            if not allowed:
+                return None
+            current = resolved_facts.get(fact_key, "")
+            return choose(
+                current in allowed,
+                None,
+                f"{label} '{current}' not in required list: {allowed}",
+            )
 
-        # 3. Check Linux Distro
-        if self.distro:
-            current_distro = os.environ.get("drift_distro", "")
-            if current_distro not in self.distro:
-                return False, f"Linux distribution '{current_distro}' not in required list: {self.distro}"
+        fact_failure = next(filter(None, starmap(_check_fact, _FACT_REQUIREMENT_SPECS)), None)
+        if fact_failure is not None:
+            return False, fact_failure
 
-        # 4. Check Binaries in PATH
-        for binary in self.binaries:
-            if not shutil.which(binary):
-                return False, f"Required binary '{binary}' not found in PATH"
+        lookup_bin: Callable[[str], Optional[str]] = branch(
+            env is None,
+            lambda: shutil.which,
+            lambda: (lambda b: shutil.which(b, path=get_env_path_value(resolved_env))),
+        )
+        missing_binary = next(filter(lambda b: not lookup_bin(b), self.binary), None)
+        if missing_binary is not None:
+            return False, f"Required binary '{missing_binary}' not found in PATH"
 
-        # 5. Check Environment Variables
-        for env_var in self.env:
-            if not os.environ.get(env_var):
-                return False, f"Required environment variable '{env_var}' is unset or empty"
+        missing_env = next(filter(lambda e: not resolved_env.get(e), self.env), None)
+        if missing_env is not None:
+            return False, f"Required environment variable '{missing_env}' is unset or empty"
 
-        # 6. Check Host LAN IP addresses
         if self.ip:
-            raw_ips = os.environ.get("drift_ip_addresses", "")
-            host_ips = [ip.strip() for ip in raw_ips.split(";") if ip.strip()]
+            raw_ips = resolved_facts.get("drift_ip_addresses", "")
+            host_ips: Tuple[str, ...] = tuple(filter(None, map(str.strip, raw_ips.split(";"))))
             if not match_ip_addresses(self.ip, host_ips):
-                return False, f"Host IP addresses {host_ips} do not match any required IP pattern: {self.ip}"
+                return False, f"Host IP addresses {list(host_ips)} do not match any required IP pattern: {self.ip}"
 
         return True, None
 
     @classmethod
     def from_dict(cls, data: Any, package_name: str = "") -> "PackageRequirements":
         """Parses and validates a PackageRequirements instance from a dictionary."""
+        if data is None:
+            return cls()
+        name_str = choose(bool(package_name), f" for package '{package_name}'", "")
+        if not isinstance(data, dict):
+            raise ConfigError(f"[package.requirements] must be a table{name_str}.")
         if not data:
             return cls()
-        if not isinstance(data, dict):
-            name_str = f" for package '{package_name}'" if package_name else ""
-            raise ConfigError(f"[package.requirements] must be a table{name_str}.")
 
-        name_str = f" for package '{package_name}'" if package_name else ""
-        validate_known_keys(data, cls.KNOWN_KEYS, context="requirements", suffix=name_str)
-
-        def _to_list_str(val: Any, field_name: str) -> List[str]:
-            if val is None:
-                return []
-            if isinstance(val, str):
-                s = val.strip()
-                return [s] if s else []
-            if isinstance(val, (list, tuple)):
-                res = []
-                for item in val:
-                    if not isinstance(item, str):
-                        name_str = f" for package '{package_name}'" if package_name else ""
-                        raise ConfigError(f"Items in '{field_name}' must be strings{name_str}.")
-                    s = item.strip()
-                    if s:
-                        res.append(s)
-                return res
-            name_str = f" for package '{package_name}'" if package_name else ""
-            raise ConfigError(f"'{field_name}' under requirements must be a string or list of strings{name_str}.")
-
-        raw_ip = get_first_from(data, cls.IP_KEYS)
-
-        return cls(
-            os=_to_list_str(data.get("os"), "os"),
-            arch=_to_list_str(data.get("arch"), "arch"),
-            distro=_to_list_str(data.get("distro"), "distro"),
-            binaries=_to_list_str(data.get("binaries"), "binaries"),
-            env=_to_list_str(data.get("env"), "env"),
-            ip=_to_list_str(raw_ip, "ip"),
+        field_parsers: Mapping[str, Callable[[Any], Any]] = dict(
+            map(
+                lambda field_name: (
+                    field_name,
+                    lambda raw_val, fn=field_name: parse_string_or_list_field(
+                        raw_val,
+                        fn,
+                        context="requirements",
+                        suffix=name_str,
+                    ),
+                ),
+                cls.REQUIREMENT_FIELDS,
+            )
         )
+        resolved_kwargs = load_known_table_fields(
+            data,
+            field_parsers,
+            known_keys=cls.KNOWN_KEYS,
+            context="requirements",
+            suffix=name_str,
+        )
+        return cls(**resolved_kwargs)

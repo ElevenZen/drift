@@ -7,7 +7,15 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Dict
 
-from ..utils.path_utils import as_posix
+from ..utils.path_utils import as_posix, check_is_absolute_path
+
+
+def assert_valid_drift_root(drift_root: Any, model_name: str) -> None:
+    """Validates that a model's required drift_root field is a strictly absolute Path."""
+    if not isinstance(drift_root, Path):
+        raise TypeError(f"{model_name}.drift_root must be a Path instance, got {type(drift_root).__name__}.")
+    if not check_is_absolute_path(drift_root):
+        raise ValueError(f"{model_name}.drift_root '{drift_root.as_posix()}' must be an absolute path.")
 
 
 def serialize_for_json(obj: Any) -> Any:
@@ -27,7 +35,11 @@ def serialize_for_json(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {as_posix(k): serialize_for_json(v) for k, v in obj.items()}
     if is_dataclass(obj) and not isinstance(obj, type):
-        return {f.name: serialize_for_json(getattr(obj, f.name)) for f in fields(obj)}
+        return {
+            f.name: serialize_for_json(getattr(obj, f.name))
+            for f in fields(obj)
+            if f.metadata.get("serialize", True)
+        }
     if isinstance(obj, Exception):
         return str(obj) or type(obj).__name__
     return str(obj)
@@ -39,8 +51,12 @@ class SerializableModel:
     """Base dataclass providing automatic dictionary and JSON serialization."""
 
     def to_dict(self) -> Dict[str, Any]:
-        """Converts model to a JSON-serializable dictionary."""
-        return {f.name: serialize_for_json(getattr(self, f.name)) for f in fields(self)}
+        """Converts model to a JSON-serializable dictionary, omitting fields marked serialize=False."""
+        return {
+            f.name: serialize_for_json(getattr(self, f.name))
+            for f in fields(self)
+            if f.metadata.get("serialize", True)
+        }
 
     def to_json(self, indent: int = 2) -> str:
         """Serializes model to a formatted JSON string."""

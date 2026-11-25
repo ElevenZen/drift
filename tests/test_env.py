@@ -26,7 +26,6 @@ from drift.utils.env_utils import (
     resolve_env_configs,
     load_env_settings,
     unload_env_settings,
-    parse_secrets_env,
     parse_env_file,
     parse_env_text,
     env_scope,
@@ -1069,14 +1068,14 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
             }
         }
         from drift.config.package_loader import resolve_and_interpolate_package_config
-        base_dir = Path("/mock/src/my_daemon").resolve()
-        stitched, env_res = resolve_and_interpolate_package_config(pkg_dict, package_name="my_daemon")
-        pkg_cfg = PackageConfig.from_dict(stitched, package_name="my_daemon", base_dir=base_dir)
+        ws = WorkspaceConfig(Path("/mock").resolve())
+        stitched, env_res = resolve_and_interpolate_package_config(pkg_dict, package_name="my_daemon", workspace_config=ws)
+        pkg_cfg = PackageConfig.from_dict(stitched, package_name="my_daemon", workspace_config=ws)
         self.assertEqual(pkg_cfg.name, "my_daemon")
         self.assertEqual(pkg_cfg.package.target_directory, Path("/var/lib/my_daemon"))
         self.assertEqual(pkg_cfg.env_resolve.effective.override["SERVICE_URL"], "http://127.0.0.1:8000")
-        self.assertEqual(pkg_cfg.hooks.post_install, base_dir / ".drift/hooks/start_my_daemon.sh")
-        self.assertEqual(pkg_cfg.hooks.timeout, 45)
+        self.assertEqual(pkg_cfg.hooks.post_install.commands[0].install_path, ws.install_path / "my_daemon" / ".drift/hooks/start_my_daemon.sh")
+        self.assertEqual(pkg_cfg.hooks.post_install.timeout, 45)
 
     def test_package_config_with_direct_env_raises_error(self) -> None:
         """Verifies that direct key-value pairs in package [env] raise ConfigError."""
@@ -1092,7 +1091,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
             }
         }
         with self.assertRaises(ConfigError) as ctx:
-            PackageConfig.from_dict(pkg_dict, package_name="legacy_pkg", base_dir=Path("/test/legacy_pkg").resolve())
+            PackageConfig.from_dict(pkg_dict, package_name="legacy_pkg", workspace_config=WorkspaceConfig(Path("/test").resolve()))
         self.assertIn("Unsupported key 'LEGACY_VAR' in [env] in package 'legacy_pkg'", str(ctx.exception))
         self.assertIn("Expected [env.override], [env.secrets], [env.default], or [env.fallback]", str(ctx.exception))
 
@@ -1133,7 +1132,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         ws = WorkspaceConfig(
             drift_root=self.drift_root,
             workspace=WorkspaceSectionConfig(
-                default_target_directory=Path("/target"),
+                default_target_directory=Path("/target").resolve(),
             ),
             packages_enable={},
             packages_enable_default=True,
@@ -1170,7 +1169,6 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         stitched, env_res = resolve_and_interpolate_package_config(pkg_dict, package_name="my_pkg", workspace_config=ws)
         pkg_cfg = PackageConfig.from_dict(stitched,
                                           package_name="my_pkg",
-                                          base_dir=self.drift_root / "src" / "my_pkg",
                                           source_files=[pkg_toml_path],
                                           workspace_config=ws)
         self.assertEqual(pkg_cfg.name, "my_pkg")
@@ -1181,8 +1179,8 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         # Fallback filled unset blanks
         self.assertEqual(pkg_cfg.env_resolve.effective.fallback["FALLBACK_VAR"], "fallback_val")
         # Hook path was interpolated and normalized to stage base (install directory for post_install)
-        self.assertEqual(pkg_cfg.hooks.post_install, self.drift_root / "install" / "my_pkg" / ".drift" / "hooks" / "post.sh")
-        self.assertEqual(pkg_cfg.hooks.get_relative_path("post_install"), Path("drift_hooks/post.sh"))
+        self.assertEqual(pkg_cfg.hooks.post_install.commands[0].install_path, self.drift_root / "install" / "my_pkg" / ".drift" / "hooks" / "post.sh")
+        self.assertEqual(pkg_cfg.hooks.post_install.commands[0].internal_script_relpath, Path("post.sh"))
 
     def test_package_config_facts_with_custom_workspace_config(self) -> None:
         """Verifies that custom workspace paths (e.g. custom_src, custom_render, custom_install) populate package facts."""
@@ -1197,7 +1195,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
                 render_directory=Path("custom_render"),
                 install_directory=Path("custom_install"),
                 backup_directory=Path("custom_backup"),
-                default_target_directory=Path("/target"),
+                default_target_directory=Path("/target").resolve(),
                 default_install_method=InstallMethod.SYMLINK,
             ),
             packages_enable={},
@@ -1220,19 +1218,17 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         stitched, env_res = resolve_and_interpolate_package_config(pkg_dict, package_name="custom_pkg", workspace_config=ws)
         pkg_cfg = PackageConfig.from_dict(stitched,
                                           package_name="custom_pkg",
-                                          base_dir=self.drift_root / "custom_src" / "custom_pkg",
                                           workspace_config=ws)
         self.assertEqual(pkg_cfg.env_resolve.effective.override["SRC"], (self.drift_root / "custom_src" / "custom_pkg").as_posix())
         self.assertEqual(pkg_cfg.env_resolve.effective.override["RENDER"], (self.drift_root / "custom_render" / "custom_pkg").as_posix())
         self.assertEqual(pkg_cfg.env_resolve.effective.override["INSTALL"], (self.drift_root / "custom_install" / "custom_pkg").as_posix())
 
-    def test_package_config_without_workspace_config_leaves_dir_facts_unset(self) -> None:
-        """Verifies that when workspace_config is not provided, 'dir' facts are unset."""
+    def test_package_config_with_default_workspace_config_populates_dir_facts(self) -> None:
+        """Verifies that a default WorkspaceConfig populates all package facts."""
         from drift.config.package_config import PackageConfig
         from drift.config.package_loader import resolve_and_interpolate_package_config
-        from drift.core.exceptions import ConfigError
 
-        # drift_package_name is always set
+        ws = WorkspaceConfig(self.drift_root)
         pkg_dict_name_only = {
             "package": {
                 "name": "my_pkg",
@@ -1240,29 +1236,16 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
             "env": {
                 "override": {
                     "NAME_REF": "${drift_package_name}",
-                }
-            }
-        }
-        stitched, env_res = resolve_and_interpolate_package_config(pkg_dict_name_only, package_name="my_pkg", workspace_config=None)
-        pkg_cfg = PackageConfig.from_dict(stitched,
-                                          package_name="my_pkg",
-                                          base_dir=self.drift_root / "src" / "my_pkg")
-        self.assertEqual(pkg_cfg.env_resolve.effective.override["NAME_REF"], "my_pkg")
-
-        # Referencing dir facts without workspace_config raises ConfigError
-        pkg_dict_dir_ref = {
-            "package": {
-                "name": "my_pkg",
-            },
-            "env": {
-                "override": {
                     "SRC_REF": "${drift_package_source_dir}",
                 }
             }
         }
-        with self.assertRaises(ConfigError) as ctx:
-            resolve_and_interpolate_package_config(pkg_dict_dir_ref, package_name="my_pkg", workspace_config=None)
-        self.assertIn("drift_package_source_dir", str(ctx.exception))
+        stitched, env_res = resolve_and_interpolate_package_config(pkg_dict_name_only, package_name="my_pkg", workspace_config=ws)
+        pkg_cfg = PackageConfig.from_dict(stitched,
+                                          package_name="my_pkg",
+                                          workspace_config=ws)
+        self.assertEqual(pkg_cfg.env_resolve.effective.override["NAME_REF"], "my_pkg")
+        self.assertEqual(pkg_cfg.env_resolve.effective.override["SRC_REF"], (self.drift_root / "src" / "my_pkg").as_posix())
 
     def test_package_config_fallback_references_drift_package_source_dir(self) -> None:
         """Verifies that [env.fallback] can reference ${drift_package_source_dir} and respect precedence."""
@@ -1278,7 +1261,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
                 render_directory=Path("render"),
                 install_directory=Path("install"),
                 backup_directory=Path("backup"),
-                default_target_directory=Path("/target"),
+                default_target_directory=Path("/target").resolve(),
                 default_install_method=InstallMethod.SYMLINK,
             ),
             packages_enable={},
@@ -1304,7 +1287,6 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         stitched, env_res = resolve_and_interpolate_package_config(pkg_dict, package_name="pkg_fallback_test", workspace_config=ws)
         pkg_cfg = PackageConfig.from_dict(stitched,
                                           package_name="pkg_fallback_test",
-                                          base_dir=self.drift_root / "src" / "pkg_fallback_test",
                                           workspace_config=ws)
         expected_src = (self.drift_root / "src" / "pkg_fallback_test").as_posix()
         self.assertEqual(pkg_cfg.env_resolve.effective.fallback["FALLBACK_SRC_DIR"], expected_src)
@@ -1330,7 +1312,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
                 render_directory=Path("render"),
                 install_directory=Path("install"),
                 backup_directory=Path("backup"),
-                default_target_directory=Path("/target"),
+                default_target_directory=Path("/target").resolve(),
                 default_install_method=InstallMethod.SYMLINK,
             ),
             packages_enable={},
@@ -1363,11 +1345,10 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         self.assertNotIn("${drift_package_source_dir}", rendered_content)
         self.assertIn((Path(expected_src) / "my_target").as_posix(), rendered_content)
 
-        # 3. Load from rendered file directly (without workspace config)
+        # 3. Load from rendered file directly
         rendered_cfg = PackageConfig.from_rendered_file(
             rendered_toml_path,
             package_name="pkg_stitched_test",
-            package_dir=self.drift_root / "render" / "pkg_stitched_test",
             workspace_config=ws,
         )
         self.assertEqual(rendered_cfg.package.target_directory, Path(expected_src) / "my_target")
@@ -2048,24 +2029,26 @@ class TestSystemFactsHierarchy(unittest.TestCase):
 class TestEnvParsingAndAliasing(unittest.TestCase):
     """Unit tests for parse_env_dict, subtable aliasing, and EnvConfig serialization."""
 
-    def test_parse_env_dict_supports_subtable_aliases(self) -> None:
-        """[env.override] and alias [env.overwrite] in the same dict are merged seamlessly."""
+    def test_parse_env_dict_rejects_removed_overwrite_alias_with_hint(self) -> None:
+        """[env.overwrite] is rejected with a 'Did you mean [env.override]?' hint; canonical sub-tables parse cleanly."""
         from drift.utils.env_utils import parse_env_dict
+        from drift.core.exceptions import ConfigError
 
         data = {
-            "override": {"KEY_A": "from_override", "SHARED": "override_val"},
-            "overwrite": {"KEY_B": "from_overwrite", "SHARED": "overwrite_val"},
+            "override": {"KEY_A": "from_override"},
             "secrets": {"SEC": "secret_val"},
             "default": {"DEF": "default_val"},
             "fallback": {"FB": "fallback_val"},
         }
         cfg = parse_env_dict(data)
         self.assertEqual(cfg.override["KEY_A"], "from_override")
-        self.assertEqual(cfg.override["KEY_B"], "from_overwrite")
-        self.assertEqual(cfg.override["SHARED"], "overwrite_val")
         self.assertEqual(cfg.secrets["SEC"], "secret_val")
         self.assertEqual(cfg.default["DEF"], "default_val")
         self.assertEqual(cfg.fallback["FB"], "fallback_val")
+
+        with self.assertRaises(ConfigError) as cm:
+            parse_env_dict({"overwrite": {"KEY_B": "val"}})
+        self.assertIn("Did you mean '[env.override]'?", str(cm.exception))
 
     def test_parse_env_dict_rejects_non_dict_subtable(self) -> None:
         """Passing a non-dict to a subtable (e.g. override = 'string') raises ConfigError."""
@@ -2235,7 +2218,7 @@ class TestSecretsMaskingInLogs(unittest.TestCase):
         set_test_mode(True, enable_logging=True)
         try:
             ws = WorkspaceConfig(
-                drift_root=Path("/mock/root"),
+                drift_root=Path("/mock/root").resolve(),
                 env_resolve=EnvResolve(
                     effective=EnvConfig(
                         secrets={"WS_API_KEY": "super_secret_ws_key"},
@@ -2243,16 +2226,21 @@ class TestSecretsMaskingInLogs(unittest.TestCase):
                     )
                 ),
             )
-            pkg = PackageConfig(
+            from tests.test_utils import make_test_package_context
+            pkg = PackageConfig.create(
                 PackageSectionConfig(name="mask_pkg"),
-                env_resolve=EnvResolve(
-                    current=EnvConfig(
-                        secrets={"PKG_SECRET_TOKEN": "vault_token_777"},
-                        default={"LOCAL_SETTING": "custom_val"},
-                    )
+                ctx=make_test_package_context(
+                    package_name="mask_pkg",
+                    drift_root=ws.drift_root,
+                    env_resolve=EnvResolve(
+                        current=EnvConfig(
+                            secrets={"PKG_SECRET_TOKEN": "vault_token_777"},
+                            default={"LOCAL_SETTING": "custom_val"},
+                        )
+                    ),
                 ),
             )
-            pkg.compute_effective_envs(ws)
+            pkg = pkg.with_workspace(ws)
 
             with self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
                 with pkg.package_envs():
@@ -2285,60 +2273,79 @@ class TestPackageConfigEnvResolveEdgeCases(unittest.TestCase):
         from drift.config.package_config import PackageConfig
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
 
+        custom_target = Path("/custom/pkg/target").resolve()
         ws = WorkspaceConfig(
-            drift_root=Path("/mock/drift"),
+            drift_root=Path("/mock/drift").resolve(),
             workspace=WorkspaceSectionConfig(
-                default_target_directory=Path("/default/target"),
+                default_target_directory=Path("/default/target").resolve(),
                 default_install_method=InstallMethod.SYMLINK,
             ),
         )
 
         from drift.config.package_config import PackageConfig, PackageSectionConfig
-        pkg = PackageConfig(
+        from tests.test_utils import make_test_package_context
+        pkg = PackageConfig.create(
             PackageSectionConfig(
                 name="custom_pkg",
-                target_directory=Path("/custom/pkg/target"),
+                target_directory=custom_target,
                 install_method=InstallMethod.COPY,
-            )
+            ),
+            ctx=make_test_package_context(
+                package_name="custom_pkg",
+                drift_root=ws.drift_root,
+                target_dir=custom_target,
+            ),
         )
 
         facts = pkg.get_drift_package_facts(ws)
         self.assertEqual(facts["drift_package_name"], "custom_pkg")
-        self.assertEqual(facts["drift_package_target_dir"], "/custom/pkg/target")
+        self.assertEqual(facts["drift_package_target_dir"], custom_target.as_posix())
         self.assertEqual(facts["drift_package_install_method"], "copy")
         self.assertEqual(facts["drift_package_source_dir"], (ws.source_path / "custom_pkg").as_posix())
 
-    def test_package_compute_effective_envs_standalone_vs_workspace(self) -> None:
-        """compute_effective_envs resolves against workspace effective envs when provided and standalone when None."""
+    def test_package_with_workspace_resolves_effective_envs_immutably(self) -> None:
+        """with_workspace resolves against workspace effective envs without mutating the original PackageConfig."""
         from drift.config.package_config import PackageConfig, PackageSectionConfig
+        from drift.config.package_context import PackageContext
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
 
         ws = WorkspaceConfig(
-            drift_root=Path("/mock/drift"),
+            drift_root=Path("/mock/drift").resolve(),
             workspace=WorkspaceSectionConfig(
-                default_target_directory=Path("/default/target"),
+                default_target_directory=Path("/default/target").resolve(),
             ),
             env_resolve=resolve_env_configs(EnvConfig(default={"WS_GLOBAL_VAR": "ws_val"})),
         )
 
-        pkg = PackageConfig(
+        from tests.test_utils import make_test_package_context
+        pkg = PackageConfig.create(
             PackageSectionConfig(name="demo_pkg"),
-            env_resolve=EnvResolve(current=EnvConfig(override={"PKG_VAR": "${WS_GLOBAL_VAR}_extended"})),
+            ctx=make_test_package_context(
+                package_name="demo_pkg",
+                drift_root=ws.drift_root,
+                env_resolve=EnvResolve(current=EnvConfig(override={"PKG_VAR": "${WS_GLOBAL_VAR}_extended"})),
+            ),
         )
 
-        # 1. With workspace_config -> WS_GLOBAL_VAR is resolved
-        pkg.compute_effective_envs(ws)
-        self.assertEqual(pkg.env_resolve.effective.override["PKG_VAR"], "ws_val_extended")
-        self.assertEqual(pkg.env_resolve.effective.default["WS_GLOBAL_VAR"], "ws_val")
+        # 1. With workspace_config -> WS_GLOBAL_VAR is resolved on returned copy; original pkg stays unmutated
+        resolved_pkg = pkg.with_workspace(ws)
+        self.assertIsNot(resolved_pkg, pkg)
+        self.assertEqual(pkg.env_resolve.effective.override, {})
+        self.assertEqual(resolved_pkg.env_resolve.effective.override["PKG_VAR"], "ws_val_extended")
+        self.assertEqual(resolved_pkg.env_resolve.effective.default["WS_GLOBAL_VAR"], "ws_val")
 
-        # 2. Standalone without workspace_config -> referencing WS_GLOBAL_VAR raises ConfigError
+        # 2. With empty workspace_config -> referencing WS_GLOBAL_VAR raises ConfigError
         from drift.core.exceptions import ConfigError
-        standalone_pkg = PackageConfig(
+        standalone_pkg = PackageConfig.create(
             PackageSectionConfig(name="demo_pkg"),
-            env_resolve=EnvResolve(current=EnvConfig(override={"PKG_VAR": "${WS_GLOBAL_VAR}_extended"})),
+            ctx=make_test_package_context(
+                package_name="demo_pkg",
+                drift_root=ws.drift_root,
+                env_resolve=EnvResolve(current=EnvConfig(override={"PKG_VAR": "${WS_GLOBAL_VAR}_extended"})),
+            ),
         )
         with self.assertRaises(ConfigError):
-            standalone_pkg.compute_effective_envs(None)
+            standalone_pkg.with_workspace(WorkspaceConfig(Path("/mock/drift")))
 
 
 class TestEnvImpactUnit(unittest.TestCase):
@@ -2491,15 +2498,16 @@ class TestEnvResolveUnit(unittest.TestCase):
         self.assertEqual(res.impact.overrides["drift_os"], "forced_os")
         self.assertEqual(res.impact.overrides["drift_user"], "tester")
 
-    def test_env_resolve_explicit_impact_override(self) -> None:
-        """Passing explicit impact overrides automatic build_impact."""
-        custom_impact = EnvImpact(overrides={"EXPLICIT": "yes"})
-        res = EnvResolve(
-            effective=EnvConfig(override={"SHOULD_BE_IGNORED": "no"}),
-            impact=custom_impact,
+    def test_env_resolve_cached_property_impact_consistency(self) -> None:
+        """EnvResolve.impact is a cached_property derived consistently from effective and all_facts without object.__setattr__."""
+        res = EnvResolve.create(
+            effective=EnvConfig(override={"DERIVED": "yes"}, default={"DEF": "val"}),
+            all_facts={"drift_os": "linux"},
         )
-        self.assertEqual(res.impact, custom_impact)
-        self.assertEqual(res.impact.overrides, {"EXPLICIT": "yes"})
+        first_impact = res.impact
+        self.assertIs(res.impact, first_impact)
+        self.assertEqual(first_impact.overrides, {"drift_os": "linux", "DERIVED": "yes"})
+        self.assertEqual(first_impact.defaults, {"DEF": "val"})
 
 
 class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
@@ -2568,7 +2576,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
         # 3. Custom plaintext secrets_file without decrypt_command
         custom_plain = self.config_dir / "custom_secrets.env"
         custom_plain.write_text("CUSTOM_SECRET=plain_ok\n", encoding="utf-8")
-        cfg_plain = SecretsConfig(secrets_file="custom_secrets.env")
+        cfg_plain = SecretsConfig.create(secrets_file="custom_secrets.env")
         self.assertEqual(
             fetch_workspace_secrets(self.drift_root, cfg_plain),
             {"CUSTOM_SECRET": "plain_ok"},
@@ -2576,14 +2584,14 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
 
         # 4. Missing custom secrets_file raises ConfigError
         with self.assertRaises(ConfigError) as ctx_missing:
-            fetch_workspace_secrets(self.drift_root, SecretsConfig(secrets_file="nonexistent.env"))
+            fetch_workspace_secrets(self.drift_root, SecretsConfig.create(secrets_file="nonexistent.env"))
         self.assertIn("Secrets file not found", str(ctx_missing.exception))
 
         # 5. Binary / non-UTF-8 secrets_file without decrypt_command raises ConfigError
         binary_file = self.config_dir / "encrypted.bin"
         binary_file.write_bytes(b"\x80\xfe\xff\x00invalid_utf8")
         with self.assertRaises(ConfigError) as ctx_bin:
-            fetch_workspace_secrets(self.drift_root, SecretsConfig(secrets_file="encrypted.bin"))
+            fetch_workspace_secrets(self.drift_root, SecretsConfig.create(secrets_file="encrypted.bin"))
         self.assertIn("Failed to read or decode secrets file", str(ctx_bin.exception))
 
         # 6. Malformed line without '=' in plain secrets file raises ConfigError
@@ -2616,7 +2624,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
             "print(s)\n",
             encoding="utf-8",
         )
-        cfg_both = SecretsConfig(
+        cfg_both = SecretsConfig.create(
             decrypt_command=f'"{py_exe}" "{script_both.as_posix()}" %i %s',
             secrets_file="vault.enc",
             key_file="master.key",
@@ -2627,7 +2635,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
         )
 
         # 2. %s only (no key_file)
-        cfg_s_only = SecretsConfig(
+        cfg_s_only = SecretsConfig.create(
             decrypt_command=[py_exe, "-c", "import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_text())", "%s"],
             secrets_file="vault.enc",
         )
@@ -2637,7 +2645,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
         )
 
         # 3. %i only (no secrets_file)
-        cfg_i_only = SecretsConfig(
+        cfg_i_only = SecretsConfig.create(
             decrypt_command=[py_exe, "-c", "import pathlib, sys; print('LOADED_KEY=' + pathlib.Path(sys.argv[1]).read_text().strip())", "%i"],
             key_file="master.key",
         )
@@ -2647,7 +2655,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
         )
 
         # 4. Keyless / fileless command (neither secrets_file nor key_file)
-        cfg_command_only = SecretsConfig(
+        cfg_command_only = SecretsConfig.create(
             decrypt_command=[py_exe, "-c", "print('DYNAMIC_SECRET=from_agent')"],
         )
         self.assertEqual(
@@ -2659,19 +2667,19 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
         with self.assertRaises(ConfigError):
             fetch_workspace_secrets(
                 self.drift_root,
-                SecretsConfig(decrypt_command=[py_exe, "-c", "pass", "%s"], secrets_file="missing.enc"),
+                SecretsConfig.create(decrypt_command=[py_exe, "-c", "pass", "%s"], secrets_file="missing.enc"),
             )
         with self.assertRaises(ConfigError):
             fetch_workspace_secrets(
                 self.drift_root,
-                SecretsConfig(decrypt_command=[py_exe, "-c", "pass", "%i"], key_file="missing.key"),
+                SecretsConfig.create(decrypt_command=[py_exe, "-c", "pass", "%i"], key_file="missing.key"),
             )
 
         # 6. Failing decrypt_command raises ConfigError
         with self.assertRaises(ConfigError) as ctx_fail:
             fetch_workspace_secrets(
                 self.drift_root,
-                SecretsConfig(decrypt_command=[py_exe, "-c", "import sys; sys.stderr.write('bad key\\n'); sys.exit(2)"]),
+                SecretsConfig.create(decrypt_command=[py_exe, "-c", "import sys; sys.stderr.write('bad key\\n'); sys.exit(2)"]),
             )
         self.assertIn("bad key", str(ctx_fail.exception))
 
@@ -2779,6 +2787,28 @@ OVERRIDDEN_BY_PKG = "pkg_secret_val"
         self.assertEqual(res_warm.status, "SUCCESS")
         self.assertEqual(res_warm.packages[0].status, "UP_TO_DATE")
         self.assertFalse(res_warm.packages[0].has_changes)
+
+    def test_parse_env_dict_aggregates_all_invalid_keys_and_subtable_errors(self) -> None:
+        """Verifies parse_env_dict aggregates unknown keys, non-table sections, and non-scalar entries."""
+        from drift.core.exceptions import ConfigError
+        from drift.utils.env_utils import parse_env_dict
+
+        with self.assertRaises(ConfigError) as cm:
+            parse_env_dict(
+                {
+                    "BAD_KEY_1": "x",
+                    "BAD_KEY_2": "y",
+                    "override": "not_a_table",
+                    "default": {"NESTED": {"bad": 1}, "LIST_VAL": ["a", "b"]},
+                },
+                context_desc="test env",
+            )
+        err = str(cm.exception)
+        self.assertIn("Unsupported key 'BAD_KEY_1'", err)
+        self.assertIn("Unsupported key 'BAD_KEY_2'", err)
+        self.assertIn("[env.override] must be a table", err)
+        self.assertIn("entry 'NESTED' must be a scalar value", err)
+        self.assertIn("entry 'LIST_VAL' must be a scalar value", err)
 
 
 if __name__ == "__main__":

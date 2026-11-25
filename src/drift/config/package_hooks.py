@@ -1,643 +1,754 @@
-"""Package lifecycle hooks configuration, path normalization, and execution.
+"""Package lifecycle and custom hooks registry, pre-flight inspection, and trigger facade.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 1: Hook Model, Path Normalization & Execution Triggers
-    PackageHooks (Dataclass)
-        - validate(): Schema and field integrity checks
-        - from_dict(): Factory parser with stage base directory resolution
-        - get_relative_path(): Package-internal relative path inspector
-        - trigger(), trigger_probe(), trigger_pre_source(), ...: Execution wrappers
-        - assert_hooks_exist(): Read-only validation guard for hook files
-    normalize_hook_value(val, base_dir): Normalizes hook string/Path or disabled state
+Pipeline Architecture:
+    1. Ingestion & Alignment (PackageHooks.from_dict / PackageHooks.create)
+       ├─ Delegates raw TOML [hooks] validation, platform override resolution, and
+       │    single-pass tokenization to compile_hook_specs_from_dict (hook_table_parser.py).
+       └─ Aligns HookSpecs to (ctx, tier), wraps specs in MappingProxyType, and
+            validates registry alignment in __post_init__ via PackageHooks.validate().
+
+    2. Pre-Flight Inspection & Guards (check_missing_hooks / assert_hooks_exist)
+       ├─ INTERNAL_SCRIPT: always verifies existence in drift_hooks/ (SOURCE) or
+       │    .drift/hooks/ (RENDER/INSTALL).
+       ├─ EXTERNAL_SCRIPT: when spec.preflight_check is True, verifies host file or
+       │    payload delivery (_check_is_external_script_satisfied_by_payload when
+       │    will_install_payload=True).
+       └─ SYSTEM_BINARY: when spec.preflight_check is True, verifies binary on
+            effective PATH via shutil.which.
+
+    3. Execution Dispatch (trigger / trigger_*)
+       ├─ trigger(..., tier=PackageTier.SOURCE) / trigger_probe / trigger_prepare_source
+       │    -> routes automatically through execute_source_hook_spec for on-the-fly
+       │    template compilation into the render sandbox.
+       └─ trigger(..., tier=RENDER|INSTALL) / trigger_post_render / trigger_pre_install / ...
+            -> scopes package_envs (when load_envs=True) and runs execute_hook_spec.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Atomic Models & Table Parser (re-exported from hook_models.py / hook_table_parser.py)
+        HookCommandKind, HookCommand, HookSpec, compile_hook_specs_from_dict
+
+    Layer 2: Pre-Flight Payload & Command Inspection Helpers
+        _check_rendered_payload_contains, _check_source_payload_contains,
+        _check_hook_runs_while_payload_installed,
+        _check_is_external_script_satisfied_by_payload, _check_single_command_missing,
+        _collect_registry_entry_errors
+
+    Layer 3: PackageHooks Registry & Trigger Facade
+        PackageHooks
 ===============================================================================
 """
 
-import logging
-import os
-import sys
+from __future__ import annotations
+
+from contextlib import contextmanager
+import dataclasses
 from dataclasses import dataclass, field
+from itertools import chain, starmap
 from pathlib import Path
+import shutil
+import tempfile
+from types import MappingProxyType
 from typing import (
     Any,
-    ClassVar,
     Dict,
+    FrozenSet,
+    Iterator,
     List,
+    Mapping,
     Optional,
     Sequence,
-    Set,
     Tuple,
-    Union,
     TYPE_CHECKING,
 )
 
-from ..core.constants import (
-    DEFAULT_HOOK_TIMEOUT,
-    DRIFT_HOOKS_DIR_NAME,
-    DRIFT_INTERNAL_DIR_NAME,
-    DRIFT_INTERNAL_HOOKS_DIR_NAME,
-    HOOK_CONFIG_OPTION_SET,
-    INSTALLATION_HOOK_NAMES,
-    LIFECYCLE_HOOK_NAMES,
-    WINDOWS_PLATFORM_ALIASES,
-)
+from ..core.constants import PackageTier
 from ..core.exceptions import ConfigError, HookMissingError
 from ..core.mixins import AlwaysTruthy
 from ..models import HookResult
-from ..utils.path_utils import check_is_partially_anchored_path, is_relative_to
-from ..utils.config_utils import get_first_from, validate_known_keys
+from ..utils.config_utils import check_field_types
+from ..utils.func_utils import branch, choose, star_filter, when_none
+from ..utils.path_utils import decode_dot_prefix, is_relative_to
+from .hook_models import HookCommand, HookCommandKind, HookSpec
+from .hook_table_parser import compile_hook_specs_from_dict
+from .package_context import PackageContext
 
 if TYPE_CHECKING:
     from ..hooks.lifecycle_hooks import HookExecFlags
-    from .package_config import PackageConfig
-    from .workspace_config import WorkspaceConfig
+    from ..render.render_cache import RenderCache
 
-logger = logging.getLogger(__name__)
+__all__ = [
+    "HookCommandKind",
+    "HookCommand",
+    "HookSpec",
+    "PackageHooks",
+]
+
+# Hooks that run while the package payload is present at target_dir (custom hooks with default_tier == INSTALL are also included).
+# `post_uninstall` is intentionally excluded: the payload has already been removed when it runs.
+_PAYLOAD_PRESENT_HOOK_NAMES: FrozenSet[str] = frozenset({
+    "post_install",
+    "post_update",
+    "pre_uninstall",
+    "health",
+})
 
 
-def normalize_hook_value(
-    val: Optional[Union[str, Path]],
-    base_dir: Optional[Path] = None,
-) -> Optional[Path]:
-    """Normalizes a lifecycle hook configuration value to Optional[Path].
+# =============================================================================
+# Layer 2: Pre-Flight Payload & Command Inspection Helpers
+# =============================================================================
 
-    Returns None if val is None, empty string "", or "disable" / "disabled" (case-insensitive).
-    If base_dir is provided and the path is relative, resolves to absolute Path.
+def _check_rendered_payload_contains(payload_dir: Path, payload_rel: Path) -> bool:
+    """Checks a rendered payload tier (`render/<pkg>` or `install/<pkg>`) for a `dot-`-encoded payload file."""
+    return (payload_dir / payload_rel).is_file()
+
+
+def _check_source_payload_contains(ctx: PackageContext, payload_rel: Path) -> bool:
+    """Checks the source payload, where a delivered file may still be an unrendered template (e.g. `foo.tmpl`)."""
+    return ctx.render_engines.find_source_file_for_rendered_names(
+        ctx.source_payload_dir / payload_rel.parent,
+        [payload_rel.name],
+    ) is not None
+
+
+def _check_hook_runs_while_payload_installed(spec: HookSpec) -> bool:
+    """Returns True when `spec` executes at a lifecycle stage where the package payload is live on `target_dir`.
+
+    Lifecycle timeline relative to payload delivery on `target_dir`:
+    - Before payload delivery (`probe`, `prepare_source`, `post_render`, `pre_install`, and newly added files in `pre_update`):
+      payload files have not been linked/copied to `target_dir` yet -> `False`.
+    - While payload is live (`post_install`, `post_update`, `pre_uninstall`, `health`, and `INSTALL`-tier custom hooks):
+      payload files are present on `target_dir` -> `True`.
+    - After payload removal (`post_uninstall`): payload files have already been deleted from `target_dir` -> `False`.
     """
-    if val is None:
-        return None
-    if isinstance(val, (str, Path)):
-        s = str(val).strip()
-        if s == "" or s.lower() in ("disable", "disabled"):
-            return None
-        p = Path(s)
-        if check_is_partially_anchored_path(p):
-            raise ConfigError(f"Hook path '{val}' must be a relative or valid absolute Path.")
-        if p.anchor or base_dir is None:
-            return p
-        return (Path(base_dir) / p).resolve()
-    raise ConfigError(f"Hook value must be a string or Path, got {type(val).__name__}")
+    return (
+        spec.hook_name in _PAYLOAD_PRESENT_HOOK_NAMES
+        or (spec.is_custom and spec.default_tier == PackageTier.INSTALL)
+    )
 
 
-@dataclass
-class PackageHooks(AlwaysTruthy):
-    """Encapsulates lifecycle hook configurations and execution methods for a package."""
-    probe: Optional[Path] = None
-    pre_source: Optional[Path] = None
-    pre_install: Optional[Path] = None
-    post_install: Optional[Path] = None
-    pre_update: Optional[Path] = None
-    post_update: Optional[Path] = None
-    pre_uninstall: Optional[Path] = None
-    post_uninstall: Optional[Path] = None
-    post_render: Optional[Path] = None
-    health: Optional[Path] = None
-    timeout: int = DEFAULT_HOOK_TIMEOUT
-    failure_is_fatal: Union[bool, List[str]] = True
-    _relative_paths: Dict[str, Optional[Path]] = field(default_factory=dict, repr=False)
-    _package_config: Optional["PackageConfig"] = field(default=None, repr=False, compare=False)
+def _check_is_external_script_in_package_payload(
+    ext_path: Path,
+    spec: HookSpec,
+) -> bool:
+    """Checks whether `ext_path` maps to a payload file inside `spec.ctx.target_dir` owned by this package."""
+    if not is_relative_to(ext_path, spec.ctx.target_dir):
+        return False
+    rel_to_target = ext_path.relative_to(spec.ctx.target_dir)
+    if rel_to_target == Path("."):
+        return False
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in LIFECYCLE_HOOK_NAMES:
-            value = normalize_hook_value(value)
-        super().__setattr__(name, value)
+    # All tiers (src/, render/, install/) store hidden files with the `dot-` prefix; only delivery
+    # (install/ -> target_dir) translates `dot-x` back to `.x`. So `.config/x` lives at `dot-config/x`.
+    payload_rel = decode_dot_prefix(rel_to_target)
+    return branch(
+        spec.tier == PackageTier.SOURCE,
+        lambda: _check_source_payload_contains(spec.ctx, payload_rel),
+        lambda: _check_rendered_payload_contains(spec.pkg_tier_dir, payload_rel),
+    )
 
-    def get_relative_path(self, hook_name: str) -> Optional[Path]:
-        """Returns the relative path of a package-internal hook, or None if external/unset."""
-        return self._relative_paths.get(hook_name)
 
-    @property
-    def configured_relative_paths(self) -> Set[str]:
-        """Returns the set of POSIX relative path strings for all package-internal hooks."""
-        return {p.as_posix() for p in self._relative_paths.values() if p is not None}
+def _check_is_external_script_satisfied_by_payload(
+    ext_path: Path,
+    spec: HookSpec,
+    will_install_payload: bool,
+) -> bool:
+    """Checks whether an EXTERNAL_SCRIPT under target_dir will be delivered by this package's payload.
 
-    @property
-    def package_config(self) -> Optional["PackageConfig"]:
-        return self._package_config
+    Requires two orthogonal conditions:
+    1. Workflow intent (`will_install_payload`): the caller is staging/installing payload onto `target_dir` (`enable_install=True`).
+    2. Hook timeline (`_check_hook_runs_while_payload_installed`): `spec` runs *after* payload delivery and *before* payload removal.
+    """
+    return (
+        will_install_payload
+        and _check_hook_runs_while_payload_installed(spec)
+        and _check_is_external_script_in_package_payload(ext_path, spec)
+    )
 
-    @package_config.setter
-    def package_config(self, value: Optional["PackageConfig"]) -> None:
-        self._package_config = value
 
-    def is_failure_fatal(self, hook_name: str) -> bool:
-        """Returns whether failure of the specified hook is fatal to installation."""
-        if hook_name not in INSTALLATION_HOOK_NAMES:
-            return False
-        if isinstance(self.failure_is_fatal, bool):
-            return self.failure_is_fatal
-        if isinstance(self.failure_is_fatal, (list, tuple, set)):
-            return hook_name in self.failure_is_fatal
-        return True
+def _check_single_command_missing(
+    cmd: HookCommand,
+    spec: HookSpec,
+    effective_path: Optional[str],
+    will_install_payload: bool = False,
+) -> Optional[Tuple[str, Path, str]]:
+    """Inspects a single HookCommand in `spec.tier` and returns `(hook_name, path_or_exe, reason)` if missing/invalid."""
+    hook_name = spec.hook_name
+    pkg_name = spec.ctx.package_name
+    hook_label = choose(spec.is_custom, "Custom hook", "Lifecycle hook")
 
-    @staticmethod
-    def _validate_failure_is_fatal(
-        val: Any,
-        name_str: str,
-        key_label: str = "failure_is_fatal",
-    ) -> None:
-        """Validates that failure_is_fatal is a boolean or a collection of valid installation hook names."""
-        if isinstance(val, bool):
-            return
-        if not isinstance(val, (list, tuple, set)):
-            raise ConfigError(f"{key_label} must be a boolean or list of hook names{name_str}.")
-        invalid_hook = next((h for h in val if not isinstance(h, str) or h not in INSTALLATION_HOOK_NAMES), None)
-        if invalid_hook is not None:
+    # Case 1: INTERNAL_SCRIPT (always checked regardless of spec.preflight_check)
+    if cmd.kind == HookCommandKind.INTERNAL_SCRIPT:
+        hook_path = cmd.script_path
+        if hook_path is None:
             raise ConfigError(
-                f"Invalid hook name '{invalid_hook}' in {key_label}. "
-                f"Allowed installation hooks: {', '.join(INSTALLATION_HOOK_NAMES)}{name_str}."
+                f"{hook_label} '{hook_name}' internal command in package '{pkg_name}' is missing script_path."
             )
+        if not hook_path.exists():
+            return (
+                hook_name,
+                hook_path,
+                f"{hook_label} file specified for '{hook_name}' in package '{pkg_name}' does not exist: '{hook_path.as_posix()}'",
+            )
+        if not hook_path.is_file():
+            return (
+                hook_name,
+                hook_path,
+                f"{hook_label} path specified for '{hook_name}' in package '{pkg_name}' is not a regular file: '{hook_path.as_posix()}'",
+            )
+        return None
 
-    def validate(self, package_name: str = "") -> None:
-        """Validates hook configurations."""
-        name_str = f" for package '{package_name}'" if package_name else ""
-        for hook_name in LIFECYCLE_HOOK_NAMES:
-            val = getattr(self, hook_name)
-            if val is None:
-                continue
-            if not isinstance(val, Path):
-                raise ConfigError(f"{hook_name} must be a Path{name_str}.")
-            if not val.is_absolute():
-                raise ConfigError(f"{hook_name} must be an absolute Path{name_str}.")
-
-        if not isinstance(self.timeout, int):
-            raise ConfigError(f"timeout must be an integer{name_str}.")
-        if self.timeout <= 0:
-            raise ConfigError(f"timeout must be a positive integer{name_str}.")
-
-        self._validate_failure_is_fatal(self.failure_is_fatal, name_str, key_label="failure_is_fatal")
-
-    @classmethod
-    def _validate_hook_dict(
-        cls,
-        hook_dict: Dict[str, Any],
-        package_name: str = "",
-        is_subtable: bool = False
-    ) -> None:
-        """Helper to validate unknown keys, value types, and platform sub-tables in a hook dictionary."""
-        known_keys = set(HOOK_CONFIG_OPTION_SET)
-        if not is_subtable:
-            known_keys |= set(WINDOWS_PLATFORM_ALIASES)
-
-        name_str = f" for package '{package_name}'" if package_name else ""
-        context = "package [hooks]" if not is_subtable else "platform hooks sub-table"
-        validate_known_keys(
-            hook_dict,
-            known_keys,
-            message_prefix=f"Unknown hook option in {context}",
-            suffix=name_str,
+    # Case 2: EXTERNAL_SCRIPT (checked when spec.preflight_check is True)
+    if cmd.kind == HookCommandKind.EXTERNAL_SCRIPT:
+        if not spec.preflight_check:
+            return None
+        ext_path = cmd.external_path
+        if ext_path is None:
+            raise ConfigError(
+                f"{hook_label} '{hook_name}' external command in package '{pkg_name}' is missing external_path."
+            )
+        if (
+            not spec.is_custom
+            and hook_name == "post_uninstall"
+            and _check_is_external_script_in_package_payload(ext_path, spec)
+        ):
+            return (
+                hook_name,
+                ext_path,
+                f"{hook_label} '{hook_name}' in package '{pkg_name}' references external file '{ext_path.as_posix()}', "
+                "which is part of the package's own deployed payload and is deleted before 'post_uninstall' runs. "
+                "(Hint: Move the script into 'drift_hooks/' or use 'pre_uninstall'.)",
+            )
+        if ext_path.exists():
+            if not ext_path.is_file():
+                return (
+                    hook_name,
+                    ext_path,
+                    f"{hook_label} path specified for '{hook_name}' in package '{pkg_name}' is not a regular file: '{ext_path.as_posix()}'",
+                )
+            return None
+        if _check_is_external_script_satisfied_by_payload(
+            ext_path,
+            spec,
+            will_install_payload=will_install_payload,
+        ):
+            return None
+        return (
+            hook_name,
+            ext_path,
+            f"{hook_label} '{hook_name}' in package '{pkg_name}' references external file '{ext_path.as_posix()}' "
+            "which does not exist. (Hint: If this file is generated dynamically by another hook, wrap the logic "
+            "in a 'drift_hooks/' script or set 'preflight_check = false' under [hooks].)",
         )
 
-        for hook_name in LIFECYCLE_HOOK_NAMES:
-            val = hook_dict.get(hook_name)
-            if val is not None and not isinstance(val, (str, Path)):
-                raise ConfigError(f"{hook_name} must be a string{name_str}.")
+    # Case 3: SYSTEM_BINARY (checked when spec.preflight_check is True)
+    if cmd.kind != HookCommandKind.SYSTEM_BINARY:
+        raise ConfigError(f"Unsupported HookCommandKind: {cmd.kind!r}")
+    if not spec.preflight_check:
+        return None
+    bin_name = cmd.binary_name
+    if bin_name is None:
+        raise ConfigError(
+            f"{hook_label} '{hook_name}' binary command in package '{pkg_name}' is missing binary_name."
+        )
+    if shutil.which(bin_name, path=effective_path) is None:
+        return (
+            hook_name,
+            Path(bin_name),
+            f"{hook_label} '{hook_name}' in package '{pkg_name}' requires command '{bin_name}' on PATH, "
+            f"but it was not found. (Hint: Install '{bin_name}', declare it in [package.requirements] "
+            f"binary = [\"{bin_name}\"], or set 'preflight_check = false' under [hooks] if it is installed dynamically.)",
+        )
+    return None
 
-        if "failure_is_fatal" in hook_dict:
-            cls._validate_failure_is_fatal(hook_dict["failure_is_fatal"], name_str, key_label="'failure_is_fatal'")
 
-        if is_subtable:
+def _collect_registry_entry_errors(
+    pkg_name: str,
+    hook_name: Any,
+    spec: Any,
+    expected_ctx: PackageContext,
+    expected_tier: PackageTier,
+) -> Tuple[str, ...]:
+    """Collects registry-level structural and `(ctx, tier)` alignment errors for one `PackageHooks.specs` entry."""
+    if not isinstance(hook_name, str) or not hook_name:
+        return (f"Hook key {hook_name!r} must be a non-empty string for package '{pkg_name}'.",)
+    if not isinstance(spec, HookSpec):
+        return (f"Hook '{hook_name}' must be a HookSpec for package '{pkg_name}'.",)
+
+    name_mismatch_err = branch(
+        spec.hook_name != hook_name,
+        lambda: f"HookSpec hook_name {spec.hook_name!r} does not match registry key '{hook_name}' for package '{pkg_name}'.",
+        lambda: None,
+    )
+    ctx_err = choose(
+        spec.ctx != expected_ctx,
+        f"Hook '{hook_name}' ctx must match PackageHooks.ctx for package '{pkg_name}'.",
+        None,
+    )
+    tier_err = branch(
+        spec.tier != expected_tier,
+        lambda: (
+            f"Hook '{hook_name}' tier '{spec.tier.value}' must match PackageHooks.tier "
+            f"'{expected_tier.value}' for package '{pkg_name}'."
+        ),
+        lambda: None,
+    )
+    cmd_tier_errs = filter(None, map(
+            lambda cmd: branch(
+                cmd.tier != expected_tier,
+                lambda: (
+                    f"Hook '{hook_name}' command tier '{cmd.tier.value}' must match PackageHooks.tier "
+                    f"'{expected_tier.value}' for package '{pkg_name}'."
+                ),
+                lambda: None,
+            ),
+            spec.commands,
+        ))
+    return tuple(filter(None, chain((name_mismatch_err, ctx_err, tier_err), cmd_tier_errs)))
+
+
+# =============================================================================
+# Layer 3: PackageHooks Registry & Trigger Facade
+# =============================================================================
+
+@dataclass(frozen=True)
+class PackageHooks(AlwaysTruthy):
+    """Encapsulates lifecycle and custom hook specifications for a package.
+
+    Validated on construction (`__post_init__`), so every instance holds a read-only `MappingProxyType` `specs`.
+    """
+
+    ctx: PackageContext = field(repr=False)
+    specs: Mapping[str, HookSpec] = field(default_factory=lambda: MappingProxyType({}))
+    tier: PackageTier = PackageTier.SOURCE
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    @classmethod
+    def create(
+        cls,
+        ctx: PackageContext,
+        specs: Mapping[str, HookSpec] = MappingProxyType({}),
+        tier: PackageTier = PackageTier.SOURCE,
+    ) -> "PackageHooks":
+        """Aligns rebindable HookSpecs to `(ctx, tier)`, wraps `specs` in `MappingProxyType`, and constructs `PackageHooks`."""
+        if not isinstance(specs, Mapping):
+            pkg_name = getattr(ctx, "package_name", "<unknown>")
+            raise ConfigError(f"specs must be a dictionary for package '{pkg_name}'.")
+
+        can_rebind = isinstance(ctx, PackageContext) and isinstance(tier, PackageTier)
+        aligned_specs: Mapping[str, HookSpec] = MappingProxyType(
+            dict(
+                starmap(
+                    lambda k, spec: (
+                        k,
+                        branch(
+                            can_rebind and isinstance(spec, HookSpec),
+                            lambda: spec.with_context(ctx, tier=tier),
+                            lambda: spec,
+                        ),
+                    ),
+                    specs.items(),
+                )
+            )
+        )
+        return cls(
+            ctx=ctx,
+            specs=aligned_specs,
+            tier=tier,
+        )
+
+    def with_context(self, new_ctx: PackageContext, tier: Optional[PackageTier] = None) -> "PackageHooks":
+        """Returns a cloned PackageHooks instance rebound to new_ctx across all specs (or self when unchanged)."""
+        target_tier = when_none(tier, self.tier)
+        if new_ctx == self.ctx and target_tier == self.tier:
+            return self
+        return dataclasses.replace(
+            self,
+            specs=MappingProxyType(
+                dict(
+                    starmap(
+                        lambda k, spec: (k, spec.with_context(new_ctx, tier=target_tier)),
+                        self.specs.items(),
+                    )
+                )
+            ),
+            tier=target_tier,
+            ctx=new_ctx,
+        )
+
+    @contextmanager
+    def render_sandbox(
+        self,
+        enabled: bool = True,
+        render_cache: Optional["RenderCache"] = None,
+    ) -> Iterator[Tuple["PackageHooks", "RenderCache"]]:
+        """Yields `(hooks, render_cache)`, redirecting `ctx.render_dir` to an ephemeral temp directory when `enabled=True`."""
+        from ..render.render_cache import RenderCache
+        if not enabled:
+            yield self, when_none(render_cache, RenderCache)
             return
+        with tempfile.TemporaryDirectory(prefix=f"drift_{self.package_name}_dry_") as tmp_dir:
+            sandbox_dir = Path(tmp_dir).resolve() / self.package_name
+            yield self.with_context(self.ctx.with_render_dir(sandbox_dir)), RenderCache()
 
-        for alias in WINDOWS_PLATFORM_ALIASES:
-            val = hook_dict.get(alias)
-            if val is None:
-                continue
-            if not isinstance(val, dict):
-                raise ConfigError(f"'{alias}' hooks sub-table must be a dictionary{name_str}.")
-            cls._validate_hook_dict(val, package_name=package_name, is_subtable=True)
+    def get(self, hook_name: str) -> Optional[HookSpec]:
+        """Returns the HookSpec for a lifecycle or custom hook, or None if not configured.
+
+        Custom hooks are only reachable here: their names are arbitrary user strings that could
+        shadow real members (`get`, `ctx`, `trigger`, ...) if exposed as attributes.
+        """
+        return self.specs.get(hook_name)
+
+    # -------------------------------------------------------------------------
+    # Typed lifecycle hook accessors (one per LIFECYCLE_HOOK_NAMES entry)
+    # -------------------------------------------------------------------------
+
+    @property
+    def probe(self) -> Optional[HookSpec]:
+        return self.specs.get("probe")
+
+    @property
+    def prepare_source(self) -> Optional[HookSpec]:
+        return self.specs.get("prepare_source")
+
+    @property
+    def post_render(self) -> Optional[HookSpec]:
+        return self.specs.get("post_render")
+
+    @property
+    def pre_install(self) -> Optional[HookSpec]:
+        return self.specs.get("pre_install")
+
+    @property
+    def post_install(self) -> Optional[HookSpec]:
+        return self.specs.get("post_install")
+
+    @property
+    def pre_update(self) -> Optional[HookSpec]:
+        return self.specs.get("pre_update")
+
+    @property
+    def post_update(self) -> Optional[HookSpec]:
+        return self.specs.get("post_update")
+
+    @property
+    def pre_uninstall(self) -> Optional[HookSpec]:
+        return self.specs.get("pre_uninstall")
+
+    @property
+    def post_uninstall(self) -> Optional[HookSpec]:
+        return self.specs.get("post_uninstall")
+
+    @property
+    def health(self) -> Optional[HookSpec]:
+        return self.specs.get("health")
+
+    @property
+    def package_name(self) -> str:
+        return self.ctx.package_name
+
+    @property
+    def pkg_tier_dir(self) -> Path:
+        return self.ctx.tier_dir(self.tier)
+
+    @property
+    def lifecycle_specs(self) -> Dict[str, HookSpec]:
+        """Returns all configured built-in lifecycle hooks."""
+        return dict(star_filter(lambda _k, spec: not spec.is_custom, self.specs.items()))
+
+    @property
+    def custom_specs(self) -> Dict[str, HookSpec]:
+        """Returns all configured user-defined `[hooks.custom]` presets."""
+        return dict(star_filter(lambda _k, spec: spec.is_custom, self.specs.items()))
+
+    @property
+    def internal_commands(self) -> Tuple[HookCommand, ...]:
+        """Returns all INTERNAL_SCRIPT HookCommands across both lifecycle and custom hooks."""
+        return tuple(
+            chain.from_iterable(
+                map(lambda spec: spec.internal_commands, self.specs.values())
+            )
+        )
+
+    def validate(self) -> None:
+        """Validates canonical PackageHooks registry invariants:
+        - `ctx` must be a `PackageContext`, `tier` a `PackageTier`, and `specs` an immutable `MappingProxyType`.
+        - Every registry entry must be a self-validated `HookSpec` keyed by `spec.hook_name`, with `spec.ctx == self.ctx`,
+          `spec.tier == self.tier`, and every `HookCommand.tier == self.tier`.
+        Collects all independent violations and raises ConfigError.
+        """
+        ctx_ok = isinstance(self.ctx, PackageContext)
+        pkg_name = branch(ctx_ok, lambda: self.ctx.package_name, lambda: "<unknown>")
+        base_errs = (
+            *check_field_types(self, (("ctx", PackageContext),)),
+            *check_field_types(self, (("tier", PackageTier),), context=f"for package '{pkg_name}'"),
+            choose(
+                not isinstance(self.specs, MappingProxyType),
+                f"specs must be an immutable MappingProxyType for package '{pkg_name}'.",
+                None,
+            ),
+        )
+        entry_errs: Tuple[str, ...] = branch(
+            isinstance(self.specs, MappingProxyType) and ctx_ok and isinstance(self.tier, PackageTier),
+            lambda: tuple(
+                chain.from_iterable(
+                    starmap(
+                        lambda hook_name, spec: _collect_registry_entry_errors(
+                            pkg_name,
+                            hook_name,
+                            spec,
+                            self.ctx,
+                            self.tier,
+                        ),
+                        self.specs.items(),
+                    )
+                )
+            ),
+            lambda: (),
+        )
+        errors = tuple(filter(None, (*base_errs, *entry_errs)))
+        if errors:
+            raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(
         cls,
         data: Dict[str, Any],
-        package_name: str = "",
-        base_dir: Optional[Path] = None,
-        workspace_config: Optional["WorkspaceConfig"] = None,
+        ctx: PackageContext,
+        tier: PackageTier = PackageTier.SOURCE,
     ) -> "PackageHooks":
-        """Parses, validates, and resolves a PackageHooks instance from a hooks dictionary.
+        """Parses, validates, and resolves a tier-bound PackageHooks instance from a `[hooks]` dictionary."""
+        if not isinstance(ctx, PackageContext):
+            raise ConfigError(f"ctx must be a PackageContext instance, got {type(ctx).__name__}.")
+        pkg_name = ctx.package_name
+        if not isinstance(tier, PackageTier):
+            raise ConfigError(f"tier must be a PackageTier instance for package '{pkg_name}', got {type(tier).__name__}.")
+        if not isinstance(data, dict):
+            raise ConfigError(f"[hooks] must be a TOML table for package '{pkg_name}'.")
 
-        Relationship and Meaning of base_dir vs. workspace_config:
-            - workspace_config (Priority Context): When provided (with package_name), it supplies
-              the full multi-stage workspace directory layout (source_path, render_path, install_path).
-              Lifecycle hooks are bound to their respective canonical execution stage base directories:
-                * probe, pre_source -> source directory (<workspace.source_path>/<package_name>)
-                * post_render       -> render sandbox (<workspace.render_path>/<package_name>)
-                * pre_install, post_install, pre_update, post_update, pre_uninstall,
-                  post_uninstall, health -> install directory (<workspace.install_path>/<package_name>)
-              Additionally, <workspace.source_path>/<package_name> defines the package source directory
-              used to detect and normalize absolute hook paths pointing inside the package source tree into
-              package-relative paths.
-            - base_dir (Fallback Directory): Used as the fallback package directory when workspace_config
-              is None (e.g., during isolated testing or standalone package parsing). When workspace_config
-              is absent, all relative hook paths resolve uniformly against base_dir, and base_dir serves
-              as the reference directory for detecting package-internal absolute paths.
-            - Precedence: When both are provided, workspace_config takes precedence for multi-stage base
-              mapping, while base_dir acts as a secondary fallback. If neither is provided and any hook
-              specifies a relative path, a ConfigError is raised.
-
-        Args:
-            data: The [hooks] dictionary.
-            package_name: Optional name of the package for error messages and stage path resolution.
-            base_dir: Optional fallback package directory for resolving relative paths when workspace_config is absent.
-            workspace_config: Optional WorkspaceConfig providing multi-stage directory paths and layout.
-
-        Returns:
-            A validated PackageHooks instance with canonical absolute execution Paths and auxiliary relative paths.
-        """
-        # Validate top-level hooks table and any nested platform sub-tables
-        effective_hooks = data
-        cls._validate_hook_dict(effective_hooks, package_name=package_name)
-
-        # On Windows, resolve platform-specific hook overrides from sub-tables
-        if sys.platform == "win32":
-            win_hooks = get_first_from(data, WINDOWS_PLATFORM_ALIASES, default={})
-            for k, v in win_hooks.items():
-                if k in HOOK_CONFIG_OPTION_SET:
-                    effective_hooks[k] = v
-
-        raw_timeout = effective_hooks.get("timeout", DEFAULT_HOOK_TIMEOUT)
-        if isinstance(raw_timeout, str) and raw_timeout.isdigit():
-            raw_timeout = int(raw_timeout)
-        if not isinstance(raw_timeout, int):
-            name_str = f" for package '{package_name}'" if package_name else ""
-            raise ConfigError(f"timeout must be an integer{name_str}.")
-        if raw_timeout <= 0:
-            name_str = f" for package '{package_name}'" if package_name else ""
-            raise ConfigError(f"timeout must be a positive integer{name_str}.")
-
-        raw_fatal = effective_hooks.get("failure_is_fatal")
-        if raw_fatal is None:
-            resolved_fatal: Union[bool, List[str]] = True
-        elif isinstance(raw_fatal, bool):
-            resolved_fatal = raw_fatal
-        elif isinstance(raw_fatal, (list, tuple, set)):
-            resolved_fatal = [str(x).strip() for x in raw_fatal]
-        else:
-            name_str = f" for package '{package_name}'" if package_name else ""
-            raise ConfigError(f"failure_is_fatal must be a boolean or list of hook names{name_str}.")
-
-        if workspace_config is not None and package_name:
-            package_src_dir = workspace_config.source_path / package_name
-            render_base = (workspace_config.render_path_mask or workspace_config.render_path) / package_name
-            install_base = (workspace_config.install_path_mask or workspace_config.install_path) / package_name
-            hook_base_map: Dict[str, Path] = {
-                "probe": render_base,
-                "pre_source": render_base,
-                "post_render": render_base,
-                "pre_install": install_base,
-                "post_install": install_base,
-                "pre_update": install_base,
-                "post_update": install_base,
-                "pre_uninstall": install_base,
-                "post_uninstall": install_base,
-                "health": install_base,
-            }
-        elif base_dir is not None:
-            package_src_dir = Path(base_dir)
-            assert package_src_dir.is_absolute(), (
-                f"base_dir must be an absolute path when constructing PackageHooks for package '{package_name}', got: '{base_dir}'."
-            )
-            hook_base_map = {hook_name: package_src_dir for hook_name in LIFECYCLE_HOOK_NAMES}
-        else:
-            package_src_dir = None
-            hook_base_map = {}
-
-        def _process_hook(hook_name: str) -> Tuple[Optional[Path], Optional[Path]]:
-            raw_val = effective_hooks.get(hook_name)
-            norm_val = normalize_hook_value(raw_val)
-            if norm_val is None:
-                return None, None
-
-            if norm_val.is_absolute():
-                # Resolve external absolute path to evaluate whether it points inside package_src_dir
-                p_res = norm_val.resolve()
-                if package_src_dir is not None and is_relative_to(p_res, package_src_dir):
-                    norm_val = p_res.relative_to(package_src_dir)
-                else:
-                    return p_res, None
-            elif not hook_base_map:
-                # If the normalized value is strictly relative, we need a base directory to resolve it against
-                name_str = f" for package '{package_name}'" if package_name else ""
-                raise ConfigError(
-                    f"base_dir or workspace_config must be provided when constructing PackageHooks{name_str}."
-                )
-
-            norm_val = Path(os.path.normpath(norm_val))
-            if not is_relative_to(norm_val, Path(DRIFT_HOOKS_DIR_NAME)):
-                name_str = f" for package '{package_name}'" if package_name else ""
-                raise ConfigError(
-                    f"Lifecycle hook '{hook_name}' path '{raw_val}'{name_str} must be located within '{DRIFT_HOOKS_DIR_NAME}/' directory "
-                    f"(hooks inside package directory are restricted to '{DRIFT_HOOKS_DIR_NAME}/'; external hooks outside package must use an absolute path). "
-                    f"If sharing hooks across packages, create a symlink inside '{DRIFT_HOOKS_DIR_NAME}/'."
-                )
-
-            sub_rel = norm_val.relative_to(DRIFT_HOOKS_DIR_NAME)
-            stage_base = hook_base_map[hook_name]
-            # Resolves to the canonical physical path to ensure subprocess execution and permission verification target the real file
-            canonical_path = (stage_base / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / sub_rel).resolve()
-            return canonical_path, norm_val
-
-        proc_results = {h: _process_hook(h) for h in LIFECYCLE_HOOK_NAMES}
-        abs_hooks = {h: res[0] for h, res in proc_results.items()}
-        rel_hooks = {h: res[1] for h, res in proc_results.items()}
-
-        hooks = cls(
-            probe=abs_hooks.get("probe"),
-            pre_source=abs_hooks.get("pre_source"),
-            pre_install=abs_hooks.get("pre_install"),
-            post_install=abs_hooks.get("post_install"),
-            pre_update=abs_hooks.get("pre_update"),
-            post_update=abs_hooks.get("post_update"),
-            pre_uninstall=abs_hooks.get("pre_uninstall"),
-            post_uninstall=abs_hooks.get("post_uninstall"),
-            post_render=abs_hooks.get("post_render"),
-            health=abs_hooks.get("health"),
-            timeout=raw_timeout,
-            failure_is_fatal=resolved_fatal,
-            _relative_paths=rel_hooks,
+        return cls.create(
+            ctx=ctx,
+            specs=compile_hook_specs_from_dict(data, ctx=ctx, tier=tier),
+            tier=tier,
         )
-        hooks.validate(package_name)
-        return hooks
+
+    # -------------------------------------------------------------------------
+    # Execution Triggers
+    # -------------------------------------------------------------------------
 
     def trigger(
         self,
         hook_name: str,
         cwd: Optional[Path] = None,
         flags: Optional["HookExecFlags"] = None,
+        tier: Optional[PackageTier] = None,
+        render_cache: Optional["RenderCache"] = None,
     ) -> HookResult:
-        """Executes a package lifecycle hook script if specified and found."""
-        from ..hooks.lifecycle_hooks import HookExecFlags, trigger_hook
+        """Executes a configured lifecycle or custom hook in the target tier (defaulting to `self.tier`).
 
-        exec_flags = HookExecFlags.resolve(flags=flags)
-        if exec_flags.no_hooks:
+        When `eff_tier == PackageTier.SOURCE`, automatically compiles internal source hook templates
+        into the render sandbox via `execute_source_hook_spec` before executing.
+        """
+        eff_tier = when_none(tier, self.tier)
+        if not isinstance(eff_tier, PackageTier):
+            raise ConfigError(f"tier must be a PackageTier instance, got {type(eff_tier).__name__}")
+        spec = self.get(hook_name)
+        if spec is None:
             return HookResult.skipped(
-                package=self._package_config.name if self._package_config else "",
+                package=self.package_name,
                 hook_name=hook_name,
-                cwd=cwd,
+                tier=eff_tier,
+                pkg_tier_dir=self.ctx.tier_dir(eff_tier),
             )
-        if self._package_config is None:
-            raise RuntimeError("PackageHooks is not associated with a PackageConfig.")
-        return trigger_hook(
-            pkg=self._package_config.name,
-            hook_name=hook_name,
-            metadata=self._package_config,
-            cwd=cwd,
-            flags=exec_flags,
-        )
+
+        active_spec = spec.with_overrides(tier=eff_tier, cwd=cwd)
+        if eff_tier == PackageTier.SOURCE:
+            from ..hooks.lifecycle_hooks import execute_source_hook_spec
+            return execute_source_hook_spec(
+                hooks=self,
+                spec=active_spec,
+                render_cache=render_cache,
+                flags=flags,
+            )
+
+        if eff_tier in (PackageTier.RENDER, PackageTier.INSTALL):
+            from ..hooks.lifecycle_hooks import execute_hook_spec
+            return execute_hook_spec(active_spec, flags=flags)
+
+        raise ConfigError(f"Unsupported PackageTier: {eff_tier!r}")
 
     def trigger_probe(
         self,
-        workspace_config: "WorkspaceConfig",
+        render_cache: Optional["RenderCache"] = None,
         flags: Optional["HookExecFlags"] = None,
     ) -> HookResult:
-        """Executes the probe hook with template rendering into render sandbox directory."""
-        if self._package_config is None:
-            raise RuntimeError("PackageHooks is not associated with a PackageConfig.")
-        from ..hooks.lifecycle_hooks import trigger_probe_hook
-        return trigger_probe_hook(
-            workspace_config=workspace_config,
-            package_name=self._package_config.name,
-            flags=flags,
-            pkg_config_override=self._package_config,
+        """Executes the probe hook with template rendering into the render sandbox directory."""
+        from ..hooks.lifecycle_hooks import HookExecFlags
+        probe_flags = HookExecFlags.resolve(
+            flags,
+            override=HookExecFlags(raise_on_error=False),
         )
-
-    def trigger_pre_source(
-        self,
-        workspace_config: "WorkspaceConfig",
-        flags: Optional["HookExecFlags"] = None,
-    ) -> HookResult:
-        """Triggers the pre_source hook with workspace template rendering into the render sandbox directory."""
-        return self.trigger_pre_source_with_render(
-            workspace_config=workspace_config,
-            flags=flags,
-        )
-
-    def trigger_pre_source_with_render(
-        self,
-        workspace_config: "WorkspaceConfig",
-        flags: Optional["HookExecFlags"] = None,
-    ) -> HookResult:
-        """Triggers the pre_source hook with workspace template rendering into the render sandbox directory."""
-        if self._package_config is None:
-            raise RuntimeError("PackageHooks is not associated with a PackageConfig.")
-        from ..hooks.lifecycle_hooks import trigger_pre_source_hook
-        return trigger_pre_source_hook(
-            workspace_config=workspace_config,
-            package_name=self._package_config.name,
-            flags=flags,
-            pkg_config_override=self._package_config,
-        )
-
-    def trigger_pre_source_without_render(
-        self,
-        flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
-    ) -> HookResult:
-        """Triggers the pre_source hook directly inside source directory without workspace template rendering."""
-        effective_cwd = cwd_override or (self.pre_source.parent if self.pre_source else Path("."))
         return self.trigger(
-            "pre_source",
-            cwd=effective_cwd,
+            "probe",
+            flags=probe_flags,
+            tier=PackageTier.SOURCE,
+            render_cache=render_cache,
+        )
+
+    def trigger_prepare_source(
+        self,
+        render_cache: Optional["RenderCache"] = None,
+        flags: Optional["HookExecFlags"] = None,
+    ) -> HookResult:
+        """Triggers the prepare_source hook with workspace template rendering into the render sandbox directory."""
+        return self.trigger(
+            "prepare_source",
             flags=flags,
+            tier=PackageTier.SOURCE,
+            render_cache=render_cache,
         )
 
     def trigger_post_render(
         self,
         flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
+        cwd: Optional[Path] = None,
     ) -> HookResult:
-        """Triggers the post_render hook inside render directory."""
-        effective_cwd = cwd_override or (self.post_render.parent if self.post_render else Path("."))
-        return self.trigger(
-            "post_render",
-            cwd=effective_cwd,
-            flags=flags,
-        )
+        """Triggers the post_render hook inside the render directory."""
+        return self.trigger("post_render", cwd=cwd, flags=flags, tier=PackageTier.RENDER)
 
     def trigger_pre_install(
         self,
         flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
+        cwd: Optional[Path] = None,
     ) -> HookResult:
-        """Triggers the pre_install hook in install directory."""
-        effective_cwd = cwd_override or (self.pre_install.parent if self.pre_install else Path("."))
-        return self.trigger(
-            "pre_install",
-            cwd=effective_cwd,
-            flags=flags,
-        )
+        """Triggers the pre_install hook in the install directory."""
+        return self.trigger("pre_install", cwd=cwd, flags=flags, tier=PackageTier.INSTALL)
 
     def trigger_post_install(
         self,
         flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
+        cwd: Optional[Path] = None,
     ) -> HookResult:
-        """Triggers the post_install hook with uniform script-parent working directory."""
-        effective_cwd = cwd_override or (self.post_install.parent if self.post_install else Path("."))
-        return self.trigger(
-            "post_install",
-            cwd=effective_cwd,
-            flags=flags,
-        )
+        """Triggers the post_install hook in the install directory."""
+        return self.trigger("post_install", cwd=cwd, flags=flags, tier=PackageTier.INSTALL)
 
     def trigger_pre_update(
         self,
         flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
+        cwd: Optional[Path] = None,
     ) -> HookResult:
-        """Triggers the pre_update hook in install directory."""
-        effective_cwd = cwd_override or (self.pre_update.parent if self.pre_update else Path("."))
-        return self.trigger(
-            "pre_update",
-            cwd=effective_cwd,
-            flags=flags,
-        )
+        """Triggers the pre_update hook in the install directory."""
+        return self.trigger("pre_update", cwd=cwd, flags=flags, tier=PackageTier.INSTALL)
 
     def trigger_post_update(
         self,
         flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
+        cwd: Optional[Path] = None,
     ) -> HookResult:
-        """Triggers the post_update hook with uniform script-parent working directory."""
-        effective_cwd = cwd_override or (self.post_update.parent if self.post_update else Path("."))
-        return self.trigger(
-            "post_update",
-            cwd=effective_cwd,
-            flags=flags,
-        )
+        """Triggers the post_update hook in the install directory."""
+        return self.trigger("post_update", cwd=cwd, flags=flags, tier=PackageTier.INSTALL)
 
     def trigger_pre_uninstall(
         self,
         flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
+        cwd: Optional[Path] = None,
     ) -> HookResult:
-        """Triggers the pre_uninstall hook with uniform script-parent working directory.
-
-        Note:
-            Uninstall hooks are only triggered if the package-level configuration
-            file ('drift_package.toml') is available in the install/ directory.
-        """
-        effective_cwd = cwd_override or (self.pre_uninstall.parent if self.pre_uninstall else Path("."))
-        return self.trigger(
-            "pre_uninstall",
-            cwd=effective_cwd,
-            flags=flags,
-        )
+        """Triggers the pre_uninstall hook in the install directory."""
+        return self.trigger("pre_uninstall", cwd=cwd, flags=flags, tier=PackageTier.INSTALL)
 
     def trigger_post_uninstall(
         self,
         flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
+        cwd: Optional[Path] = None,
     ) -> HookResult:
-        """Triggers the post_uninstall hook in install directory.
-
-        Note:
-            Uninstall hooks are only triggered if the package-level configuration
-            file ('drift_package.toml') is available in the install/ directory.
-        """
-        effective_cwd = cwd_override or (self.post_uninstall.parent if self.post_uninstall else Path("."))
-        return self.trigger(
-            "post_uninstall",
-            cwd=effective_cwd,
-            flags=flags,
-        )
+        """Triggers the post_uninstall hook in the install directory."""
+        return self.trigger("post_uninstall", cwd=cwd, flags=flags, tier=PackageTier.INSTALL)
 
     def trigger_health(
         self,
         flags: Optional["HookExecFlags"] = None,
-        cwd_override: Optional[Path] = None,
+        cwd: Optional[Path] = None,
     ) -> HookResult:
-        """Triggers the health probe hook with uniform script-parent working directory."""
-        effective_cwd = cwd_override or (self.health.parent if self.health else Path("."))
-        return self.trigger(
-            "health",
-            cwd=effective_cwd,
-            flags=flags,
-        )
+        """Triggers the health probe hook in `self.tier`."""
+        return self.trigger("health", cwd=cwd, flags=flags, tier=self.tier)
+
+    # -------------------------------------------------------------------------
+    # Pre-Flight Inspection & Validation Guards
+    # -------------------------------------------------------------------------
 
     def check_missing_hooks(
         self,
-        base_dir: Path,
-        is_source: bool,
         hook_names: Sequence[str] = (),
+        will_install_payload: bool = False,
     ) -> List[Tuple[str, Path, str]]:
-        """Inspects configured lifecycle hook files and returns a list of (hook_name, hook_path, reason).
+        """Inspects configured hook commands in the active tier and returns `(hook_name, path_or_exe, reason)` tuples.
 
         Args:
-            base_dir: Directory containing package files (e.g. src/<pkg>, render/<pkg>, or install/<pkg>).
-            is_source: True if base_dir is the package source directory (src/<pkg>),
-                False if base_dir is a compiled/staged directory (render/<pkg> or install/<pkg>).
-            hook_names: Sequence of hook names to check. If empty/omitted, all LIFECYCLE_HOOK_NAMES are checked.
-
-        Returns:
-            A list of tuples (hook_name, hook_path, failure_reason) for any missing or invalid hook files.
+            hook_names: Specific hook names to inspect. An empty sequence (default) inspects all configured hooks.
+            will_install_payload: When True, external script paths under `target_dir` for payload-present hooks
+                (`post_install`, `post_update`, `pre_uninstall`, `health`, and `INSTALL`-tier custom hooks)
+                may be satisfied by files present in the package payload of the active tier.
         """
-        pkg_name = self._package_config.name if self._package_config else "unknown"
-        target_hooks = hook_names if hook_names else LIFECYCLE_HOOK_NAMES
-        failures: List[Tuple[str, Path, str]] = []
+        from ..utils.env_utils import get_env_path_value
+        effective_path = get_env_path_value(self.ctx.env_resolve.impact.full_env())
 
-        for hook_name in target_hooks:
-            hook_val = getattr(self, hook_name, None)
-            if hook_val is None:
-                continue
-            rel_hook = self.get_relative_path(hook_name)
-            if rel_hook is not None:
-                if is_relative_to(rel_hook, Path(DRIFT_HOOKS_DIR_NAME)):
-                    sub_rel = rel_hook.relative_to(DRIFT_HOOKS_DIR_NAME)
-                    if is_source:
-                        hook_path = base_dir / DRIFT_HOOKS_DIR_NAME / sub_rel
-                    else:
-                        hook_path = base_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / sub_rel
-                else:
-                    hook_path = base_dir / rel_hook
-            else:
-                hook_path = hook_val
+        target_specs: Sequence[HookSpec] = branch(
+            bool(hook_names),
+            lambda: tuple(map(self.specs.__getitem__, filter(self.specs.__contains__, hook_names))),
+            lambda: tuple(self.specs.values()),
+        )
 
-            if not hook_path.exists():
-                failures.append(
-                    (
-                        hook_name,
-                        hook_path,
-                        f"Lifecycle hook file specified for '{hook_name}' in package '{pkg_name}' does not exist: '{hook_path}'",
-                    )
-                )
-            elif not hook_path.is_file():
-                failures.append(
-                    (
-                        hook_name,
-                        hook_path,
-                        f"Lifecycle hook path specified for '{hook_name}' in package '{pkg_name}' is not a regular file: '{hook_path}'",
-                    )
-                )
-
-        return failures
+        spec_cmd_pairs: Iterator[Tuple[HookSpec, HookCommand]] = chain.from_iterable(
+            map(
+                lambda spec: map(lambda cmd: (spec, cmd), spec.commands),
+                target_specs,
+            )
+        )
+        return list(
+            filter(
+                None,
+                starmap(
+                    lambda spec, cmd: _check_single_command_missing(
+                        cmd=cmd,
+                        spec=spec,
+                        effective_path=effective_path,
+                        will_install_payload=will_install_payload,
+                    ),
+                    spec_cmd_pairs,
+                ),
+            )
+        )
 
     def assert_hooks_exist(
         self,
-        base_dir: Path,
-        is_source: bool,
-        hook_names: Sequence[str] = ()
+        hook_names: Sequence[str] = (),
+        will_install_payload: bool = False,
     ) -> None:
-        """Validates that configured lifecycle hook files exist in base_dir and are regular files.
+        """Validates that configured hook commands exist in the active tier.
 
         Args:
-            base_dir: Directory containing package files (e.g. src/<pkg>, render/<pkg>, or install/<pkg>).
-            is_source: True if base_dir is the package source directory (src/<pkg>),
-                False if base_dir is a compiled/staged directory (render/<pkg> or install/<pkg>).
-            hook_names: Sequence of hook names to check. If empty/omitted, all LIFECYCLE_HOOK_NAMES are checked.
+            hook_names: Specific hook names to validate. An empty sequence (default) validates all configured hooks.
+            will_install_payload: When True, external script paths under `target_dir` for payload-present hooks
+                may be satisfied by files present in the package payload of the active tier.
 
         Raises:
-            HookMissingError: If a configured hook file does not exist or is not a regular file.
+            HookMissingError: If any configured hook script or binary is missing or invalid.
         """
-        failures = self.check_missing_hooks(base_dir, is_source=is_source, hook_names=hook_names)
+        failures = self.check_missing_hooks(
+            hook_names=hook_names,
+            will_install_payload=will_install_payload,
+        )
         if failures:
-            pkg_name = self._package_config.name if self._package_config else "unknown"
-            reasons = "; ".join(reason for _, _, reason in failures)
+            reasons = "; ".join(map(lambda item: item[2], failures))
             raise HookMissingError(
                 reasons,
-                packages=[pkg_name],
+                packages=[self.package_name],
                 hook_name=failures[0][0],
+                hook_file=failures[0][1],
             )
-

@@ -1,3 +1,4 @@
+from itertools import starmap
 from pathlib import Path
 from typing import Optional, Sequence, List, Any, Mapping, TypeVar
 
@@ -19,7 +20,8 @@ class DriftError(Exception):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args)
-        self.packages: List[str] = list(packages) if packages is not None else []
+        from ..utils.func_utils import when_none
+        self.packages: List[str] = list(when_none(packages, ()))
         self.logged = logged
 
 
@@ -63,9 +65,9 @@ class CyclicDependencyError(ConfigError, ValueError):
         cycle: Optional[Sequence[str]] = None,
         **kwargs: Any,
     ) -> None:
+        from ..utils.func_utils import when_none
         super().__init__(message, packages=packages, **kwargs)
-        self.cycle: List[str] = list(cycle) if cycle is not None else []
-
+        self.cycle: List[str] = list(when_none(cycle, ()))
 
 
 class WorkspaceNotFoundError(ConfigError, FileNotFoundError):
@@ -101,7 +103,7 @@ class DriftDetectedError(SafeguardError):
 
 
 class HookMissingError(DriftError, FileNotFoundError):
-    """Raised when one or more configured lifecycle hook files are missing or invalid."""
+    """Raised when one or more configured lifecycle hook files or binaries are missing or invalid."""
     exit_code: int = ExitCode.GENERAL_ERROR
 
     def __init__(
@@ -109,10 +111,27 @@ class HookMissingError(DriftError, FileNotFoundError):
         message: str,
         packages: Optional[Sequence[str]] = None,
         hook_name: Optional[str] = None,
+        hook_file: Optional[Path] = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(message, packages=packages, **kwargs)
         self.hook_name = hook_name
+        self.hook_file = hook_file
+
+
+class HookBinaryMissingError(HookMissingError):
+    """Raised when a system binary required by a lifecycle or custom hook is not found on PATH."""
+
+    def __init__(
+        self,
+        message: str,
+        binary_name: str,
+        packages: Optional[Sequence[str]] = None,
+        hook_name: Optional[str] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(message, packages=packages, hook_name=hook_name, **kwargs)
+        self.binary_name: str = binary_name
 
 
 class MidwayTransactionError(SafeguardError):
@@ -177,11 +196,11 @@ class MissingDependencyError(SafeguardError, ConfigError):
         missing_dependencies: Optional[Mapping[str, Sequence[str]]] = None,
         **kwargs: Any,
     ) -> None:
+        from ..utils.func_utils import when_none
         super().__init__(message, packages=packages, **kwargs)
-        self.missing_dependencies: dict[str, List[str]] = (
-            {pkg: list(deps) for pkg, deps in missing_dependencies.items()}
-            if missing_dependencies is not None
-            else {}
+        self.missing_dependencies: dict[str, List[str]] = dict(
+            starmap(lambda pkg, deps: (pkg, list(deps)),
+                    when_none(missing_dependencies, {}).items())
         )
 
 
@@ -282,7 +301,7 @@ class HookExecutionError(DriftError, RuntimeError):
         is_fatal: bool = True,
         exit_code: Optional[int] = None,
     ) -> None:
-        super().__init__(message, packages=[package] if package else [])
+        super().__init__(message, packages=list(filter(None, (package,))))
         self.package = package
         self.hook_name = hook_name
         self.message = message
