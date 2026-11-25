@@ -15,17 +15,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, ItemsView
+from typing import Dict, Optional, ItemsView, Tuple
 
 from ..core.mixins import AlwaysTruthy
 
 
 @dataclass(frozen=True)
 class NodeHashes:
-    """Immutable pair containing both node own hash and Merkle hash."""
+    """Immutable record containing node own hash, Merkle hash, and child PathNode active hashes."""
 
     own_hash: Optional[str] = None
     merkle_hash: Optional[str] = None
+    subtree_hashes: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

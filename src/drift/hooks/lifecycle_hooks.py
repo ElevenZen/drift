@@ -1,69 +1,88 @@
-"""Package lifecycle hooks execution, template rendering, and error handling.
+"""Package lifecycle and custom hooks execution, JIT command resolution, and source template compilation.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 1: Execution Control Flags & Invocation Commands
-    - HookExecFlags: Execution control flags (streaming, timeout, non-interactive envs)
-    - build_hook_execution_command_win32(): Windows extension-based command builder
-    - build_hook_execution_command_posix(): POSIX permission & shebang command builder
-    - build_hook_execution_command(): Cross-platform command dispatcher
+Pipeline Architecture:
+    1. Source-Tier Compilation & Execution (execute_source_hook_spec -> compile_source_hook_spec)
+       ├─ Validates source hook files (static or template) in src/<pkg>/drift_hooks/.
+       ├─ Enters hooks.render_sandbox(enabled=exec_flags.dry_run) to isolate dry-run compilation.
+       ├─ Compiles drift_hooks/ via render_hooks() into hooks.ctx.render_dir/.drift/hooks/.
+       ├─ Rebinds INTERNAL_SCRIPT HookCommands to their compiled paths via _bind_compiled_source_command().
+       └─ Delegates to execute_hook_spec() inside hooks.ctx.package_envs().
 
-Layer 2: Failure Diagnostics & Process Execution
-    - HookFailureDetails: Extracted process failure details
-    - _extract_hook_failure_details(): Normalizes exit code, stdout, and stderr
-    - _format_hook_error_message(): Formats multiline error diagnostics
-    - handle_hook_execution_failure(): Logs errors, manages rollback, produces HookResult/raises
-    - execute_hook_command(): User-space process execution with timeout
-    - execute_hook_script(): Low-level hook execution in environment scope
+    2. Modular Spec Execution (execute_hook_spec)
+       ├─ Stage 1: Fast-path no_hooks & dry-run gating (_dry_run_skip_hook_spec).
+       ├─ Stage 2: Builds Tier 2.5 (filtered non-interactive defaults) & Tier 2
+       │           (drift_hook, drift_hook_name, drift_hook_tier) runtime envs (_build_hook_runtime_envs).
+       ├─ Stage 3: Executes HookCommands sequentially under a shared timeout countdown
+       │           (_execute_single_hook_command -> resolve_execution_command -> execute_hook_command).
+       └─ Stage 4: Assembles HookResult(steps=...) or handles terminal step failure (_handle_hook_spec_failure).
 
-Layer 3: Path Resolution & Sandbox Compilation
-    - assert_valid_hook_file(): Read-only validation guard for hook scripts
-    - resolve_hook_source_path(): Resolves static script or template source path
-    - resolve_hook_exec_path(): Compiles hooks into render sandbox if internal
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Execution Control Flags, Interpreter Dispatch & JIT Command Resolution
+        HookExecFlags, resolve_options_hook_flags
+        build_hook_execution_command_win32, build_hook_execution_command_posix, build_hook_execution_command
+        execute_hook_command, assert_valid_hook_file, resolve_execution_command
 
-Layer 4: High-Level Hook Triggers
-    - trigger_hook_with_render(): Full pipeline with render sandbox and package envs
-    - trigger_pre_source_hook(): Convenience wrapper for pre_source
-    - trigger_probe_hook(): Convenience wrapper for probe
-    - trigger_hook(): Direct execution from static path
+    Layer 2: Failure Diagnostics & Modular Spec Runner
+        HookFailureDetails, _extract_hook_failure_details, _format_hook_error_message
+        _fallback_command_target, _build_unresolvable_step_result
+        _preflight_check_command, _dry_run_skip_hook_spec, _build_hook_runtime_envs, _execute_single_hook_command
+        _handle_hook_spec_failure, execute_hook_spec
+
+    Layer 3: Source-Tier On-the-Fly Compilation & Execution
+        _rebind_command_preserving_cwd, _bind_compiled_source_command, _rebind_spec_to_source_context
+        compile_source_hook_spec, execute_source_hook_spec
 ===============================================================================
 """
 
-import locale
-import sys
-import time
-import logging
-import shlex
-import subprocess
-import tempfile
+from __future__ import annotations
+
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
+import locale
+import logging
 from pathlib import Path, PureWindowsPath
-from typing import Any, cast, Dict, FrozenSet, Optional, List, Union, TYPE_CHECKING
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Union, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ..config.workspace_config import WorkspaceConfig, SettingsConfig
-    from ..config.render_engine_config import RenderEngineRegistry
+    from ..config.workspace_config import SettingsConfig
+    from ..render.render_cache import RenderCache
 
-from ..config.package_config import PackageConfig
-from ..utils.process_utils import run_command
-from ..models import HookResult
+from ..config.package_context import PackageContext
+from ..config.package_hooks import HookCommand, HookCommandKind, HookSpec, PackageHooks
 from ..core.constants import (
     DEFAULT_HOOK_COMMON_ENVS,
-    DEFAULT_HOOK_NON_INTERACTIVE_ENVS,
-    DRIFT_HOOKS_DIR_NAME,
-    DRIFT_INTERNAL_DIR_NAME,
-    DRIFT_INTERNAL_HOOKS_DIR_NAME,
+    DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS,
     DRY_RUN_ENABLED_HOOKS,
+    PackageTier,
 )
+from ..core.exceptions import (
+    HookBinaryMissingError,
+    HookExecutionError,
+    HookMissingError,
+    mark_logged,
+)
+from ..models import CommandStepResult, HookResult
 from ..utils.env_utils import env_scope
-from ..utils.path_utils import as_posix, as_windows, to_relative_path
-from ..core.exceptions import HookExecutionError, HookMissingError, mark_logged
+from ..utils.func_utils import branch, choose, star_filter, when_none, when_not_none
+from ..utils.path_utils import as_posix, as_windows
+from ..utils.process_utils import decode_process_stream, run_command
 
 logger = logging.getLogger(__name__)
 
+
+# =============================================================================
+# Layer 1: Execution Control Flags, Interpreter Dispatch & JIT Command Resolution
+# =============================================================================
 
 def _default_hook_output_encoding() -> str:
     return locale.getpreferredencoding(False) or "utf-8"
@@ -71,14 +90,14 @@ def _default_hook_output_encoding() -> str:
 
 @dataclass
 class HookExecFlags:
-    """Execution control flags for lifecycle hooks.
+    """Execution control flags for lifecycle and custom hooks.
 
     Attributes:
         no_hooks: When True, skips hook execution and returns a SKIPPED HookResult.
         streaming: When True, streams stdout and stderr in real time.
         inject_non_interactive_envs: When True, injects non-interactive environment
             variables (e.g. PAGER=cat, CI=true) into the hook environment.
-        raise_on_error: When True, raises RuntimeError if hook fails or times out.
+        raise_on_error: When True, raises HookExecutionError if hook fails or times out.
         load_envs: When True, loads package-defined environments and secrets.
         output_encoding: Text encoding used to decode hook stdout and stderr streams.
     """
@@ -108,6 +127,17 @@ class HookExecFlags:
         """Returns a dictionary containing only the fields explicitly provided at initialization."""
         return {name: getattr(self, name) for name in self._explicit_fields}
 
+    def with_overrides(self, **changes: Any) -> "HookExecFlags":
+        """Returns a rebound HookExecFlags applying `changes` while preserving `_explicit_fields`."""
+        valid_fields = {f.name for f in fields(self) if f.init}
+        unknown = set(changes) - valid_fields
+        if unknown:
+            raise TypeError(f"Unknown HookExecFlags field(s): {', '.join(sorted(unknown))}")
+        explicit = self.explicit_dict()
+        if all(k in explicit and explicit[k] == v for k, v in changes.items()):
+            return self
+        return type(self)(**(explicit | changes))
+
     @classmethod
     def resolve(
         cls,
@@ -117,18 +147,55 @@ class HookExecFlags:
         override: Optional["HookExecFlags"] = None,
     ) -> "HookExecFlags":
         """Merges three layers of hook flags: fallback (settings + fallback) < flags (normal) < override."""
-        settings_dict = (
-            {
-                "inject_non_interactive_envs": settings.hook_inject_non_interactive_envs,
-                "output_encoding": settings.hook_output_encoding,
-            }
-            if settings is not None
-            else {}
+        settings_dict: Dict[str, Any] = when_none(
+            when_not_none(
+                settings,
+                lambda s: {
+                    "inject_non_interactive_envs": s.hook_inject_non_interactive_envs,
+                    "output_encoding": s.hook_output_encoding,
+                },
+            ),
+            dict,
         )
-        fallback_dict = fallback.explicit_dict() if fallback is not None else {}
-        normal_dict = flags.explicit_dict() if flags is not None else {}
-        override_dict = override.explicit_dict() if override is not None else {}
+        fallback_dict = when_none(when_not_none(fallback, lambda f: f.explicit_dict()), dict)
+        normal_dict = when_none(when_not_none(flags, lambda f: f.explicit_dict()), dict)
+        override_dict = when_none(when_not_none(override, lambda f: f.explicit_dict()), dict)
         return cls(**(settings_dict | fallback_dict | normal_dict | override_dict))
+
+
+def resolve_options_hook_flags(
+    flags: Optional[HookExecFlags] = None,
+    *,
+    settings: Optional["SettingsConfig"] = None,
+    dry_run: bool = False,
+    no_cache: bool = False,
+    fallback_no_hooks: Optional[bool] = None,
+) -> HookExecFlags:
+    """Shared HookExecFlags resolver for *Options models.
+
+    Propagates `dry_run=True` and `no_cache=True` without clobbering explicit caller `flags`
+    when an option's boolean is left at its `False` default.
+    """
+    fallback = branch(
+        fallback_no_hooks is not None,
+        lambda: HookExecFlags(no_hooks=bool(fallback_no_hooks)),
+        lambda: None,
+    )
+    override = branch(
+        dry_run and no_cache,
+        lambda: HookExecFlags(dry_run=True, no_cache=True),
+        dry_run,
+        lambda: HookExecFlags(dry_run=True),
+        no_cache,
+        lambda: HookExecFlags(no_cache=True),
+        lambda: None,
+    )
+    return HookExecFlags.resolve(
+        flags,
+        settings=settings,
+        fallback=fallback,
+        override=override,
+    )
 
 
 def build_hook_execution_command_win32(hook_path: Path) -> List[str]:
@@ -137,18 +204,23 @@ def build_hook_execution_command_win32(hook_path: Path) -> List[str]:
     win_hook = as_windows(hook_path)
     if ext == ".exe":
         return [win_hook]
-    elif ext == ".ps1":
+    if ext == ".ps1":
         return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", win_hook]
-    elif ext in (".bat", ".cmd"):
+    if ext in (".bat", ".cmd"):
         return ["cmd.exe", "/c", win_hook]
-    elif ext == ".py":
+    if ext == ".py":
         return [sys.executable, win_hook]
-    elif ext in (".sh", ".bash"):
+    if ext == ".nu":
+        return ["nu.exe", win_hook]
+    if ext in (".sh", ".bash"):
         # Convert path to forward slashes for the Unix argument convention of bash,
         # preventing Windows backslashes from being treated as shell escape sequences (e.g. \n, \t).
         return ["bash.exe", PureWindowsPath(win_hook).as_posix()]
-    else:
-        return [win_hook]
+    if ext == ".zsh":
+        return ["zsh.exe", PureWindowsPath(win_hook).as_posix()]
+    if ext == ".fish":
+        return ["fish.exe", PureWindowsPath(win_hook).as_posix()]
+    return [win_hook]
 
 
 def _parse_shebang_args(hook_path: Path) -> Optional[List[str]]:
@@ -162,103 +234,208 @@ def _parse_shebang_args(hook_path: Path) -> Optional[List[str]]:
                 if args:
                     return args
     except (OSError, ValueError) as exc:
-        logger.debug(f"Could not parse shebang from '{hook_path}': {exc}")
+        logger.debug(f"Could not parse shebang from '{hook_path.as_posix()}': {exc}")
     return None
 
 
-def build_hook_execution_command_posix(hook_path: Path) -> List[str]:
-    """Generates POSIX invocation command based on permissions, file extension, and shebang."""
+_POSIX_SCRIPT_INTERPRETERS: Dict[str, Callable[[], Tuple[str, ...]]] = {
+    ".sh": lambda: ("/bin/bash",),
+    ".bash": lambda: ("/bin/bash",),
+    ".zsh": lambda: ("/usr/bin/env", "zsh"),
+    ".fish": lambda: ("/usr/bin/env", "fish"),
+    ".nu": lambda: ("/usr/bin/env", "nu"),
+    ".py": lambda: (sys.executable,),
+}
+
+
+def build_hook_execution_command_posix(
+    hook_path: Path,
+    package_name: str = "",
+    hook_name: str = "",
+) -> List[str]:
+    """Generates POSIX invocation command based on permissions, shebang, and file extension."""
     try:
         is_exec = bool(hook_path.stat().st_mode & 0o111)
-    except Exception:
+    except OSError:
         is_exec = True
 
     posix_hook = as_posix(hook_path)
+    ext = hook_path.suffix.lower()
+    interpreter_factory = _POSIX_SCRIPT_INTERPRETERS.get(ext)
     if is_exec:
+        if interpreter_factory is not None and hook_path.is_file() and _parse_shebang_args(hook_path) is None:
+            return [*interpreter_factory(), posix_hook]
         return [posix_hook]
 
-    # If not executable on disk, fallback to interpreter to avoid mutating disk permissions at runtime
-    ext = hook_path.suffix.lower()
-    if ext in (".sh", ".bash"):
-        return ["/bin/bash", posix_hook]
-    elif ext == ".py":
-        return [sys.executable, posix_hook]
-
+    # If not executable on disk, honor explicit shebang first without mutating disk permissions
     shebang_args = _parse_shebang_args(hook_path)
     if shebang_args:
-        return shebang_args + [posix_hook]
+        return [*shebang_args, posix_hook]
 
-    return ["/bin/bash", posix_hook]
+    if interpreter_factory is not None:
+        return [*interpreter_factory(), posix_hook]
+
+    supported_exts = ", ".join(sorted(_POSIX_SCRIPT_INTERPRETERS))
+    hook_ctx = choose(
+        bool(hook_name and package_name),
+        f" for hook '{hook_name}' in package '{package_name}'",
+        bool(hook_name),
+        f" for hook '{hook_name}'",
+        "",
+    )
+    raise HookExecutionError(
+        package=package_name,
+        hook_name=hook_name,
+        message=(
+            f"Cannot determine how to execute non-executable hook file '{posix_hook}'{hook_ctx}: "
+            f"file is missing executable permissions (+x), has no '#!' shebang, and does not use a "
+            f"recognized script extension ({supported_exts})."
+        ),
+    )
 
 
-def build_hook_execution_command(hook_path: Path) -> List[str]:
+def build_hook_execution_command(
+    hook_path: Path,
+    package_name: str = "",
+    hook_name: str = "",
+) -> List[str]:
     """Generates cross-platform invocation command based on file extension, shebang, permissions, and OS."""
-    if sys.platform == "win32":
-        return build_hook_execution_command_win32(hook_path)
-    return build_hook_execution_command_posix(hook_path)
+    return branch(
+        sys.platform == "win32",
+        lambda: build_hook_execution_command_win32(hook_path),
+        lambda: build_hook_execution_command_posix(
+            hook_path,
+            package_name=package_name,
+            hook_name=hook_name,
+        ),
+    )
 
 
 def execute_hook_command(
     cmd: List[str],
     cwd: Path,
-    timeout_seconds: int,
+    timeout_seconds: Optional[Union[int, float]] = None,
     streaming: bool = True,
     encoding: str = "utf-8",
 ) -> subprocess.CompletedProcess:
-    """Executes a lifecycle hook command in user space with timeout and configured output encoding."""
+    """Executes a lifecycle hook command in user space with optional timeout (`None` = unlimited) and output encoding."""
     return run_command(
         cmd,
         cwd=cwd,
         text=True,
         encoding=encoding,
-        timeout=timeout_seconds,
+        timeout=timeout_seconds,  # type: ignore[arg-type]
         streaming=streaming,
     )
 
+
+def assert_valid_hook_file(
+    hook_path: Optional[Path],
+    package_name: str,
+    hook_name: str,
+) -> Path:
+    """Validates that a resolved hook path exists and is a regular file.
+
+    Raises:
+        HookMissingError: If the hook file does not exist or is not a regular file.
+    """
+    path_str = when_not_none(hook_path, as_posix)
+    if not hook_path or not hook_path.exists():
+        err_msg = f"Lifecycle hook file specified for '{hook_name}' in package '{package_name}' not found: {path_str}"
+        logger.error(err_msg)
+        raise mark_logged(
+            HookMissingError(err_msg, packages=[package_name], hook_name=hook_name, hook_file=hook_path)
+        )
+    if not hook_path.is_file():
+        err_msg = f"Lifecycle hook path specified for '{hook_name}' in package '{package_name}' is not a regular file: {path_str}"
+        logger.error(err_msg)
+        raise mark_logged(
+            HookMissingError(err_msg, packages=[package_name], hook_name=hook_name, hook_file=hook_path)
+        )
+    return hook_path
+
+
+def resolve_execution_command(
+    cmd: HookCommand,
+    hook_name: str,
+) -> Tuple[Path, List[str]]:
+    """Validates executable existence at runtime and builds (resolved_target, execution_command)."""
+    pkg = cmd.ctx.package_name
+    if cmd.kind in (HookCommandKind.INTERNAL_SCRIPT, HookCommandKind.EXTERNAL_SCRIPT):
+        target_path = assert_valid_hook_file(
+            hook_path=cmd.script_path,
+            package_name=pkg,
+            hook_name=hook_name,
+        )
+        base_cmd = build_hook_execution_command(
+            target_path,
+            package_name=pkg,
+            hook_name=hook_name,
+        )
+        return target_path, [*base_cmd, *cmd.args]
+
+    if cmd.kind != HookCommandKind.SYSTEM_BINARY:
+        raise ValueError(f"Unsupported HookCommandKind: {cmd.kind!r}")
+    assert cmd.binary_name is not None
+    which_res = shutil.which(cmd.binary_name)
+    if which_res is None:
+        err_msg = (
+            f"Lifecycle hook '{hook_name}' in package '{pkg}' requires command "
+            f"'{cmd.binary_name}' on PATH, but it was not found."
+        )
+        logger.error(err_msg)
+        raise mark_logged(
+            HookBinaryMissingError(
+                err_msg,
+                binary_name=cmd.binary_name,
+                packages=[pkg],
+                hook_name=hook_name,
+            )
+        )
+
+    resolved_bin = Path(which_res)
+    base_cmd = branch(
+        sys.platform == "win32",
+        lambda: build_hook_execution_command_win32(resolved_bin),
+        lambda: [as_posix(resolved_bin)],
+    )
+    return resolved_bin, [*base_cmd, *cmd.args]
+
+
+# =============================================================================
+# Layer 2: Failure Diagnostics & Modular Spec Runner
+# =============================================================================
 
 @dataclass(frozen=True)
 class HookFailureDetails:
     """Diagnostic details extracted from a hook execution failure or timeout."""
     exit_code: int
-    headline: str
     stdout: str
     stderr: str
 
 
-def _extract_str(val: Optional[Union[str, bytes]], encoding: str = "utf-8") -> str:
-    """Normalizes optional str or bytes from process output to a clean string."""
-    if val is None:
-        return ""
-    if isinstance(val, bytes):
-        return val.decode(encoding, errors="replace")
-    return str(val)
-
-
 def _extract_hook_failure_details(
     exc: Union[subprocess.TimeoutExpired, subprocess.CalledProcessError, Exception],
-    pkg: str,
-    hook_name: str,
-    timeout_seconds: int,
     encoding: str = "utf-8",
 ) -> HookFailureDetails:
-    """Extracts exit code, headline message, stdout, and stderr from a subprocess failure."""
+    """Extracts exit code, stdout, and stderr from a subprocess failure."""
     if isinstance(exc, subprocess.TimeoutExpired):
         return HookFailureDetails(
             exit_code=124,
-            headline=f"Lifecycle hook '{hook_name}' for package '{pkg}' timed out after {timeout_seconds} seconds.",
-            stdout=_extract_str(getattr(exc, "stdout", None) or getattr(exc, "output", None), encoding=encoding),
-            stderr=_extract_str(getattr(exc, "stderr", None), encoding=encoding),
+            stdout=decode_process_stream(
+                getattr(exc, "stdout", None) or getattr(exc, "output", None),
+                encoding=encoding,
+            ),
+            stderr=decode_process_stream(getattr(exc, "stderr", None), encoding=encoding),
         )
     if isinstance(exc, subprocess.CalledProcessError):
         return HookFailureDetails(
             exit_code=exc.returncode,
-            headline=f"Lifecycle hook '{hook_name}' for package '{pkg}' failed with exit code {exc.returncode}.",
-            stdout=_extract_str(exc.stdout, encoding=encoding),
-            stderr=_extract_str(exc.stderr, encoding=encoding),
+            stdout=decode_process_stream(exc.stdout, encoding=encoding),
+            stderr=decode_process_stream(exc.stderr, encoding=encoding),
         )
     return HookFailureDetails(
         exit_code=1,
-        headline=f"Lifecycle hook '{hook_name}' for package '{pkg}' failed: {exc}",
         stdout="",
         stderr="",
     )
@@ -282,488 +459,349 @@ def _format_hook_error_message(
     return err_msg
 
 
-def _is_hook_failure_fatal(
-    metadata: Optional[PackageConfig],
-    hook_name: str,
-) -> bool:
-    """Determines whether hook failure is fatal to installation based on package config."""
-    if metadata is not None:
-        return metadata.hooks.is_failure_fatal(hook_name)
-    return True
+def _fallback_command_target(cmd: HookCommand) -> Path:
+    """Returns `cmd.script_path` when available, falling back to `Path(cmd.binary_name or '')`."""
+    return when_none(cmd.script_path, lambda: Path(cmd.binary_name or ""))
 
 
-def handle_hook_execution_failure(
-    exc: Union[subprocess.TimeoutExpired, subprocess.CalledProcessError, Exception],
-    pkg: str,
-    hook_name: str,
-    hook_path: Path,
-    cmd: List[str],
-    cwd: Path,
-    duration_ms: float,
-    timeout_seconds: int,
-    metadata: Optional[PackageConfig],
+def _build_unresolvable_step_result(cmd: HookCommand, exc: HookExecutionError) -> CommandStepResult:
+    """Builds a canonical exit-126 CommandStepResult when command/interpreter resolution fails."""
+    return CommandStepResult(
+        resolved_target=_fallback_command_target(cmd),
+        command=(cmd.display_command,),
+        cwd=cmd.cwd,
+        exit_code=126,
+        duration_ms=0.0,
+        stderr=exc.message,
+        error=exc,
+    )
+
+
+def _preflight_check_command(cmd: HookCommand, spec: HookSpec) -> Optional[CommandStepResult]:
+    """Validates a single HookCommand in dry-run mode, returning a failed CommandStepResult on non-executable script error."""
+    if cmd.is_internal and cmd.tier == PackageTier.SOURCE:
+        src_match = cmd.resolve_source_match()
+        if src_match is not None and src_match.engine is not None:
+            # Templated source hooks compile to .drift/hooks/<relpath> with 0o755 mode at execution time;
+            # verify the raw template file exists rather than checking +x / extension on the uncompiled suffix.
+            assert_valid_hook_file(
+                hook_path=src_match.path,
+                package_name=cmd.ctx.package_name,
+                hook_name=spec.hook_name,
+            )
+            return None
+    try:
+        resolve_execution_command(cmd=cmd, hook_name=spec.hook_name)
+        return None
+    except HookExecutionError as exc:
+        return _build_unresolvable_step_result(cmd, exc)
+
+
+def _dry_run_skip_hook_spec(spec: HookSpec, exec_flags: HookExecFlags) -> HookResult:
+    """Validates pre-flight-enabled commands in dry-run mode and returns a SKIPPED HookResult (or handles fatal errors)."""
+    checked_cmds = filter(lambda cmd: cmd.is_internal or spec.preflight_check, spec.commands)
+    failures: Tuple[CommandStepResult, ...] = tuple(
+        filter(None, map(lambda cmd: _preflight_check_command(cmd, spec), checked_cmds))
+    )
+    if failures:
+        return _handle_hook_spec_failure(spec, failures, exec_flags=exec_flags)
+    logger.info(f"🪝  [DRY-RUN] Would run hook: {spec.hook_name} ({spec.ctx.package_name}) -> {spec.display_command}")
+    return HookResult.skipped_spec(spec)
+
+
+def _build_hook_runtime_envs(spec: HookSpec, exec_flags: HookExecFlags) -> Dict[str, str]:
+    """Constructs Tier 2.5 (filtered non-interactive defaults) and Tier 2 (runtime hook facts) env vars."""
+    ext_envs = branch(
+        exec_flags.inject_non_interactive_envs,
+        lambda: dict(star_filter(
+                lambda k, _v: k not in spec.ctx.override_env_keys,
+                DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS.items(),
+            )),
+        dict,
+    )
+    runtime_facts = {
+        **DEFAULT_HOOK_COMMON_ENVS,
+        "drift_hook_name": spec.hook_name,
+        "drift_hook_tier": spec.tier.value,
+    }
+    return {**ext_envs, **runtime_facts}
+
+
+def _execute_single_hook_command(
+    cmd: HookCommand,
+    spec: HookSpec,
+    exec_flags: HookExecFlags,
+    remaining_timeout: Optional[float],
+) -> CommandStepResult:
+    """Resolves, validates, and runs a single HookCommand, returning its self-contained CommandStepResult."""
+    cmd_cwd = cmd.cwd
+    from ..utils.path_utils import check_is_absolute_path
+
+    if not check_is_absolute_path(cmd_cwd):
+        raise ValueError(f"Working directory '{cmd_cwd.as_posix()}' must be absolute.")
+    if remaining_timeout is not None and remaining_timeout <= 0:
+        fallback_target = _fallback_command_target(cmd)
+        fallback_cmd = (fallback_target.as_posix(), *cmd.args)
+        return CommandStepResult(
+            resolved_target=fallback_target,
+            command=fallback_cmd,
+            cwd=cmd_cwd,
+            exit_code=124,
+            duration_ms=0.0,
+            timed_out=True,
+            error=subprocess.TimeoutExpired(cmd=list(fallback_cmd), timeout=when_none(spec.timeout, 0.0)),
+        )
+
+    try:
+        resolved_target, exec_cmd = resolve_execution_command(cmd=cmd, hook_name=spec.hook_name)
+    except HookExecutionError as exc:
+        return _build_unresolvable_step_result(cmd, exc)
+
+    encoding = exec_flags.output_encoding
+    step_start = time.perf_counter()
+    try:
+        proc = execute_hook_command(
+            cmd=exec_cmd,
+            cwd=cmd_cwd,
+            timeout_seconds=remaining_timeout,
+            streaming=exec_flags.streaming,
+            encoding=encoding,
+        )
+        duration_ms = (time.perf_counter() - step_start) * 1000
+        return CommandStepResult(
+            resolved_target=resolved_target,
+            command=tuple(exec_cmd),
+            cwd=cmd_cwd,
+            exit_code=when_none(when_not_none(proc, lambda p: p.returncode), 0),
+            duration_ms=duration_ms,
+            stdout=when_none(when_not_none(proc, lambda p: p.stdout), ""),
+            stderr=when_none(when_not_none(proc, lambda p: p.stderr), ""),
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        duration_ms = (time.perf_counter() - step_start) * 1000
+        details = _extract_hook_failure_details(exc=exc, encoding=encoding)
+        return CommandStepResult(
+            resolved_target=resolved_target,
+            command=tuple(exec_cmd),
+            cwd=cmd_cwd,
+            exit_code=details.exit_code,
+            duration_ms=duration_ms,
+            stdout=details.stdout,
+            stderr=details.stderr,
+            timed_out=isinstance(exc, subprocess.TimeoutExpired),
+            error=exc,
+        )
+
+
+def _handle_hook_spec_failure(
+    spec: HookSpec,
+    steps: Sequence[CommandStepResult],
     exec_flags: HookExecFlags,
 ) -> HookResult:
-    """Handles lifecycle hook process failure or timeout, logs diagnostics, and returns HookResult or raises HookExecutionError."""
-    details = _extract_hook_failure_details(
-        exc=exc,
-        pkg=pkg,
-        hook_name=hook_name,
-        timeout_seconds=timeout_seconds,
-        encoding=exec_flags.output_encoding or "utf-8",
+    """Formats diagnostics from all failed steps in `steps` and raises HookExecutionError or returns FAILED HookResult."""
+    pkg = spec.ctx.package_name
+    hook_name = spec.hook_name
+    if not steps:
+        raise ValueError(f"_handle_hook_spec_failure requires at least one step for hook '{hook_name}'.")
+    failed_steps = tuple(filter(lambda s: not s.is_success, steps))
+    reported_steps: Tuple[CommandStepResult, ...] = branch(
+        bool(failed_steps),
+        lambda: failed_steps,
+        lambda: (steps[-1],),
     )
-    err_msg = _format_hook_error_message(
-        headline=details.headline,
-        cmd=cmd,
-        stdout_str=details.stdout,
-        stderr_str=details.stderr,
-    )
+
+    def _format_step(step: CommandStepResult) -> str:
+        timeout_str = when_none(
+            when_not_none(spec.timeout, lambda t: f"{t:g} seconds"),
+            "configured timeout",
+        )
+        headline = branch(
+            step.timed_out,
+            lambda: f"Lifecycle hook '{hook_name}' for package '{pkg}' timed out after {timeout_str}.",
+            lambda: f"Lifecycle hook '{hook_name}' for package '{pkg}' failed with exit code {step.exit_code}.",
+        )
+        return _format_hook_error_message(
+            headline=headline,
+            cmd=list(step.command),
+            stdout_str=step.stdout,
+            stderr_str=step.stderr,
+        )
+
+    err_msg = "\n".join(map(_format_step, reported_steps))
+    primary_failed = reported_steps[-1]
     logger.error(err_msg)
 
-    is_fatal = _is_hook_failure_fatal(metadata, hook_name)
-
     if exec_flags.raise_on_error:
-        raise mark_logged(HookExecutionError(
-            package=pkg,
-            hook_name=hook_name,
-            message=err_msg,
-            is_fatal=is_fatal,
-            exit_code=details.exit_code,
-        )) from exc
+        raise mark_logged(
+            HookExecutionError(
+                package=pkg,
+                hook_name=hook_name,
+                message=err_msg,
+                is_fatal=spec.is_fatal,
+                exit_code=primary_failed.exit_code,
+            )
+        ) from primary_failed.error
 
     return HookResult(
-        command="hook",
         package=pkg,
         hook_name=hook_name,
+        tier=spec.tier,
+        pkg_tier_dir=spec.pkg_tier_dir,
         status="FAILED",
-        exit_code=details.exit_code,
-        hook_path=hook_path.as_posix(),
-        cwd=cwd.as_posix(),
-        sudo=False,
-        duration_ms=duration_ms,
-        stdout=details.stdout,
-        stderr=details.stderr,
+        steps=list(steps),
         error_message=err_msg,
     )
 
 
-def assert_valid_hook_file(hook_path: Optional[Path], package_name: str, hook_name: str) -> Path:
-    """Validates that a resolved hook path exists and is a regular file.
-
-    Raises:
-        HookMissingError: If the hook file does not exist or is not a regular file.
-    """
-    if not hook_path or not hook_path.exists():
-        err_msg = f"Lifecycle hook file specified for '{hook_name}' in package '{package_name}' not found: {hook_path}"
-        logger.error(err_msg)
-        raise HookMissingError(err_msg, packages=[package_name], hook_name=hook_name)
-    if not hook_path.is_file():
-        err_msg = f"Lifecycle hook path specified for '{hook_name}' in package '{package_name}' is not a regular file: {hook_path}"
-        logger.error(err_msg)
-        raise HookMissingError(err_msg, packages=[package_name], hook_name=hook_name)
-    return hook_path
-
-
-def execute_hook_script(
-    hook_path: Path,
-    pkg: str,
-    hook_name: str,
-    metadata: PackageConfig,
-    cwd: Path,
-    timeout_override: Optional[int] = None,
+def execute_hook_spec(
+    spec: HookSpec,
     flags: Optional[HookExecFlags] = None,
 ) -> HookResult:
-    """Executes a hook script in user space with cwd validation, full environment inheritance, and timeout/error handling.
-
-    Note:
-        The 'no_hooks' flag is handled upstream in PackageHooks.trigger() and trigger_hook_with_render();
-        this function assumes hook execution has been authorized.
-
-    Returns:
-        HookResult: Structured result with status ("SUCCESS", "FAILED", or "SKIPPED" if bypassed in dry-run mode),
-            duration_ms, exit code, hook path, CWD, stdout, stderr, and sudo elevation flag (always False).
-
-    Raises:
-        HookMissingError: If the hook script file does not exist on disk or is not a regular file.
-        RuntimeError: If flags.raise_on_error is True and the hook script command times out or exits with a non-zero return code.
-    """
-    assert_valid_hook_file(hook_path=hook_path, package_name=pkg, hook_name=hook_name)
-
-    if not cwd.is_absolute():
-        raise ValueError(f"Working directory '{cwd}' must be absolute.")
-
+    """Executes all commands in a HookSpec sequentially under package_envs (when load_envs=True) and a shared timeout budget."""
     exec_flags = HookExecFlags.resolve(flags)
 
-    if exec_flags.dry_run and hook_name not in DRY_RUN_ENABLED_HOOKS:
-        logger.info(f"🪝  [DRY-RUN] Would run hook: {hook_name} ({pkg}) -> {hook_path}")
-        res = HookResult.skipped(
-            package=pkg,
-            hook_name=hook_name,
-            cwd=cwd,
-        )
-        res.hook_path = hook_path.as_posix()
-        return res
+    # Stage 1: Fast-path skip & dry-run gating (scoped under package_envs when load_envs=True so PATH binaries resolve accurately)
+    if exec_flags.no_hooks:
+        return HookResult.skipped_spec(spec)
 
-    logger.info(f"🪝  Triggering hook: {hook_name} ({pkg})")
-    logger.debug(f"   Script: {hook_path}")
-    logger.debug(f"   CWD:    {cwd}")
+    env_ctx = branch(exec_flags.load_envs, spec.ctx.package_envs, nullcontext)
+    with env_ctx:
+        if exec_flags.dry_run and spec.hook_name not in DRY_RUN_ENABLED_HOOKS:
+            return _dry_run_skip_hook_spec(spec, exec_flags=exec_flags)
 
-    cmd = build_hook_execution_command(hook_path)
-    timeout_seconds = timeout_override if timeout_override is not None else metadata.hooks.timeout
+        # Stage 2: Sequential execution under scoped hook environment and shared timeout countdown
+        logger.info(f"🪝  Triggering hook: {spec.hook_name} ({spec.ctx.package_name})")
+        env_injections = _build_hook_runtime_envs(spec, exec_flags)
+        start_time = time.perf_counter()
+        steps: List[CommandStepResult] = []
 
-    start_time = time.perf_counter()
+        with env_scope(env_injections, overwrite=True):
+            for cmd in spec.commands:
+                remaining_timeout: Optional[float] = when_not_none(
+                    spec.timeout,
+                    lambda total: total - (time.perf_counter() - start_time),
+                )
+                step = _execute_single_hook_command(
+                    cmd=cmd,
+                    spec=spec,
+                    exec_flags=exec_flags,
+                    remaining_timeout=remaining_timeout,
+                )
+                steps.append(step)
+                if not step.is_success:
+                    return _handle_hook_spec_failure(spec, steps, exec_flags=exec_flags)
 
-    env_injections = (
-        DEFAULT_HOOK_NON_INTERACTIVE_ENVS
-        if exec_flags.inject_non_interactive_envs
-        else DEFAULT_HOOK_COMMON_ENVS
-    )
-    with env_scope(env_injections, overwrite=True):
-        try:
-            proc = execute_hook_command(
-                cmd=cmd,
-                cwd=cwd,
-                timeout_seconds=timeout_seconds,
-                streaming=exec_flags.streaming,
-                encoding=exec_flags.output_encoding or "utf-8",
-            )
-            duration_ms = (time.perf_counter() - start_time) * 1000
-            return HookResult(
-                command="hook",
-                package=pkg,
-                hook_name=hook_name,
-                status="SUCCESS",
-                exit_code=proc.returncode if proc else 0,
-                hook_path=hook_path.as_posix(),
-                cwd=cwd.as_posix(),
-                sudo=False,
-                duration_ms=duration_ms,
-                stdout=proc.stdout if proc else None,
-                stderr=proc.stderr if proc else None
-            )
-        except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
-            duration_ms = (time.perf_counter() - start_time) * 1000
-            return handle_hook_execution_failure(
-                exc=e,
-                pkg=pkg,
-                hook_name=hook_name,
-                hook_path=hook_path,
-                cmd=cmd,
-                cwd=cwd,
-                duration_ms=duration_ms,
-                timeout_seconds=timeout_seconds,
-                metadata=metadata,
-                exec_flags=exec_flags,
-            )
-
-
-def _load_package_config_for_hook(
-    workspace_config: "WorkspaceConfig",
-    package_name: str,
-    pkg_config_override: Optional[PackageConfig],
-) -> Optional[PackageConfig]:
-    """Loads PackageConfig for hook execution, returning None if drift_package.toml does not exist."""
-    if pkg_config_override is not None:
-        return pkg_config_override
-    src_pkg_dir = workspace_config.source_path / package_name
-    try:
-        return PackageConfig.from_source_dir(
-            package_dir=src_pkg_dir,
-            workspace_config=workspace_config,
-        )
-    except FileNotFoundError:
-        return None
-
-
-def resolve_hook_source_path(
-    workspace_config: "WorkspaceConfig",
-    pkg_config: PackageConfig,
-    hook_name: str,
-    engines_override: Optional["RenderEngineRegistry"] = None,
-) -> Path:
-    """Resolves and validates the source file path (static script or template) for a package lifecycle hook.
-
-    Raises:
-        HookMissingError: If the hook file is not configured, not found on disk, or is not a regular file.
-    """
-    package_name = pkg_config.name
-    hook_file_val = getattr(pkg_config.hooks, hook_name, None)
-    if not hook_file_val:
-        err_msg = f"Lifecycle hook '{hook_name}' is not configured for package '{package_name}'."
-        logger.error(err_msg)
-        raise HookMissingError(err_msg, packages=[package_name], hook_name=hook_name)
-
-    rel_hook_path = pkg_config.hooks.get_relative_path(hook_name)
-    if rel_hook_path is None:
-        # If hook is an external absolute path outside package hierarchy, execute it directly
-        hook_source_path = Path(hook_file_val)
-    else:
-        # If hook is inside the package directory hierarchy, check if it exists in the source directory first
-        # If not, check if it can be rendered from the source directory using the package's render engines
-        hook_engines = (
-            engines_override
-            if engines_override is not None
-            else pkg_config.package_render_engines(workspace_config)
-        )
-        src_pkg_dir = workspace_config.source_path / package_name
-        match_info = hook_engines.find_source_file_for_rendered_names(
-            src_pkg_dir / rel_hook_path.parent,
-            [rel_hook_path.name],
-        )
-        hook_source_path = match_info.path if match_info else None
-
-    return assert_valid_hook_file(
-        hook_path=hook_source_path,
-        package_name=package_name,
-        hook_name=hook_name,
+    # Stage 3: Return HookResult backed by completed CommandStepResults
+    return HookResult(
+        package=spec.ctx.package_name,
+        hook_name=spec.hook_name,
+        tier=spec.tier,
+        pkg_tier_dir=spec.pkg_tier_dir,
+        status="SUCCESS",
+        steps=steps,
     )
 
 
-def resolve_hook_exec_path(
-    workspace_config: "WorkspaceConfig",
-    pkg_config: PackageConfig,
-    hook_name: str,
-    hook_source_path: Path,
-    engines_override: Optional["RenderEngineRegistry"] = None,
-    dry_run: bool = False,
-    temp_dir: Optional[Path] = None,
-) -> Path:
-    """Resolves executable hook path, rendering package-internal hooks into the render sandbox if needed.
+# =============================================================================
+# Layer 3: Source-Tier On-the-Fly Compilation & Execution
+# =============================================================================
 
-    In dry-run mode, templated hooks are rendered into an isolated temporary directory
-    instead of the live render/ directory, preserving clean repository state.
-    Static hooks are returned directly from the source directory.
-
-    Raises:
-        HookMissingError: If rendered hook file was not produced after rendering.
-    """
-    rel_hook_path = pkg_config.hooks.get_relative_path(hook_name)
-    if rel_hook_path is None:
-        return hook_source_path
-
-    hook_engines = (
-        engines_override
-        if engines_override is not None
-        else pkg_config.package_render_engines(workspace_config)
+def _rebind_command_preserving_cwd(
+    cmd: HookCommand,
+    ctx: PackageContext,
+    tier: PackageTier,
+) -> HookCommand:
+    """Rebinds `cmd` to `(ctx, tier)` while preserving any explicit custom `cwd` override."""
+    has_custom_cwd = cmd.cwd != cmd.default_cwd(cmd.tier)
+    rebound = cmd.with_context(ctx, tier=tier)
+    return branch(
+        has_custom_cwd,
+        lambda: rebound.with_overrides(cwd=cmd.cwd),
+        lambda: rebound,
     )
-    engine = hook_engines.find_engine_for_file(hook_source_path.name)
 
-    if dry_run:
-        if engine is None:
-            return hook_source_path
 
-        from ..render.render_core import render_template_to_file
+def _bind_compiled_source_command(
+    cmd: HookCommand,
+    ctx: PackageContext,
+) -> HookCommand:
+    """Rebinds an internal source HookCommand to its compiled script in the RENDER tier."""
+    return branch(
+        cmd.is_internal,
+        lambda: _rebind_command_preserving_cwd(cmd, ctx, PackageTier.RENDER),
+        lambda: cmd,
+    )
 
-        if temp_dir is None:
-            temp_dir = Path(tempfile.mkdtemp(prefix="drift_hook_dry_run_"))
-        dest_filename = to_relative_path(rel_hook_path, Path(DRIFT_HOOKS_DIR_NAME)).name
-        hook_exec_path = temp_dir / dest_filename
-        render_template_to_file(
-            engine_config=engine,
-            drift_root=workspace_config.drift_root,
-            template_file_path=hook_source_path,
-            output_file_path=hook_exec_path,
-        )
-        if sys.platform != "win32":
-            try:
-                hook_exec_path.chmod(0o755)
-            except OSError:
-                pass
-        return hook_exec_path
 
+def _rebind_spec_to_source_context(spec: HookSpec, ctx: PackageContext) -> HookSpec:
+    """Rebinds `spec` to `(ctx, PackageTier.SOURCE)` while preserving any explicit command `cwd` overrides."""
+    if spec.ctx == ctx and spec.tier == PackageTier.SOURCE:
+        return spec
+    rebound_cmds: Tuple[HookCommand, ...] = tuple(
+        map(lambda cmd: _rebind_command_preserving_cwd(cmd, ctx, PackageTier.SOURCE), spec.commands)
+    )
+    return replace(spec, commands=rebound_cmds, tier=PackageTier.SOURCE, ctx=ctx)
+
+
+def compile_source_hook_spec(
+    hooks: PackageHooks,
+    spec: HookSpec,
+    render_cache: Optional["RenderCache"] = None,
+    no_cache: bool = False,
+) -> HookSpec:
+    """Compiles internal source hook templates via render_hooks and returns a rebound HookSpec."""
+    from ..config.workspace_config import SettingsConfig
+    from ..render.render_cache import RenderCache
     from ..render.render_hooks import render_hooks
 
-    package_name = pkg_config.name
-    target_render_dir = workspace_config.render_path / package_name
-    hook_dest_dir = target_render_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME
+    source_spec = _rebind_spec_to_source_context(spec, hooks.ctx)
+    if not source_spec.internal_commands:
+        return source_spec
 
+    tuple(map(
+            lambda cmd: assert_valid_hook_file(
+                hook_path=cmd.source_path,
+                package_name=hooks.ctx.package_name,
+                hook_name=source_spec.hook_name,
+            ),
+            source_spec.internal_commands,
+        ))
+
+    eff_cache = when_none(render_cache, RenderCache)
     render_hooks(
-        workspace_config=workspace_config,
-        pkg_config=pkg_config,
-        engines_override=engines_override,
+        hooks=hooks,
+        render_cache=eff_cache,
+        settings=SettingsConfig(ensure_hooks_executable_in_src=False),
+        no_cache=no_cache,
     )
-    hook_exec_path = hook_dest_dir / to_relative_path(rel_hook_path, Path(DRIFT_HOOKS_DIR_NAME))
-    if not hook_exec_path.exists():
-        raise HookMissingError(
-            f"Lifecycle hook file '{rel_hook_path}' was not produced after rendering.",
-            packages=[pkg_config.name],
-            hook_name=hook_name,
-        )
-    return hook_exec_path
+    compiled_cmds: Tuple[HookCommand, ...] = tuple(map(
+            lambda cmd: _bind_compiled_source_command(cmd, hooks.ctx),
+            source_spec.commands,
+        ))
+    return source_spec.with_overrides(commands=compiled_cmds)
 
 
-def trigger_hook_with_render(
-    workspace_config: "WorkspaceConfig",
-    package_name: str,
-    hook_name: str,
-    cwd_override: Optional[Path] = None,  
-    timeout_override: Optional[int] = None,
-    flags: Optional[HookExecFlags] = None,
-    pkg_config_override: Optional[PackageConfig] = None,
-    engines_override: Optional["RenderEngineRegistry"] = None,
-) -> HookResult:
-    """Executes a package lifecycle hook in the source directory with automatic template rendering.
-
-    If the hook file is located inside the source package directory and matched by a template engine,
-    it is rendered into the render sandbox directory first before execution.
-    Otherwise it will be executed directly without rendering.
-
-    cwd_override: Optional working directory for hook execution. If not provided, defaults to the package source directory.
-    pkg_config_override: Optional pre-loaded PackageConfig. If not provided, loads from package source dir.
-    engines_override: Optional pre-prepared RenderEngineRegistry (skips re-rendering engine input templates).
-    """
-    exec_flags = HookExecFlags.resolve(flags, settings=workspace_config.settings)
-    if exec_flags.no_hooks:
-        return HookResult.skipped(package=package_name, hook_name=hook_name)
-
-    if exec_flags.dry_run and hook_name not in DRY_RUN_ENABLED_HOOKS:
-        return HookResult.skipped(package=package_name, hook_name=hook_name)
-
-    src_pkg_dir = workspace_config.source_path / package_name
-    if not src_pkg_dir.exists() or not src_pkg_dir.is_dir():
-        raise FileNotFoundError(
-            f"Package '{package_name}' source directory not found: {src_pkg_dir}"
-        )
-
-    pkg_config = _load_package_config_for_hook(
-        workspace_config=workspace_config,
-        package_name=package_name,
-        pkg_config_override=pkg_config_override,
-    )
-    if pkg_config is None or not getattr(pkg_config.hooks, hook_name, None):
-        return HookResult.skipped(
-            package=package_name,
-            hook_name=hook_name,
-            cwd=src_pkg_dir,
-            hook_base_dir=src_pkg_dir,
-        )
-
-    hook_source_path = resolve_hook_source_path(
-        workspace_config=workspace_config,
-        pkg_config=pkg_config,
-        hook_name=hook_name,
-        engines_override=engines_override,
-    )
-
-    env_ctx = pkg_config.package_envs() if exec_flags.load_envs else nullcontext()
-    with env_ctx:
-        with (tempfile.TemporaryDirectory() if exec_flags.dry_run else nullcontext()) as tmp_dir:
-            temp_dir_path = Path(tmp_dir) if tmp_dir else None
-            hook_exec_path = resolve_hook_exec_path(
-                workspace_config=workspace_config,
-                pkg_config=pkg_config,
-                hook_name=hook_name,
-                hook_source_path=hook_source_path,
-                engines_override=engines_override,
-                dry_run=exec_flags.dry_run,
-                temp_dir=temp_dir_path,
-            )
-            effective_cwd = cwd_override or hook_exec_path.parent
-            res = execute_hook_script(
-                hook_path=hook_exec_path,
-                pkg=package_name,
-                hook_name=hook_name,
-                metadata=pkg_config,
-                cwd=effective_cwd,
-                timeout_override=timeout_override,
-                flags=exec_flags,
-            )
-            res.hook_base_dir = src_pkg_dir.as_posix()
-            return res
-
-
-def trigger_pre_source_hook(
-    workspace_config: "WorkspaceConfig",
-    package_name: str,
-    flags: Optional[HookExecFlags] = None,
-    pkg_config_override: Optional[PackageConfig] = None,
-    engines_override: Optional["RenderEngineRegistry"] = None,
-) -> HookResult:
-    """Executes the pre_source hook for a package in the source directory."""
-    return trigger_hook_with_render(
-        workspace_config=workspace_config,
-        package_name=package_name,
-        hook_name="pre_source",
-        flags=flags,
-        pkg_config_override=pkg_config_override,
-        engines_override=engines_override,
-    )
-
-
-def trigger_probe_hook(
-    workspace_config: "WorkspaceConfig",
-    package_name: str,
-    flags: Optional[HookExecFlags] = None,
-    pkg_config_override: Optional[PackageConfig] = None,
-    engines_override: Optional["RenderEngineRegistry"] = None,
-) -> HookResult:
-    """Executes the probe hook for a package in the source directory."""
-    exec_flags = HookExecFlags.resolve(
-        flags,
-        settings=workspace_config.settings,
-        override=HookExecFlags(raise_on_error=False),
-    )
-    return trigger_hook_with_render(
-        workspace_config=workspace_config,
-        package_name=package_name,
-        hook_name="probe",
-        flags=exec_flags,
-        pkg_config_override=pkg_config_override,
-        engines_override=engines_override,
-    )
-
-
-def trigger_hook(
-    pkg: str,
-    hook_name: str,
-    metadata: PackageConfig,
-    cwd: Optional[Path] = None,
-    timeout_override: Optional[int] = None,
+def execute_source_hook_spec(
+    hooks: PackageHooks,
+    spec: HookSpec,
+    render_cache: Optional["RenderCache"] = None,
     flags: Optional[HookExecFlags] = None,
 ) -> HookResult:
-    """Executes a package hook script if specified and found.
-
-    This function automatically checks if the hook is configured on the package metadata.
-    If the hook is not set, it returns a HookResult with status="SKIPPED".
-    The `no_hooks` flag is handled upstream in PackageHooks.trigger().
-
-    Returns:
-        HookResult detailing execution status ("SUCCESS", "FAILED", or "SKIPPED"), duration, CWD, and script path.
-
-    Raises:
-        HookMissingError: If the configured hook script file does not exist on disk or is not a regular file.
-        RuntimeError: If flags.raise_on_error is True and the hook script execution fails or times out.
-    """
+    """Executes a HookSpec from the source tier with automatic template rendering and package_envs scope."""
     exec_flags = HookExecFlags.resolve(flags)
+    source_spec = _rebind_spec_to_source_context(spec, hooks.ctx)
     if exec_flags.no_hooks:
-        return HookResult.skipped(
-            package=pkg,
-            hook_name=hook_name,
-            cwd=cwd,
-        )
+        return HookResult.skipped_spec(source_spec)
 
-    hook_file = getattr(metadata.hooks, hook_name, None) if metadata and metadata.hooks else None
-    if not hook_file:
-        logger.debug(f"Hook '{hook_name}' is not configured for package '{pkg}', skipping.")
-        return HookResult.skipped(
-            package=pkg,
-            hook_name=hook_name,
-            cwd=cwd,
-        )
-
-    hook_path = Path(hook_file)
-    effective_cwd = cwd or hook_path.parent
-
-    res = execute_hook_script(
-        hook_path=hook_path,
-        pkg=pkg,
-        hook_name=hook_name,
-        metadata=metadata,
-        cwd=effective_cwd,
-        timeout_override=timeout_override,
-        flags=exec_flags,
-    )
-    res.hook_base_dir = hook_path.parent.as_posix()
-    return res
-
-
+    env_ctx = branch(exec_flags.load_envs, hooks.ctx.package_envs, nullcontext)
+    with env_ctx:
+        if exec_flags.dry_run and source_spec.hook_name not in DRY_RUN_ENABLED_HOOKS:
+            return _dry_run_skip_hook_spec(source_spec, exec_flags=exec_flags)
+        with hooks.render_sandbox(enabled=exec_flags.dry_run, render_cache=render_cache) as (eff_hooks, eff_cache):
+            compiled_spec = compile_source_hook_spec(
+                hooks=eff_hooks,
+                spec=source_spec,
+                render_cache=eff_cache,
+                no_cache=exec_flags.no_cache,
+            )
+            return execute_hook_spec(compiled_spec, flags=exec_flags.with_overrides(load_envs=False))

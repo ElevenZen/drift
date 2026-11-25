@@ -395,7 +395,7 @@ class TestPackageRenderEngine(unittest.TestCase):
 
         # Verify resolve_source_file_path uses overlaid package engines
         pkg_config = PackageConfig.from_source_dir(pkg_dir, workspace_config)
-        effective_engines = pkg_config.package_render_engines(workspace_config)
+        effective_engines = pkg_config.get_render_engines()
         src_match = resolve_source_file_path(effective_engines, pkg_dir, Path("config.ini"))
         self.assertIsNotNone(src_match)
         assert src_match is not None
@@ -411,7 +411,7 @@ class TestPackageRenderEngine(unittest.TestCase):
         self.assertEqual(pkg_adopt_res.status, "SUCCESS")
     def test_lifecycle_hook_with_package_render_engine_input_chaining(self) -> None:
         """Verifies lifecycle hooks resolve package-level engines with chained input templates."""
-        from drift.hooks.lifecycle_hooks import trigger_hook_with_render, HookExecFlags
+        from drift.hooks.lifecycle_hooks import HookExecFlags
 
         if not shutil.which("envsubst"):
             self.skipTest("envsubst is not available on this system")
@@ -459,7 +459,7 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
             enable_render = true
 
             [hooks]
-            pre_source = "drift_hooks/setup.sh"
+            prepare_source = "drift_hooks/setup.sh"
 
             [render.custom]
             input_file = "hook_data.envst.txt"
@@ -472,13 +472,11 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
 
         output_log = self.drift_root / "hook_output.log"
         with patch.dict(os.environ, {"drift_hook_out": output_log.as_posix()}):
-            res = trigger_hook_with_render(
-                workspace_config=workspace_config,
-                package_name="pkg_hook_chain",
-                hook_name="pre_source",
-                flags=HookExecFlags(load_envs=True),
-                pkg_config_override=pkg_config,
-            )
+            with pkg_config.package_envs():
+                res = pkg_config.hooks.trigger_prepare_source(
+                    render_cache=workspace_config.render_cache,
+                    flags=HookExecFlags(load_envs=True),
+                )
             self.assertEqual(res.status, "SUCCESS")
 
         self.assertTrue(output_log.is_file())
@@ -513,26 +511,33 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
             }
         }
 
-        # base_dir=None raises ConfigError
+        # workspace_config=None raises ConfigError
         with self.assertRaises(ConfigError):
             PackageConfig.from_dict(
                 data,
                 package_name=pkg_name,
-                base_dir=None,  # type: ignore
-                workspace_config=workspace_config
+                workspace_config=None,  # type: ignore[arg-type]
             )
 
-        # Construct PackageConfig with base_dir provided; workspace_config source_path takes precedence
-        pkg_config = PackageConfig.from_dict(
+        # WorkspaceConfig resolves all paths and engine inputs from workspace_config
+        pkg_from_ws = PackageConfig.from_dict(
             data,
             package_name=pkg_name,
-            base_dir=self.drift_root,
-            workspace_config=workspace_config
+            workspace_config=workspace_config,
         )
-
-        custom_engine = pkg_config.render_engine_configs["custom"]
-        expected_input_file = (self.src_dir / pkg_name / "inputs/data.json").resolve()
-        self.assertEqual(custom_engine.input_file, expected_input_file)
+        self.assertEqual(len(pkg_from_ws.render_engine_overrides), 1)
+        self.assertEqual(pkg_from_ws.render_engine_overrides[0].name, "custom")
+        self.assertEqual(
+            pkg_from_ws.render_engine_overrides[0].input_file,
+            (self.src_dir / pkg_name / "inputs/data.json").resolve(),
+        )
+        self.assertEqual(
+            pkg_from_ws.get_render_engines()["custom"].input_file,
+            (self.src_dir / pkg_name / "inputs/data.json").resolve(),
+        )
+        self.assertEqual(pkg_from_ws.ctx.source_dir, self.src_dir / pkg_name)
+        self.assertEqual(pkg_from_ws.ctx.render_dir, workspace_config.render_path / pkg_name)
+        self.assertEqual(pkg_from_ws.ctx.install_dir, workspace_config.install_path / pkg_name)
 
     def test_find_source_file_ignores_directories(self) -> None:
         """Verifies find_source_file_for_rendered_names ignores directories and matches only files/templates."""
@@ -607,9 +612,9 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
 
         # Case E: Leaf folder blocks target file even if a template file also exists
         (pkg_dir / "a" / "b" / "folder_as_file.envst").write_text("template", encoding="utf-8")
-        registry_with_engine = RenderEngineRegistry({
-            "envst": RenderEngineConfig(name="envst", input_file=None, suffix="envst", render_command=["cat", "%i"])
-        })
+        registry_with_engine = RenderEngineRegistry([
+            RenderEngineConfig(name="envst", input_file=None, suffix="envst", render_command=("cat", "%s"))
+        ])
         match_leaf_folder_priority = registry_with_engine.find_conflict_in_source_dir(pkg_dir, Path("a/b/folder_as_file"))
         self.assertIsNotNone(match_leaf_folder_priority)
         assert match_leaf_folder_priority is not None
@@ -663,6 +668,39 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
         self.assertFalse((render_pkg / DRIFT_KEEP_FILE_NAME).exists())
         # Regular file rendered/copied cleanly
         self.assertTrue((render_pkg / "regular.txt").is_file())
+
+        # Pass 2 (Warm idempotent pass) returns UP_TO_DATE
+        res_warm = render_package(ws_config, pkg_src)
+        self.assertEqual(res_warm.status, "UP_TO_DATE")
+
+    def test_package_custom_render_engine_two_pass_idempotency(self) -> None:
+        """Verifies package-level [render.<name>] custom engine renders on Pass 1 and hits cache (UP_TO_DATE) on Pass 2."""
+        import sys
+
+        pkg_src = self.src_dir / "pkg_custom_eng_2pass"
+        pkg_src.mkdir(parents=True, exist_ok=True)
+        py_exe = Path(sys.executable).as_posix()
+        (pkg_src / "vars.txt").write_text("CUSTOM_ENGINE_VAL", encoding="utf-8")
+        (pkg_src / "app.myeng.conf").write_text("TEMPLATE_BODY", encoding="utf-8")
+        (pkg_src / "drift_package.toml").write_text(
+            f'[package]\nname = "pkg_custom_eng_2pass"\n\n'
+            f'[render.myeng]\ninput_file = "vars.txt"\nsuffix = "myeng"\n'
+            f'render_command = [\'{py_exe}\', "-c", "import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_text() + \':\' + pathlib.Path(sys.argv[2]).read_text())", "%i", "%s"]\n',
+            encoding="utf-8",
+        )
+        (self.config_dir / WORKSPACE_CONFIG_FILE_NAME).write_text(
+            "[workspace]\n[packages.enable]\npkg_custom_eng_2pass = true\n",
+            encoding="utf-8",
+        )
+        ws_cfg = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        r1 = render_package(ws_cfg, pkg_src)
+        self.assertEqual(r1.status, "SUCCESS")
+        self.assertEqual(
+            (ws_cfg.render_path / "pkg_custom_eng_2pass" / "app.conf").read_text(encoding="utf-8").strip(),
+            "CUSTOM_ENGINE_VAL:TEMPLATE_BODY",
+        )
+        r2 = render_package(ws_cfg, pkg_src)
+        self.assertEqual(r2.status, "UP_TO_DATE")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@ Layer 2: High-Level Preprocessor Orchestration
 Layer 1: Low-Level Hook Loading, Path Resolution & Execution
     - resolve_package_hook_path(): Discovers hook file path from config or default convention.
     - execute_package_hook(): Invokes configure_package(context) via python_hook_utils.
-    - load_package_hook_module(): Dynamically imports package hook file from disk.
     - PackageHookContext: Strongly-typed, inspectable context passed to configure_package().
 ===============================================================================
 """
@@ -21,7 +20,7 @@ import os
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Tuple, TYPE_CHECKING
+from typing import Dict, Any, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..config.workspace_config import WorkspaceConfig
@@ -32,7 +31,9 @@ from ..core.constants import (
     PACKAGE_HOOK_FUNCTION_NAME,
 )
 from ..core.exceptions import ConfigError
-from ..utils.python_hook_utils import load_python_module, execute_python_hook
+from ..utils.func_utils import choose, star_filter, when_none
+from ..utils.path_utils import resolve_hybrid_path
+from ..utils.python_hook_utils import execute_python_hook
 from ..utils.config_utils import get_nested_from
 
 logger = logging.getLogger(__name__)
@@ -128,12 +129,12 @@ class PackageHookContext:
         """Convenience accessor for auto-detected drift_* system facts."""
         from ..utils.host_facts import get_cached_system_facts
         cached_keys = get_cached_system_facts().keys()
-        return {k: v for k, v in self.env.items() if k in cached_keys}
+        return dict(star_filter(lambda k, _v: k in cached_keys, self.env.items()))
 
     @property
     def package_facts(self) -> Dict[str, str]:
         """Convenience accessor for package-specific facts (e.g. drift_package_*)."""
-        return {k: v for k, v in self.env.items() if k in DRIFT_PACKAGE_FACT_KEYS}
+        return dict(star_filter(lambda k, _v: k in DRIFT_PACKAGE_FACT_KEYS, self.env.items()))
 
     @property
     def os(self) -> str:
@@ -161,13 +162,6 @@ class PackageHookContext:
         return self.facts.get("drift_user", "")
 
 
-def load_package_hook_module(hook_path: Path, package_name: str = "") -> Any:
-    """Dynamically loads the package hook Python module from disk."""
-    module_name = f"drift_package_hook_{package_name}" if package_name else "drift_package_hook"
-    desc = f"Package hook for '{package_name}'" if package_name else "Package hook"
-    return load_python_module(hook_path, module_name=module_name, hook_desc=desc)
-
-
 def execute_package_hook(hook_path: Path, context: PackageHookContext) -> Dict[str, Any]:
     """Executes the configure_package() function from the hook module."""
     module_name = f"drift_package_hook_{context.package_name}"
@@ -184,7 +178,6 @@ def execute_package_hook(hook_path: Path, context: PackageHookContext) -> Dict[s
 def resolve_package_hook_path(
     package_dir: Path,
     config_dict: Dict[str, Any],
-    package_name_override: Optional[str] = None
 ) -> Optional[Path]:
     """Resolves the package Python hook file path from config or default convention.
 
@@ -193,33 +186,31 @@ def resolve_package_hook_path(
         no default hook file exists. Raises ConfigError if a custom hook_file is
         explicitly configured but does not exist on disk.
     """
-    pkg_name = package_name_override or package_dir.name
+    pkg_name = package_dir.name
     custom_hook = get_nested_from(config_dict, "package.hook_file")
 
     if custom_hook is None:
         # Check standard default location (src/<pkg>/drift_package.py)
         hook_path = package_dir / DEFAULT_PACKAGE_HOOK_FILE_NAME
-        if not hook_path.is_file():
-            return None
-        return hook_path
-    else:
-        custom_path = Path(custom_hook)
-        if custom_path.anchor and not custom_path.is_absolute():
-            raise ConfigError(
-                f"Configured package hook_file '{custom_hook}' must be a relative or valid absolute path for package '{pkg_name}'."
-            )
-        hook_path = custom_path if custom_path.anchor else (package_dir / custom_path)
-        if not hook_path.is_file():
-            raise ConfigError(
-                f"Configured package hook_file '{custom_hook}' not found at '{hook_path}' for package '{pkg_name}'."
-            )
-        return hook_path
+        return choose(hook_path.is_file(), hook_path, None)
+
+    hook_path = resolve_hybrid_path(
+        Path(custom_hook),
+        package_dir,
+        field_desc=f"Configured package hook_file for package '{pkg_name}'",
+        error_cls=ConfigError,
+    )
+    if not hook_path.is_file():
+        raise ConfigError(
+            f"Configured package hook_file '{custom_hook}' not found at '{hook_path.as_posix()}' for package '{pkg_name}'."
+        )
+    return hook_path
 
 
 def apply_package_hook(
     package_dir: Path,
     config_dict: Dict[str, Any],
-    workspace_config: Optional["WorkspaceConfig"],
+    workspace_config: "WorkspaceConfig",
 ) -> Tuple[Dict[str, Any], Optional[Path]]:
     """Resolves and applies the package Python hook if configured or present.
 
@@ -227,25 +218,15 @@ def apply_package_hook(
         A tuple of (transformed_config_dict, resolved_hook_path_or_None).
     """
     pkg_name = package_dir.name
-    hook_path = resolve_package_hook_path(package_dir, config_dict, package_name_override=pkg_name)
+    hook_path = resolve_package_hook_path(package_dir, config_dict)
     if hook_path is None:
         return config_dict, None
 
-    drift_root = workspace_config.drift_root if workspace_config is not None else None
-
-    from ..utils.env_utils import resolve_env_configs, EnvConfig
+    from ..utils.env_utils import resolve_env_configs
     env_res = resolve_env_configs(
-        current_layer=(
-            workspace_config.env_resolve.effective
-            if workspace_config is not None
-            else EnvConfig()
-        ),
+        current_layer=workspace_config.env_resolve.effective,
         lower_layer=None,
-        package_facts=(
-            workspace_config.get_drift_package_facts(pkg_name)
-            if workspace_config is not None
-            else {"drift_package_name": pkg_name}
-        ),
+        package_facts=workspace_config.get_drift_package_facts(pkg_name),
     )
 
     real_env = env_res.impact.full_env(os.environ)
@@ -253,7 +234,7 @@ def apply_package_hook(
         config=config_dict,
         package_name=pkg_name,
         package_dir=package_dir,
-        drift_root=drift_root,
+        drift_root=workspace_config.drift_root,
         workspace_config=workspace_config,
         env=real_env,
     )

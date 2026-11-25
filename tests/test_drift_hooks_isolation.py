@@ -22,8 +22,9 @@ from drift.render.render_package import render_package
 from drift.primitives.stage_repo import run_primitive_4_stage_render_to_install
 from drift.primitives.install_repo import run_primitive_5_install, InstallOptions
 from drift.core.exceptions import ConfigError
-from drift.hooks.lifecycle_hooks import HookExecFlags, trigger_pre_source_hook
+from drift.hooks.lifecycle_hooks import HookExecFlags
 from drift.utils.file_inspect import check_can_symlink
+from tests.test_utils import make_package_hooks
 
 CAN_SYMLINK = check_can_symlink()
 
@@ -111,51 +112,66 @@ suffix = "envst"
         self.assertNotIn(f"{DRIFT_INTERNAL_DIR_NAME}/hooks/helper.sh", deployable_posix)
 
     def test_forbidden_render_engine_suffixes(self) -> None:
-        """Verifies defining a render engine with forbidden reserved suffixes raises ConfigError."""
+        """Verifies defining a render engine or override with forbidden reserved suffixes raises ConfigError on construction."""
+        from drift.config.render_engine_config import RenderEngineOverride
+
         for suffix in FORBIDDEN_RENDER_ENGINE_SUFFIXES:
-            engine = RenderEngineConfig(name="test", suffix=suffix, render_command=["internal"])
             with self.assertRaises(ConfigError) as ctx:
-                engine.validate()
+                RenderEngineConfig(name="test", suffix=suffix, render_command=["internal"])
             self.assertIn(f"Render engine suffix '{suffix}' is a forbidden reserved keyword.", str(ctx.exception))
+            with self.assertRaises(ConfigError) as override_ctx:
+                RenderEngineOverride(name="test", suffix=suffix)
+            self.assertIn(f"Render engine suffix '{suffix}' is a forbidden reserved keyword.", str(override_ctx.exception))
 
     def test_package_hooks_from_dict_and_assert_hooks_exist(self) -> None:
         """Verifies PackageHooks resolves drift_hooks/ paths into .drift/hooks/ and assert_hooks_exist validates both stages."""
+        from drift.core.constants import PackageTier
+
         pkg_src = self.src_dir / "pkg_a"
         pkg_src.mkdir(parents=True)
         dh_src = pkg_src / DRIFT_HOOKS_DIR_NAME
         dh_src.mkdir(parents=True)
         (dh_src / "post_install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
 
-        # 1. from_dict with workspace_config
-        hooks = PackageHooks.from_dict(
-            {"post_install": "drift_hooks/post_install.sh", "pre_source": "drift_hooks/pre_source.sh"},
+        # 1. from_dict with workspace_config (SOURCE tier)
+        hooks_src = make_package_hooks(
+            {"post_install": "drift_hooks/post_install.sh", "prepare_source": "drift_hooks/prepare_source.sh"},
             package_name="pkg_a",
-            workspace_config=self.workspace_config
+            tier=PackageTier.SOURCE,
+            workspace_config=self.workspace_config,
+        )
+        assert hooks_src.post_install is not None
+        assert hooks_src.prepare_source is not None
+        self.assertEqual(
+            hooks_src.post_install.commands[0].install_path,
+            (self.install_dir / "pkg_a" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "post_install.sh").resolve(),
         )
         self.assertEqual(
-            hooks.post_install,
-            (self.install_dir / "pkg_a" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "post_install.sh").resolve()
+            hooks_src.prepare_source.commands[0].render_path,
+            (self.render_dir / "pkg_a" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "prepare_source.sh").resolve(),
         )
-        self.assertEqual(
-            hooks.pre_source,
-            (self.render_dir / "pkg_a" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "pre_source.sh").resolve()
-        )
-        self.assertEqual(hooks.get_relative_path("post_install"), Path("drift_hooks/post_install.sh"))
+        self.assertEqual(hooks_src.post_install.commands[0].internal_script_relpath, Path("post_install.sh"))
 
-        # 2. assert_hooks_exist with is_source=True
-        hooks.assert_hooks_exist(pkg_src, is_source=True, hook_names=["post_install"])
+        # 2. assert_hooks_exist on SOURCE tier
+        hooks_src.assert_hooks_exist(hook_names=["post_install"])
 
-        # 3. assert_hooks_exist with is_source=False before staging raises FileNotFoundError
+        # 3. assert_hooks_exist on INSTALL tier before staging raises FileNotFoundError
         pkg_install = self.install_dir / "pkg_a"
         pkg_install.mkdir(parents=True)
+        hooks_install = make_package_hooks(
+            {"post_install": "drift_hooks/post_install.sh", "prepare_source": "drift_hooks/prepare_source.sh"},
+            package_name="pkg_a",
+            tier=PackageTier.INSTALL,
+            workspace_config=self.workspace_config,
+        )
         with self.assertRaises(FileNotFoundError):
-            hooks.assert_hooks_exist(pkg_install, is_source=False, hook_names=["post_install"])
+            hooks_install.assert_hooks_exist(hook_names=["post_install"])
 
         # Create staged file in .drift/hooks/
         dh_install = pkg_install / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME
         dh_install.mkdir(parents=True)
         (dh_install / "post_install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-        hooks.assert_hooks_exist(pkg_install, is_source=False, hook_names=["post_install"])
+        hooks_install.assert_hooks_exist(hook_names=["post_install"])
 
     def test_render_and_deploy_drift_hooks_end_to_end(self) -> None:
         """End-to-end integration test:

@@ -11,12 +11,10 @@ from .render_package import (
     RenderOptions,
     build_phase3_payload_dag,
     handle_driftignore_file,
-    render_package_files,
     render_package,
 )
 from .render_hooks import (
     build_phase2_hooks_dag,
-    ensure_configured_hook_permissions,
     render_hooks,
 )
 
@@ -29,9 +27,7 @@ __all__ = [
     "RenderOptions",
     "build_phase3_payload_dag",
     "handle_driftignore_file",
-    "render_package_files",
     "render_package",
     "build_phase2_hooks_dag",
-    "ensure_configured_hook_permissions",
     "render_hooks",
 ]

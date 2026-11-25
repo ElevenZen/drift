@@ -71,7 +71,7 @@ def validate_render_template_args(
 
 def resolve_render_input_file(
     engine_config: RenderEngineConfig,
-    engine_config_input_relative_to: Path,
+    engine_config_input_base_dir: Path,
     input_file_path_override: Optional[Path] = None,
 ) -> Path:
     """Resolves and validates the input file path for an external render engine."""
@@ -84,16 +84,21 @@ def resolve_render_input_file(
         raise RenderError(f"Render engine '{engine_config.name}' has an empty render_command or invalid/empty input file.")
 
     input_file = engine_config.input_file
-    if input_file.anchor and not input_file.is_absolute():
-        raise RenderError(
-            f"Render engine '{engine_config.name}' input_file '{input_file}' must be a relative or valid absolute path."
-        )
-    config_path = input_file if input_file.anchor else (engine_config_input_relative_to / input_file)
+    from ..utils.func_utils import choose
+    from ..utils.path_utils import check_is_absolute_path, resolve_hybrid_path
+
+    config_path = resolve_hybrid_path(
+        input_file,
+        engine_config_input_base_dir,
+        field_desc=f"Render engine '{engine_config.name}' input_file",
+        error_cls=RenderError,
+    )
+    is_abs = check_is_absolute_path(input_file)
     if not config_path.exists():
-        msg = (
-            f"Input file specified in engine config does not exist: {input_file}"
-            if input_file.anchor
-            else f"Input file specified in engine config does not exist under '{CONFIG_DIR_NAME}' folder: {config_path}"
+        msg = choose(
+            is_abs,
+            f"Input file specified in engine config does not exist: {input_file.as_posix()}",
+            f"Input file specified in engine config does not exist under '{CONFIG_DIR_NAME}' folder: {config_path.as_posix()}",
         )
         raise FileNotFoundError(msg)
     return config_path
@@ -152,7 +157,7 @@ def render_template(
     if engine_config.requires_input_file:
         resolved_input_file = resolve_render_input_file(
             engine_config=engine_config,
-            engine_config_input_relative_to=drift_root / CONFIG_DIR_NAME,
+            engine_config_input_base_dir=drift_root / CONFIG_DIR_NAME,
             input_file_path_override=input_file_path,
         )
 

@@ -22,7 +22,6 @@ from drift.config.package_config import PackageConfig
 from drift.hooks.package_config_hook import (
     PackageHookContext,
     resolve_package_hook_path,
-    load_package_hook_module,
     execute_package_hook,
     apply_package_hook,
 )
@@ -93,7 +92,7 @@ def configure_package(context):
     # Inject requirements
     reqs = pkg.setdefault("requirements", {})
     reqs["os"] = ["linux", "darwin"]
-    reqs["binaries"] = ["git"]
+    reqs["binary"] = ["git"]
     
     # Inject env override
     env_override = cfg.setdefault("env", {}).setdefault("override", {})
@@ -107,8 +106,8 @@ def configure_package(context):
         self.assertEqual(cfg.package.install_method, "copy")
         self.assertEqual(cfg.package.target_directory, Path("~/custom/pkg1").expanduser())
         self.assertIsNotNone(cfg.requirements)
-        self.assertEqual(cfg.requirements.os, ["linux", "darwin"])
-        self.assertEqual(cfg.requirements.binaries, ["git"])
+        self.assertEqual(cfg.requirements.os, ("linux", "darwin"))
+        self.assertEqual(cfg.requirements.binary, ("git",))
         self.assertEqual(cfg.env_resolve.current.override.get("DYNAMIC_PKG_VAR"), "hello_hook")
         self.assertEqual(cfg.env_resolve.effective.override.get("DYNAMIC_PKG_VAR"), "hello_hook")
 
@@ -274,7 +273,7 @@ def configure_package(context):
         self.assertIn("Intentional hook runtime failure", str(ctx.exception))
 
     def test_fallback_mode_without_workspace_config(self) -> None:
-        """Static loading without workspace_config (fallback mode) executes hook cleanly."""
+        """Loading with a freshly constructed default WorkspaceConfig executes hook cleanly, while None raises ConfigError."""
         hook_file = self.drift_root / "src" / "pkg1" / DEFAULT_PACKAGE_HOOK_FILE_NAME
         hook_file.write_text("""
 def configure_package(context):
@@ -285,7 +284,10 @@ def configure_package(context):
 """, encoding="utf-8")
 
         pkg_dir = self.drift_root / "src" / "pkg1"
-        cfg = PackageConfig.from_source_dir(pkg_dir, None)
+        with self.assertRaises(ConfigError):
+            PackageConfig.from_source_dir(pkg_dir, None)  # type: ignore[arg-type]
+
+        cfg = PackageConfig.from_source_dir(pkg_dir, WorkspaceConfig(self.drift_root))
         self.assertEqual(cfg.package.install_method, "copy")
         self.assertEqual(cfg.name, "pkg1")
 
@@ -370,18 +372,19 @@ def configure_package(context):
         self.assertEqual(cfg.package.target_directory, Path("~/.config/app_pkg1").expanduser())
 
     def test_env_scope_isolation_during_hook_execution(self) -> None:
-        """Package facts (drift_package_*) are injected into os.environ during hook execution and cleaned up."""
+        """configure_package(context) runs with untouched os.environ while receiving package_facts in context.env."""
         hook_file = self.drift_root / "src" / "pkg1" / DEFAULT_PACKAGE_HOOK_FILE_NAME
         hook_file.write_text("""
 import os
 
 def configure_package(context):
     cfg = context.config
-    assert os.environ.get("drift_package_name") == "pkg1"
-    assert "drift_package_source_dir" in os.environ
-    assert "drift_package_render_dir" in os.environ
-    assert "drift_package_install_dir" in os.environ
+    assert "drift_package_name" not in os.environ
+    assert "drift_package_source_dir" not in os.environ
+    assert "drift_package_render_dir" not in os.environ
+    assert "drift_package_install_dir" not in os.environ
     assert context.env.get("drift_package_name") == "pkg1"
+    assert context.package_facts.get("drift_package_name") == "pkg1"
     assert "drift_package_source_dir" in context.env
     assert "drift_package_render_dir" in context.env
     assert "drift_package_install_dir" in context.env
@@ -389,9 +392,51 @@ def configure_package(context):
 """, encoding="utf-8")
 
         pkg_dir = self.drift_root / "src" / "pkg1"
+        before_environ = dict(os.environ)
         self.assertNotIn("drift_package_name", os.environ)
         PackageConfig.from_source_dir(pkg_dir, self.workspace_config)
+        self.assertEqual(dict(os.environ), before_environ)
         self.assertNotIn("drift_package_name", os.environ)
+
+    def test_templated_package_config_with_clean_room_hook_and_two_pass_idempotency(self) -> None:
+        """Phase 1 compiles drift_package.envst.toml with scoped env_impact while keeping os.environ clean in drift_package.py across Pass 1 and Pass 2."""
+        from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
+        from drift.core.constants import INTERNAL_RENDER_COMMAND
+        from drift.render.render_package import render_package
+
+        pkg_dir = self.drift_root / "src" / "pkg_tmpl_hook"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "drift_package.envst.toml").write_text(
+            '[package]\ntarget_directory = "${HOME}/${drift_package_name}_out"\n',
+            encoding="utf-8",
+        )
+        (pkg_dir / DEFAULT_PACKAGE_HOOK_FILE_NAME).write_text("""
+import os
+
+def configure_package(context):
+    assert "drift_package_name" not in os.environ
+    assert context.package_facts["drift_package_name"] == "pkg_tmpl_hook"
+    context.config.setdefault("env", {}).setdefault("default", {})["GREETING"] = "hello_hook"
+    return context.config
+""", encoding="utf-8")
+        (pkg_dir / "hello.envst.txt").write_text("msg=${GREETING}\n", encoding="utf-8")
+
+        ws = WorkspaceConfig(
+            drift_root=self.drift_root,
+            render_engine_configs=RenderEngineRegistry(
+                [RenderEngineConfig(name="envst", suffix="envst", render_command=(INTERNAL_RENDER_COMMAND,))]
+            ),
+        )
+        before_env = dict(os.environ)
+        res1 = render_package(ws, pkg_dir)
+        self.assertEqual(res1.status, "SUCCESS")
+        self.assertEqual((self.drift_root / "render" / "pkg_tmpl_hook" / "hello.txt").read_text(encoding="utf-8"), "msg=hello_hook\n")
+        self.assertEqual(dict(os.environ), before_env)
+
+        # Pass 2 (Warm idempotent cache hit)
+        res2 = render_package(ws, pkg_dir)
+        self.assertEqual(res2.status, "UP_TO_DATE")
+        self.assertEqual(dict(os.environ), before_env)
 
     def test_resolve_package_hook_path_helper(self) -> None:
         """resolve_package_hook_path correctly resolves paths or returns None."""

@@ -10,7 +10,6 @@ Layer 2: High-Level Preprocessor Orchestration
 
 Layer 1: Low-Level Hook Loading & In-Memory Execution
     - execute_workspace_hook(): Invokes configure_workspace(context) via python_hook_utils.
-    - load_workspace_hook_module(): Dynamically imports hook file from disk.
     - WorkspaceHookContext: Strongly-typed, inspectable context passed to configure_workspace().
 ===============================================================================
 """
@@ -29,7 +28,7 @@ from ..core.constants import (
     WORKSPACE_HOOK_FUNCTION_NAME,
 )
 from ..core.exceptions import ConfigError
-from ..utils.python_hook_utils import load_python_module, execute_python_hook
+from ..utils.python_hook_utils import execute_python_hook
 from ..utils.config_utils import get_nested_from
 from ..utils.func_utils import branch, when_none
 from ..utils.path_utils import as_posix
@@ -143,11 +142,6 @@ class WorkspaceHookContext:
         return self.facts.get("drift_user", "")
 
 
-def load_workspace_hook_module(hook_path: Path) -> Any:
-    """Dynamically loads the workspace hook Python module from disk."""
-    return load_python_module(hook_path, module_name="drift_workspace_hook", hook_desc="Workspace hook")
-
-
 def execute_workspace_hook(hook_path: Path, context: WorkspaceHookContext) -> Dict[str, Any]:
     """Executes the configure_workspace() function from the hook module."""
     return execute_python_hook(
@@ -173,19 +167,17 @@ def apply_workspace_hook(
         if not hook_path.is_file():
             return config_dict
     else:
-        custom_path = Path(custom_hook)
-        if custom_path.anchor and not custom_path.is_absolute():
-            raise ConfigError(
-                f"Configured workspace hook_file '{custom_hook}' must be a relative or valid absolute path."
-            )
-        hook_path = branch(
-            bool(custom_path.anchor),
-            lambda: custom_path,
-            lambda: drift_root / CONFIG_DIR_NAME / custom_path,
+        from ..utils.path_utils import resolve_hybrid_path
+
+        hook_path = resolve_hybrid_path(
+            Path(custom_hook),
+            drift_root / CONFIG_DIR_NAME,
+            field_desc="Configured workspace hook_file",
+            error_cls=ConfigError,
         )
         if not hook_path.is_file():
             raise ConfigError(
-                f"Configured workspace hook_file '{custom_hook}' not found at '{hook_path}'."
+                f"Configured workspace hook_file '{custom_hook}' not found at '{hook_path.as_posix()}'."
             )
 
     # hook_path is a valid file; execute the hook with context

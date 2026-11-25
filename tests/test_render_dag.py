@@ -13,6 +13,7 @@ from drift.core.constants import (
     DRIFT_INTERNAL_PACKAGE_INPUT_DIR_NAME,
     DEFAULT_PACKAGE_HOOK_FILE_NAME,
 )
+from drift.config.workspace_config import WorkspaceConfig
 from drift.core.exceptions import ConfigError, RenderCollisionError, CyclicDependencyError
 from drift.core.file_action import FileAction, FileActionType, format_action_line
 from drift.render.render_cache import NodeHashes, RenderCache
@@ -34,6 +35,7 @@ from drift.render.render_dag import (
 )
 from drift.render.render_digester import (
     DigestionContext,
+    DigestionResult,
     digest_render_dag,
     topological_sort_nodes,
 )
@@ -42,7 +44,6 @@ from drift.render.render_expansion import (
     to_node_key,
     expand_unknown_path,
     translate_path,
-    make_root_dependency_node,
 )
 from drift.render.render_lock import RenderLockfile, RenderBucket
 
@@ -248,28 +249,47 @@ class TestRenderDAG(unittest.TestCase):
             Path("external/file.txt"),
         )
 
-    def test_make_root_dependency_node(self) -> None:
-        """Validates that candidate files inside pkg_source_dir become UnknownPathNode
-        and files outside become IndependentFileNode with absolute paths.
-        """
-        drift_root = Path("/workspace")
-        pkg_source_dir = Path("/workspace/src/test_pkg")
+    def test_digestion_result_rebase(self) -> None:
+        """Verifies DigestionResult.rebase rebases actions and path lists while preserving external paths."""
+        from drift.core.file_action import BackupFileAction, FileActionType, NormalFileAction
 
-        # File inside package source directory
-        inside_file = Path("/workspace/src/test_pkg/scripts/deploy.sh")
-        inside_node = make_root_dependency_node(inside_file, pkg_source_dir, drift_root)
-        self.assertIsInstance(inside_node, UnknownPathNode)
-        assert isinstance(inside_node, UnknownPathNode)
-        self.assertEqual(inside_node.src_path, inside_file.resolve())
-        self.assertIsNone(inside_node.dst_path)
+        old_base = Path("/sandbox/render/pkg_a").resolve()
+        new_base = Path("/workspace/render/pkg_a").resolve()
+        ext_src = Path("/workspace/src/pkg_a/app.conf").resolve()
 
-        # File outside package source directory (e.g. global config or external asset)
-        outside_file = Path("/workspace/config/shared.json")
-        outside_node = make_root_dependency_node(outside_file, pkg_source_dir, drift_root)
-        self.assertIsInstance(outside_node, IndependentFileNode)
-        assert isinstance(outside_node, IndependentFileNode)
-        self.assertEqual(outside_node.dst_path, outside_file.resolve())
-        self.assertEqual(outside_node.src_path, outside_file.resolve())
+        orig = DigestionResult(
+            actions=[
+                NormalFileAction(
+                    action_type=FileActionType.RENDER_ITEM,
+                    src_path=ext_src,
+                    dst_path=old_base / "app.conf",
+                ),
+                BackupFileAction(
+                    action_type=FileActionType.BACKUP_PRUNE,
+                    src_path=old_base / "obsolete.conf",
+                    dst_path=old_base / ".bak/obsolete.conf",
+                    reason="pruned",
+                    backup_pkg_root=old_base / ".bak",
+                ),
+            ],
+            rendered_paths=[old_base / "app.conf", ext_src],
+            skipped_paths=[old_base / "unchanged.conf"],
+            pruned_paths=[old_base / "obsolete.conf"],
+        )
+
+        # Identity fast-path
+        self.assertIs(orig.rebase(old_base, old_base), orig)
+
+        rebased = orig.rebase(old_base, new_base)
+        self.assertIsNot(rebased, orig)
+        self.assertEqual(rebased.actions[0].src_path, ext_src)
+        self.assertEqual(rebased.actions[0].dst_path, new_base / "app.conf")
+        assert isinstance(rebased.actions[1], BackupFileAction)
+        self.assertEqual(rebased.actions[1].src_path, new_base / "obsolete.conf")
+        self.assertEqual(rebased.actions[1].dst_path, new_base / ".bak/obsolete.conf")
+        self.assertEqual(rebased.rendered_paths, [new_base / "app.conf", ext_src])
+        self.assertEqual(rebased.skipped_paths, [new_base / "unchanged.conf"])
+        self.assertEqual(rebased.pruned_paths, [new_base / "obsolete.conf"])
 
     def test_expand_unknown_file_static(self) -> None:
         """Validates expansion of a file without an engine into a StaticFileNode with path translation."""
@@ -334,7 +354,7 @@ class TestRenderDAG(unittest.TestCase):
         mock_engine.render_command = "envsubst < %s"
         mock_engine.is_internal = False
         mock_engine.input_file = None
-        mock_engine.strip_suffix.return_value = "/workspace/src/test_pkg/config.toml"
+        mock_engine.strip_suffix.return_value = "config.toml"
 
         mock_registry = MagicMock()
         mock_registry.find_engine_for_file.return_value = mock_engine
@@ -375,7 +395,7 @@ class TestRenderDAG(unittest.TestCase):
         mustache_engine.render_command = "mustache %i %s"
         mustache_engine.is_internal = False
         mustache_engine.input_file = Path("/workspace/src/test_pkg/data.json.envst")
-        mustache_engine.strip_suffix.return_value = "/workspace/src/test_pkg/rendered.html"
+        mustache_engine.strip_suffix.return_value = "rendered.html"
 
         # Engine 2: envsubst compiles data.json.envst -> data.json
         envsubst_engine = MagicMock()
@@ -384,7 +404,7 @@ class TestRenderDAG(unittest.TestCase):
         envsubst_engine.render_command = "envsubst < %s"
         envsubst_engine.is_internal = False
         envsubst_engine.input_file = None
-        envsubst_engine.strip_suffix.return_value = "/workspace/src/test_pkg/data.json"
+        envsubst_engine.strip_suffix.return_value = "data.json"
 
         def find_engine(f_str: str) -> Any:
             if f_str.endswith(".mustache"):
@@ -428,7 +448,7 @@ class TestRenderDAG(unittest.TestCase):
         envsubst_engine.render_command = "envsubst < %s"
         envsubst_engine.is_internal = False
         envsubst_engine.input_file = None
-        envsubst_engine.strip_suffix.return_value = "/workspace/config/mustache.json"
+        envsubst_engine.strip_suffix.return_value = "mustache.json"
 
         mock_registry = MagicMock()
         mock_registry.find_engine_for_file.return_value = envsubst_engine
@@ -460,7 +480,7 @@ class TestRenderDAG(unittest.TestCase):
         envsubst_engine.suffix = "envst"
         envsubst_engine.is_internal = False
         envsubst_engine.input_file = None
-        envsubst_engine.strip_suffix.return_value = "/workspace/config/mustache.json"
+        envsubst_engine.strip_suffix.return_value = "mustache.json"
 
         mock_registry = MagicMock()
         mock_registry.find_engine_for_file.return_value = envsubst_engine
@@ -529,7 +549,7 @@ class TestRenderDAG(unittest.TestCase):
         self.assertEqual(node.dst_path, target_output)
         self.assertEqual(node.own_hash, "own123")
         self.assertEqual(node.merkle_hash, "merkle456")
-        mock_registry.find_engine_for_file.assert_called_once_with("/workspace/src/test_pkg/bin/tool")
+        mock_registry.find_engine_for_file.assert_called_once_with("tool")
 
     def test_node_refs_shares_instances(self) -> None:
         """Validates that multiple files sharing the same engine reuse the exact same JsonNode."""
@@ -575,7 +595,7 @@ class TestRenderDAG(unittest.TestCase):
         mock_engine.render_command = "envsubst < %s"
         mock_engine.is_internal = False
         mock_engine.input_file = None
-        mock_engine.strip_suffix.return_value = "/workspace/src/test_pkg/config.toml"
+        mock_engine.strip_suffix.return_value = "config.toml"
 
         mock_registry = MagicMock()
         mock_registry.find_engine_for_file.return_value = mock_engine
@@ -637,14 +657,14 @@ class TestRenderDAG(unittest.TestCase):
         engine_a.name = "engine_a"
         engine_a.suffix = "suf_a"
         engine_a.input_file = Path("/workspace/src/test_pkg/b.suf_b")
-        engine_a.strip_suffix.return_value = "/workspace/src/test_pkg/output.txt"
+        engine_a.strip_suffix.return_value = "output.txt"
 
         # Engine B has input handled by Engine A
         engine_b = MagicMock()
         engine_b.name = "engine_b"
         engine_b.suffix = "suf_b"
         engine_b.input_file = Path("/workspace/src/test_pkg/a.suf_a")
-        engine_b.strip_suffix.return_value = "/workspace/src/test_pkg/b.txt"
+        engine_b.strip_suffix.return_value = "b.txt"
 
         def find_engine(f_str: str) -> Any:
             if f_str.endswith(".suf_a"):
@@ -679,7 +699,7 @@ class TestRenderDAG(unittest.TestCase):
         engine_a.name = "engine_a"
         engine_a.suffix = "suf_a"
         engine_a.input_file = Path("/workspace/src/test_pkg/self.suf_a")
-        engine_a.strip_suffix.return_value = "/workspace/src/test_pkg/output.txt"
+        engine_a.strip_suffix.return_value = "output.txt"
 
         mock_registry = MagicMock()
         mock_registry.find_engine_for_file.side_effect = lambda f: engine_a if f.endswith(".suf_a") else None
@@ -705,15 +725,15 @@ class TestRenderDAG(unittest.TestCase):
         """Validates that multi-level engine cycles (A -> B -> C -> A) raise ValueError during tree expansion."""
         engine_a = MagicMock(name="engine_a", suffix="suf_a", input_file=Path("/workspace/src/test_pkg/b.suf_b"))
         engine_a.name = "engine_a"
-        engine_a.strip_suffix.return_value = "/workspace/src/test_pkg/a.txt"
+        engine_a.strip_suffix.return_value = "a.txt"
 
         engine_b = MagicMock(name="engine_b", suffix="suf_b", input_file=Path("/workspace/src/test_pkg/c.suf_c"))
         engine_b.name = "engine_b"
-        engine_b.strip_suffix.return_value = "/workspace/src/test_pkg/b.txt"
+        engine_b.strip_suffix.return_value = "b.txt"
 
         engine_c = MagicMock(name="engine_c", suffix="suf_c", input_file=Path("/workspace/src/test_pkg/a.suf_a"))
         engine_c.name = "engine_c"
-        engine_c.strip_suffix.return_value = "/workspace/src/test_pkg/c.txt"
+        engine_c.strip_suffix.return_value = "c.txt"
 
         def find_engine(f_str: str) -> Any:
             if f_str.endswith(".suf_a"):
@@ -775,6 +795,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         self.src_dir = self.root / "src"
         self.render_dir = self.root / "render"
         self.cache = RenderCache()
+        self.workspace_config = WorkspaceConfig(self.root)
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -792,6 +813,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             sources=[],
             env_node=JsonNode({}),
             package_dir=pkg_dir,
+            workspace_config=self.workspace_config,
         )
         self.assertEqual(node.src_path, static_cfg)
 
@@ -809,6 +831,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             sources=[dep_node],
             env_node=JsonNode({}),
             package_dir=pkg_dir,
+            workspace_config=self.workspace_config,
         )
         self.assertEqual(node.src_path, tmpl_file)
 
@@ -823,6 +846,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             sources=[],
             env_node=JsonNode({}),
             package_dir=pkg_dir,
+            workspace_config=self.workspace_config,
         )
         self.assertIsNone(node.src_path)
 
@@ -851,6 +875,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             sources=[dep_node],
             env_node=JsonNode({}),
             package_dir=pkg_dir,
+            workspace_config=self.workspace_config,
         )
         self.assertEqual(node.src_path, tmpl_file)
 
@@ -921,6 +946,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             sources=[dep_node],
             env_node=JsonNode({}),
             package_dir=pkg_dir,
+            workspace_config=self.workspace_config,
         )
         self.assertIsNone(node.src_path)
 
@@ -931,6 +957,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         stitched, _ = resolve_and_interpolate_package_config(
             parse_toml(intermediate_cfg.read_text(encoding="utf-8")),
             package_name=pkg_name,
+            workspace_config=self.workspace_config,
         )
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         dst_path.write_text(dump_toml(stitched), encoding="utf-8")
@@ -975,6 +1002,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             sources=[dep_node],
             env_node=JsonNode({}),
             package_dir=pkg_dir,
+            workspace_config=self.workspace_config,
         )
 
         ctx = DigestionContext(
@@ -1020,6 +1048,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             sources=[dep_node],
             env_node=JsonNode({}),
             package_dir=pkg_dir,
+            workspace_config=self.workspace_config,
         )
 
         ctx = DigestionContext(
@@ -1064,6 +1093,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             sources=[dep_node],
             env_node=JsonNode({}),
             package_dir=pkg_dir,
+            workspace_config=self.workspace_config,
         )
 
         ctx = DigestionContext(
@@ -1079,6 +1109,139 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         with self.assertRaises(ConfigError) as cm:
             digest_render_dag(node, ctx)
         self.assertIn(f"Package configuration for '{pkg_name}' is empty", str(cm.exception))
+
+    def test_collect_node_subtree_hashes_and_cached_node_lockfile_replay_and_executable_normalization(self) -> None:
+        """Verifies collect_node_subtree_hashes diamond deduplication, CachedNode subtree_hashes replay, and IndependentFileNode(executable=True) pre-hash chmod."""
+        import sys
+        from drift.render.render_cache import NodeHashes
+        from drift.render.render_dag import CachedNode, collect_node_subtree_hashes
+
+        # 1. Nested EngineOutputFileNode -> rendered input_node subtree hash collection & deduplication
+        from drift.config.render_engine_config import RenderEngineConfig
+
+        eng_dummy = RenderEngineConfig(name="envst", suffix="envst", render_command=("internal",))
+        tmpl_leaf = IndependentFileNode(self.root / "tmpl.envst")
+        env_json = JsonNode({})
+        eng_json = JsonNode({"name": "envst"})
+
+        inner_input = EngineOutputFileNode(
+            dst_path=self.root / "inner.json",
+            input_node=None,
+            template_node=tmpl_leaf,
+            env_node=env_json,
+            engine_node=eng_json,
+            engine_config=eng_dummy,
+        )
+        inner_input.hashes = NodeHashes(own_hash="own_in", merkle_hash="merkle_inner")
+
+        mid_input = EngineOutputFileNode(
+            dst_path=self.root / "mid.json",
+            input_node=inner_input,
+            template_node=tmpl_leaf,
+            env_node=env_json,
+            engine_node=eng_json,
+            engine_config=eng_dummy,
+        )
+        mid_input.hashes = NodeHashes(
+            own_hash="own_mid",
+            merkle_hash="merkle_mid",
+            subtree_hashes=("merkle_inner", "merkle_mid"),
+        )
+
+        outer_node = EngineOutputFileNode(
+            dst_path=self.root / "outer.conf",
+            input_node=mid_input,
+            template_node=tmpl_leaf,
+            env_node=env_json,
+            engine_node=eng_json,
+            engine_config=eng_dummy,
+        )
+        subtree = collect_node_subtree_hashes(outer_node)
+        self.assertEqual(subtree, ("merkle_mid", "merkle_inner"))
+
+        # 2. CachedNode replays subtree_hashes into context.active_hashes so intermediate input_node hashes survive in lockfile
+        from drift.render.render_dag import PackagePayloadNode
+
+        pkg_render = self.root / "render" / "pkg_sub"
+        pkg_render.mkdir(parents=True, exist_ok=True)
+        lock = RenderLockfile(payload_hashes={"merkle_top", "merkle_shared", "stale_evicted"})
+        cached = CachedNode(
+            dst_path=pkg_render / "out.txt",
+            src_path=self.root / "shared.txt",
+            hashes=NodeHashes(own_hash="own_t", merkle_hash="merkle_top", subtree_hashes=("merkle_shared",)),
+        )
+        payload_root = PackagePayloadNode(pkg_name="pkg_sub", payload_nodes=[cached])
+        ctx = DigestionContext(
+            drift_root=self.root,
+            package_name="pkg_sub",
+            package_render_dir=pkg_render,
+            lockfile=lock,
+            bucket=RenderBucket.PAYLOAD,
+            cache=self.cache,
+            silent=True,
+        )
+        digest_render_dag(payload_root, ctx)
+        self.assertIn("merkle_top", ctx.result.updated_lockfile.payload_hashes)
+        self.assertIn("merkle_shared", ctx.result.updated_lockfile.payload_hashes)
+        self.assertNotIn("stale_evicted", ctx.result.updated_lockfile.payload_hashes)
+
+        # 3. IndependentFileNode normalizes 0o755 via context.executable_src_paths before Merkle hashing
+        if sys.platform != "win32":
+            src_hook = self.root / "src_hook.sh"
+            src_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            src_hook.chmod(0o644)
+            exec_node = IndependentFileNode(src_hook)
+            ctx_exec = DigestionContext(
+                drift_root=self.root,
+                package_name="pkg_sub",
+                package_render_dir=pkg_render,
+                lockfile=RenderLockfile(),
+                bucket=RenderBucket.HOOKS,
+                cache=RenderCache(),
+                silent=True,
+                executable_src_paths=frozenset({src_hook}),
+            )
+            exec_node.digest(ctx_exec)
+            self.assertTrue(bool(src_hook.stat().st_mode & 0o111))
+            self.assertIsNotNone(exec_node.merkle_hash)
+
+    def test_ancestor_and_subdir_with_engine_suffix_does_not_match_plain_files(self) -> None:
+        """Regression test (P0-2): directories containing `.envst.` must never classify plain files as templates or escape render/."""
+        from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
+
+        registry = RenderEngineRegistry(
+            (RenderEngineConfig(name="envsubst", suffix="envst", render_command=("internal",)),)
+        )
+        ws_root = (self.root / "ws.envst.root").resolve()
+        src_pkg = ws_root / "src" / "demo"
+        render_pkg = ws_root / "render" / "demo"
+        plain_src = src_pkg / "conf.envst.d" / "plain.txt"
+        tmpl_src = src_pkg / "conf.envst.d" / "app.envst.conf"
+        plain_src.parent.mkdir(parents=True, exist_ok=True)
+        plain_src.write_text("hello", encoding="utf-8")
+        tmpl_src.write_text("v=1", encoding="utf-8")
+
+        ctx = ExpansionContext(
+            drift_root=ws_root,
+            package_name="demo",
+            package_render_dir=render_pkg,
+            package_src_dir=src_pkg,
+            enable_render=True,
+            env_node=JsonNode({}),
+            render_engines=registry,
+            cache=RenderCache(),
+            path_translation={src_pkg: render_pkg},
+        )
+
+        plain_node = expand_unknown_path(plain_src, ctx)
+        self.assertIsInstance(plain_node, StaticFileNode)
+        assert isinstance(plain_node, StaticFileNode)
+        self.assertEqual(plain_node.dst_path, render_pkg / "conf.envst.d" / "plain.txt")
+
+        tmpl_node = expand_unknown_path(tmpl_src, ctx)
+        self.assertIsInstance(tmpl_node, EngineOutputFileNode)
+        assert isinstance(tmpl_node, EngineOutputFileNode)
+        self.assertEqual(tmpl_node.dst_path, render_pkg / "conf.envst.d" / "app.conf")
 
 
 if __name__ == "__main__":

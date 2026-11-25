@@ -9,6 +9,7 @@ from typing import Dict, List
 from unittest.mock import patch
 
 from drift.config.render_engine_config import RenderEngineConfig
+from drift.config.workspace_config import WorkspaceConfig
 from drift.core.constants import (
     DRIFT_INTERNAL_DIR_NAME,
     DRIFT_INTERNAL_HOOKS_DIR_NAME,
@@ -364,8 +365,8 @@ class TestDigestRenderDAG(unittest.TestCase):
 
             engine_cfg = RenderEngineConfig(
                 name="test_engine",
-                suffix=".tmpl",
-                render_command=["internal"],
+                suffix="tmpl",
+                render_command=("internal",),
             )
             tmpl_out = pkg_render_dir / "app.conf"
             tmpl_node = EngineOutputFileNode(
@@ -476,8 +477,8 @@ class TestDigestRenderDAG(unittest.TestCase):
 
             engine_cfg = RenderEngineConfig(
                 name="test_engine",
-                suffix=".tmpl",
-                render_command=["internal"],
+                suffix="tmpl",
+                render_command=("internal",),
             )
             tmpl_out = pkg_render_dir / "app.conf"
             tmpl_node = EngineOutputFileNode(
@@ -639,7 +640,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 sources=[IndependentFileNode(src_cfg)],
                 env_node=JsonNode({"USER": "tester"}),
                 package_dir=drift_root / "src" / pkg_name,
-                workspace_config=None,
+                workspace_config=WorkspaceConfig(drift_root),
             )
 
             ctx = DigestionContext(

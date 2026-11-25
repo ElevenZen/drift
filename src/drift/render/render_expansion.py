@@ -5,22 +5,18 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Layer 2: AST Expansion & Collision Detection
+    - build_package_dag(root_cls, items, pkg_ctx, render_cache, path_translation) -> _RootNodeT
+        Constructs and expands a package-scoped AST Merkle DAG (Phase 2 Hooks or Phase 3 Payload).
     - expand_node_dependencies(root, ctx) -> None
         Expands all UnknownPathNode dependencies of a root node into concrete AST nodes.
-    - expand_unknown_file(file_path, ctx) -> Node
-        Recursively resolves UnknownPathNode into concrete Node hierarchy.
     - create_node_for_file(file_path, ctx) -> Node
         Constructs concrete Node based on cache, engine matching, and path translation.
     - assert_no_render_collisions(dst_path, src_path, collision_map, pkg_name)
         Validates collision-free 1:1 or N:1 mappings to destination paths.
 
 Layer 1: Path Translation & Root Discovery
-    - resolve_engine_input_path(input_file, drift_root) -> Path
-        Converts canonical absolute input_file into a relative path from drift_root.
     - translate_path(path, translation_map) -> Path
         Prefix-based translation of source paths to render destination paths.
-    - make_root_dependency_node(src_path, pkg_source_dir, drift_root) -> Node
-        Wraps candidate file into UnknownPathNode (managed) or IndependentFileNode (external).
     - to_node_key(path) -> str
         Canonical string key representation for node deduplication.
     - ExpansionContext: State container holding engine registry, translation rules, and node cache.
@@ -31,10 +27,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Set, Optional, Callable, cast, TYPE_CHECKING
+from typing import Dict, FrozenSet, Iterable, List, Set, Optional, Callable, TypeVar, cast, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from ..config.package_context import PackageContext
     from ..config.render_engine_config import RenderEngineRegistry, RenderEngineConfig
+
+_RootNodeT = TypeVar("_RootNodeT", bound="Node")
 
 from ..core.constants import (
     CONFIG_DIR_NAME,
@@ -46,6 +45,7 @@ from ..core.constants import (
     DRIFT_INTERNAL_PACKAGE_INPUT_DIR_NAME,
 )
 from ..core.exceptions import RenderCollisionError, ConfigError, CyclicDependencyError
+from ..utils.func_utils import branch, when_none, when_not_none
 from ..utils.path_utils import is_relative_to, encode_dot_prefix, to_relative_posix
 from .render_cache import RenderCache
 from .render_dag import (
@@ -57,6 +57,7 @@ from .render_dag import (
     DirectoryNode,
     CachedNode,
     EngineOutputFileNode,
+    check_missing_executable_mode,
 )
 
 
@@ -78,6 +79,8 @@ class ExpansionContext:
     render_engines: "RenderEngineRegistry"
     cache: RenderCache
     path_translation: Dict[Path, Path] = field(default_factory=dict)
+    executable_src_paths: FrozenSet[Path] = field(default_factory=frozenset)
+    executable_dst_paths: FrozenSet[Path] = field(default_factory=frozenset)
     node_refs: Dict[str, Node] = field(default_factory=dict)
     collision_map: Dict[Path, Path] = field(default_factory=dict)
     visiting_paths: Set[str] = field(default_factory=set)
@@ -89,9 +92,13 @@ class ExpansionContext:
             self.node_refs[key] = factory()
         return self.node_refs[key]
 
+    def path_node_key(self, path: Path) -> str:
+        """Builds a translation-aware memoization key `(src_key::dst_key)` so engine input files inside `src/<pkg>/` never collide with payload nodes."""
+        return f"{to_node_key(path)}::{to_node_key(translate_path(path, self.path_translation))}"
+
     def get_or_register_path_node(self, path: Path, factory: Callable[[], Node]) -> Node:
-        """Retrieves or registers a node for a filesystem path using its canonical key."""
-        return self.get_or_register_node(to_node_key(path), factory)
+        """Retrieves or registers a node for a filesystem path using its translation-aware key."""
+        return self.get_or_register_node(self.path_node_key(path), factory)
 
     def get_engine_node(self, engine: "RenderEngineConfig") -> JsonNode:
         """Retrieves or creates a deterministic JsonNode for an engine configuration."""
@@ -138,6 +145,8 @@ class ExpansionContext:
             render_engines=self.render_engines,
             cache=self.cache,
             path_translation=self.get_engine_input_translation_rules(),
+            executable_src_paths=self.executable_src_paths,
+            executable_dst_paths=self.executable_dst_paths,
             node_refs=self.node_refs,
             collision_map=self.collision_map,
             visiting_paths=self.visiting_paths,
@@ -169,24 +178,6 @@ def translate_path(path: Path, translation_map: Dict[Path, Path]) -> Path:
     return path
 
 
-def make_root_dependency_node(
-    src_path: Path,
-    pkg_source_dir: Path,
-    drift_root: Path,
-) -> Node:
-    """Wraps a candidate file into an initial AST dependency for root nodes.
-
-    Files located inside pkg_source_dir become UnknownPathNode with paths relative to drift_root.
-    Files located outside pkg_source_dir are wrapped in IndependentFileNode with absolute paths,
-    ensuring unmanaged external files take part only as leaf dependencies and are not rendered.
-    """
-    abs_file = (drift_root / src_path).resolve()
-    abs_pkg_source = pkg_source_dir.resolve()
-    if is_relative_to(abs_file, abs_pkg_source):
-        return UnknownPathNode(abs_file)
-    return IndependentFileNode(abs_file)
-
-
 def assert_no_render_collisions(
     dst_path: Path,
     src_path: Path,
@@ -202,7 +193,7 @@ def assert_no_render_collisions(
         prev_file = collision_map[dst_path]
         raise RenderCollisionError(
             f"Multiple source files in package '{package_name}' render to the same destination path '{dst_path.as_posix()}': "
-            f"'{prev_file}' and '{src_path}'."
+            f"'{prev_file.as_posix()}' and '{src_path.as_posix()}'."
         )
 
 
@@ -230,26 +221,40 @@ def create_node_for_file(file_path: Path, ctx: ExpansionContext) -> Node:
     """Creates a concrete Node for a file path based on running cache, engine matching,
     path translation, and collision detection.
     """
-    # 1. Determine stripped path by checking if file is handled by a render engine
-    engine = ctx.render_engines.find_engine_for_file(file_path.as_posix()) if ctx.enable_render else None
-    stripped_path = Path(engine.strip_suffix(file_path.as_posix())) if engine else file_path
+    # 1. Determine stripped path by matching engine suffix strictly against the filename (never ancestor folders)
+    engine = branch(
+        ctx.enable_render,
+        lambda: ctx.render_engines.find_engine_for_file(file_path.name),
+        lambda: None,
+    )
+    stripped_path: Path = when_none(
+        when_not_none(engine, lambda eng: file_path.with_name(eng.strip_suffix(file_path.name))),
+        file_path,
+    )
 
     # 2. Translate stripped path to target destination path via path_translation
     dst_path = translate_path(stripped_path, ctx.path_translation)
 
-    # 3. Check process-level running cache for the translated dst_path
-    cached_hashes = ctx.cache.get(dst_path, src_path=file_path)
-    if cached_hashes is not None:
-        return CachedNode(dst_path, src_path=file_path, hashes=cached_hashes)
-
-    # 4. If the file is not handled by an engine and is not translated into a new output path,
+    # 3. If the file is not handled by an engine and is not translated into a new output path,
     # it represents an untranslated external or leaf file dependency.
     if engine is None and dst_path == file_path:
         return IndependentFileNode(file_path)
 
-    # 5. Early collision check on dst_path
+    # 4. Early collision check on dst_path (runs before CachedNode so warm-cache runs still catch newly added collisions)
     assert_no_render_collisions(dst_path, file_path, ctx.collision_map, ctx.package_name)
     ctx.collision_map[dst_path] = file_path
+
+    # 5. Check process-level running cache for the translated dst_path (bypassing if configured hook lacks +x)
+    has_missing_exec_bit = check_missing_executable_mode(
+        dst_path, ctx.executable_dst_paths
+    ) or check_missing_executable_mode(file_path, ctx.executable_src_paths)
+    cached_hashes = branch(
+        has_missing_exec_bit,
+        lambda: None,
+        lambda: ctx.cache.get(dst_path, src_path=file_path),
+    )
+    if cached_hashes is not None:
+        return CachedNode(dst_path, src_path=file_path, hashes=cached_hashes)
 
     if engine:
         assert_not_driftignore_template_target(dst_path, file_path, ctx.package_name, ctx.package_render_dir)
@@ -296,21 +301,22 @@ def expand_unknown_path(path: Path, ctx: ExpansionContext) -> Node:
     """Expands an UnknownPathNode into its concrete cached, template, or static node,
     reusing existing references from node_refs via get_or_register_path_node.
     """
-    key = to_node_key(path)
-    if key in ctx.node_refs:
-        return ctx.node_refs[key]
-    if key in ctx.visiting_paths:
+    memo_key = ctx.path_node_key(path)
+    if memo_key in ctx.node_refs:
+        return ctx.node_refs[memo_key]
+    src_key = to_node_key(path)
+    if src_key in ctx.visiting_paths:
         raise CyclicDependencyError(
             f"Cyclic dependency detected: path '{path.as_posix()}' forms a cycle during expansion."
         )
-    ctx.visiting_paths.add(key)
+    ctx.visiting_paths.add(src_key)
     try:
         return ctx.get_or_register_path_node(
             path,
             lambda: create_node_for_dir(path, ctx) if path.is_dir() else create_node_for_file(path, ctx),
         )
     finally:
-        ctx.visiting_paths.discard(key)
+        ctx.visiting_paths.discard(src_key)
 
 
 def expand_node_dependencies(root: Node, ctx: ExpansionContext) -> None:
@@ -322,4 +328,45 @@ def expand_node_dependencies(root: Node, ctx: ExpansionContext) -> None:
         else:
             expanded.append(dep)
     root.depends_on = expanded
+
+
+def build_package_dag(
+    root_cls: Callable[[str, List[Node]], _RootNodeT],
+    items: Iterable[Path],
+    pkg_ctx: "PackageContext",
+    render_cache: RenderCache,
+    path_translation: Dict[Path, Path],
+    executable_src_paths: FrozenSet[Path] = frozenset(),
+    executable_dst_paths: FrozenSet[Path] = frozenset(),
+) -> _RootNodeT:
+    """Constructs and expands a package-scoped AST Merkle DAG (Phase 2 Hooks or Phase 3 Payload).
+
+    NOTE: env_node deliberately hashes pkg_ctx.env_resolve.impact.restricted_env() rather than
+    the entire ambient os.environ. Hashing os.environ would capture volatile session noise
+    (SHLVL, _, OLDPWD, SSH_AUTH_SOCK, TMUX_PANE, etc.), destroying Merkle cache invariance
+    and resulting in a 0% cache hit rate across terminal sessions. If templates require host
+    environment variables, users should declare them in [env.fallback] (e.g. USER = "${USER}")
+    so they are deterministically tracked in restricted_env.
+    """
+    pkg_name = pkg_ctx.package_name
+    initial_nodes: List[Node] = list(map(UnknownPathNode, items))
+    root_node = root_cls(pkg_name, initial_nodes)
+
+    env_node = JsonNode(pkg_ctx.env_resolve.impact.restricted_env())
+    exp_ctx = ExpansionContext(
+        package_name=pkg_name,
+        enable_render=pkg_ctx.enable_render,
+        env_node=env_node,
+        render_engines=pkg_ctx.render_engines,
+        cache=render_cache,
+        path_translation=path_translation,
+        executable_src_paths=executable_src_paths,
+        executable_dst_paths=executable_dst_paths,
+        drift_root=pkg_ctx.drift_root,
+        package_render_dir=pkg_ctx.render_dir,
+        package_src_dir=pkg_ctx.source_dir,
+    )
+    expand_node_dependencies(root_node, exp_ctx)
+    return root_node
+
 

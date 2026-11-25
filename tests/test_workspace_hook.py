@@ -14,8 +14,8 @@ from drift.config.workspace_config import WorkspaceConfig
 from drift.hooks.workspace_config_hook import (
     WorkspaceHookContext,
     apply_workspace_hook,
-    load_workspace_hook_module,
 )
+from drift.utils.python_hook_utils import load_python_module
 
 
 class TestWorkspaceHook(unittest.TestCase):
@@ -261,6 +261,23 @@ def configure_workspace(context):
 def configure_workspace(context):
     raise ValueError("Something went wrong during dynamic config calculation!")
 """, encoding="utf-8")
+        with self.assertRaises(ConfigError) as cm:
+            WorkspaceConfig.from_workspace_dir(self.drift_root)
+        self.assertIn("Something went wrong during dynamic config calculation!", str(cm.exception))
+
+    def test_hook_mutating_secrets_config_triggers_refetch(self) -> None:
+        """When configure_workspace dynamically modifies [secrets], workspace loader re-fetches secrets."""
+        custom_secrets = self.drift_root / CONFIG_DIR_NAME / "dynamic_secrets.env"
+        custom_secrets.write_text('DYNAMIC_VAULT_SECRET="refetched_value_42"\n', encoding="utf-8")
+        hook_file = self.drift_root / CONFIG_DIR_NAME / "drift_workspace.py"
+        hook_file.write_text("""
+def configure_workspace(context):
+    cfg = context.config
+    cfg["secrets"] = {"secrets_file": "dynamic_secrets.env"}
+    return cfg
+""", encoding="utf-8")
+        ws_cfg = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        self.assertEqual(ws_cfg.env_resolve.effective.secrets.get("DYNAMIC_VAULT_SECRET"), "refetched_value_42")
 
     def test_hook_accesses_context_secrets(self) -> None:
         """Workspace hook can inspect secrets via context.env and use them to mutate config."""
@@ -283,10 +300,10 @@ def configure_workspace(context):
         self.assertEqual(cfg.env_resolve.effective.default.get("INJECTED_TOKEN"), "secret_token_123")
 
     def test_load_workspace_hook_module(self) -> None:
-        """Verifies load_workspace_hook_module loads the module and exposes configure_workspace."""
+        """Verifies load_python_module loads the workspace hook module and exposes configure_workspace."""
         hook_file = self.drift_root / CONFIG_DIR_NAME / "drift_workspace.py"
         hook_file.write_text("def configure_workspace(context):\n    return context.config\n", encoding="utf-8")
-        mod = load_workspace_hook_module(hook_file)
+        mod = load_python_module(hook_file, module_name="drift_workspace_hook", hook_desc="Workspace hook")
         self.assertTrue(hasattr(mod, "configure_workspace"))
         self.assertTrue(callable(mod.configure_workspace))
 
@@ -319,7 +336,7 @@ class TestWorkspaceHookContext(unittest.TestCase):
 
         context = WorkspaceHookContext(
             config={},
-            drift_root=Path("/workspace"),
+            drift_root=Path("/workspace").resolve(),
             env=env_payload,
         )
 
@@ -345,7 +362,7 @@ class TestWorkspaceHookContext(unittest.TestCase):
         """Verifies convenience properties (os, arch, distro, hostname, user)."""
         context = WorkspaceHookContext(
             config={},
-            drift_root=Path("/workspace"),
+            drift_root=Path("/workspace").resolve(),
             env={
                 "drift_os": "darwin",
                 "drift_arch": "arm64",
@@ -364,7 +381,7 @@ class TestWorkspaceHookContext(unittest.TestCase):
         """Verifies accessors return empty string when keys are missing from env."""
         context = WorkspaceHookContext(
             config={},
-            drift_root=Path("/workspace"),
+            drift_root=Path("/workspace").resolve(),
             env={},
         )
         self.assertEqual(context.facts, {})

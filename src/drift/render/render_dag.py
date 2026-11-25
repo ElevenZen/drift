@@ -28,9 +28,10 @@ import json
 import logging
 import hashlib
 import shutil
-from dataclasses import dataclass, field
+import sys
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import List, Optional, Any, Generic, TypeVar, TYPE_CHECKING
+from typing import FrozenSet, List, Optional, Any, Generic, Tuple, TypeVar, TYPE_CHECKING
 
 _DstT = TypeVar("_DstT", bound=Optional[Path])
 _SrcT = TypeVar("_SrcT", bound=Optional[Path])
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
 from ..core.constants import PACKAGE_CONFIG_FILE_NAME
 from ..core.file_action import FileAction, NormalFileAction, FileActionType, format_action_line
 from .render_cache import NodeHashes
+from ..utils.func_utils import branch
 
 
 def _log_digested_action(action: FileAction, context: "DigestionContext") -> None:
@@ -55,6 +57,46 @@ def _log_digested_action(action: FileAction, context: "DigestionContext") -> Non
         logger.debug(line)
     else:
         logger.info(line)
+
+
+def check_missing_executable_mode(path: Path, executable_paths: FrozenSet[Path]) -> bool:
+    """Returns True on POSIX when path is in executable_paths and exists without executable bits."""
+    if sys.platform == "win32" or path not in executable_paths or not path.is_file():
+        return False
+    try:
+        return not bool(path.stat().st_mode & 0o111)
+    except OSError:
+        return False
+
+
+def ensure_executable_mode(path: Path, label: str = "rendered") -> None:
+    """Ensures a regular file has 0o755 executable bits on POSIX if missing."""
+    if sys.platform == "win32" or not path.is_file():
+        return
+    try:
+        mode = path.stat().st_mode
+        if not (mode & 0o111):
+            path.chmod(mode | 0o755)
+    except OSError as e:
+        logger.debug(f"Could not chmod {label} hook file '{path.as_posix()}': {e}")
+
+
+def _apply_executable_mode_if_configured(dst_path: Path, context: "DigestionContext") -> None:
+    """Ensures 0o755 executable bits on POSIX before hashing when dst_path is a configured hook."""
+    if dst_path in context.executable_dst_paths:
+        ensure_executable_mode(dst_path, label="rendered")
+
+
+def collect_node_subtree_hashes(node: "Node") -> Tuple[str, ...]:
+    """Collects active Merkle hashes from rendered child PathNodes (such as engine input_nodes)."""
+    if not isinstance(node, EngineOutputFileNode) or node.input_node is None:
+        return ()
+    inp = node.input_node
+    if isinstance(inp, IndependentFileNode) or not isinstance(inp, PathNode):
+        return ()
+    own_active = (inp.merkle_hash,) if inp.merkle_hash is not None else ()
+    nested = inp.hashes.subtree_hashes if inp.hashes is not None else ()
+    return tuple(dict.fromkeys((*own_active, *nested)))
 
 
 # =====================================================================
@@ -158,6 +200,11 @@ class IndependentFileNode(FileNode[Path]):
     def __init__(self, src_path: Path):
         super().__init__(dst_path=src_path, src_path=src_path)
 
+    def digest(self, context: "DigestionContext") -> None:
+        if not context.dry_run and self.src_path in context.executable_src_paths:
+            ensure_executable_mode(self.src_path, label="source")
+        super().digest(context)
+
 
 @dataclass(init=False)
 class StaticFileNode(FileNode[Path]):
@@ -196,6 +243,7 @@ class StaticFileNode(FileNode[Path]):
                     shutil.copy2(self.src_path, self.dst_path)
                 except shutil.SameFileError:
                     pass
+            _apply_executable_mode_if_configured(self.dst_path, context)
 
         self.hashes = None
         m_h = compute_merkle_node_hash(self, package_render_dir=context.absolute_package_render_dir)
@@ -269,6 +317,9 @@ class CachedNode(FileNode[Path]):
         if keep_file.is_file():
             context.result.skipped_paths.append(keep_file)
         context.add_active_hash(self.merkle_hash)
+        if self.hashes is not None:
+            for sub_h in self.hashes.subtree_hashes:
+                context.add_active_hash(sub_h)
         action = NormalFileAction(
             action_type=FileActionType.SKIP_IDENTICAL,
             src_path=self.src_path,
@@ -333,16 +384,20 @@ class EngineOutputFileNode(FileNode[Path]):
         _log_digested_action(action, context)
 
         if not context.dry_run:
-            render_template_to_file(
-                engine_config=self.engine_config,
-                drift_root=context.drift_root,
-                template_file_path=tmpl,
-                output_file_path=dst,
-                input_file_path=in_file,
-            )
+            with context.template_env_scope():
+                render_template_to_file(
+                    engine_config=self.engine_config,
+                    drift_root=context.drift_root,
+                    template_file_path=tmpl,
+                    output_file_path=dst,
+                    input_file_path=in_file,
+                )
+            _apply_executable_mode_if_configured(dst, context)
 
         self.hashes = None
         m_h = compute_merkle_node_hash(self, package_render_dir=context.absolute_package_render_dir)
+        if self.hashes is not None:
+            self.hashes = replace(self.hashes, subtree_hashes=collect_node_subtree_hashes(self))
         context.result.rendered_paths.append(self.dst_path)
         context.add_active_hash(m_h)
         logger.debug(
@@ -357,7 +412,7 @@ class PackageConfigNode(FileNode[Optional[Path]]):
     """Root container for Phase 1: Package configuration compilation and variable stitching."""
 
     package_dir: Path
-    workspace_config: Optional["WorkspaceConfig"]
+    workspace_config: "WorkspaceConfig"
     package_config: Optional["PackageConfig"]
     source_files: List[Path]
 
@@ -367,16 +422,19 @@ class PackageConfigNode(FileNode[Optional[Path]]):
         sources: List[Node],
         env_node: JsonNode,
         package_dir: Path,
-        workspace_config: Optional["WorkspaceConfig"] = None,
+        workspace_config: "WorkspaceConfig",
     ):
         source_file = package_dir / PACKAGE_CONFIG_FILE_NAME
         # Determine primary source for hashing:
         # if static config file exists, use it;
         # otherwise, use first available source node with a src_path.
-        primary_src = source_file if source_file.exists() else next(
-            (getattr(s, "src_path", None) for s in sources if getattr(s, "src_path", None) is not None),
-            None,
-        )
+        primary_src: Path = branch(
+                source_file.exists(),
+                lambda: source_file,
+                lambda: next(filter(None,
+                                    map(lambda s: getattr(s, "src_path", None),
+                                        sources)),  # type: ignore
+                             None))
         super().__init__(dst_path=dst_path, src_path=primary_src, depends_on=[*sources, env_node])
         self.package_dir = package_dir
         self.workspace_config = workspace_config
@@ -432,7 +490,7 @@ class PackageConfigNode(FileNode[Optional[Path]]):
         target_path = self.dst_path
         new_content = dump_toml(stitched_dict)
         already_matched = False
-        if target_path.is_file():
+        if not context.force and target_path.is_file():
             try:
                 already_matched = (target_path.read_text(encoding="utf-8") == new_content)
             except Exception:
@@ -484,9 +542,8 @@ class PackageConfigNode(FileNode[Optional[Path]]):
         self.package_config = PackageConfig.from_dict(
             stitched_dict,
             package_name=context.package_name,
-            source_files=source_files,
-            base_dir=self.package_dir,
             workspace_config=self.workspace_config,
+            source_files=source_files,
         )
 
 

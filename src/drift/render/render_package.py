@@ -6,14 +6,18 @@ Architecture & Call Chain Overview
 
 Layer 2: Single-Package Pipeline Orchestration
     - render_package(workspace_config, package_dir, options) -> PackageRenderResult
-        Orchestrates Phase 1 (Config) -> Phase 2 (Hooks) -> Requirements -> Phase 3 (Payload).
-    - render_package_files(workspace_config, package_dir, pkg_config, render_pkg_dir, options, render_engines) -> PackageRenderResult
-        Digests Phase 3 Merkle DAG under pkg_config.package_envs(), updates lockfile, triggers post_render.
-    - handle_driftignore_file(package_dir, render_pkg_dir, dry_run) -> None
-        Synchronizes root .drift_ignore into .drift/ control plane.
+        Orchestrates Phase 1 (Config) -> Phase 2 (Hooks) -> Requirements & prepare_source ->
+        conditional Phase 1+2 refresh -> .drift_ignore + Phase 3 (Payload) -> Lockfile WRITE_CACHE.
+    - _compile_config_and_hooks(workspace_config, package_dir, opts, scoped_opts) -> Tuple[PackageConfig, DigestionResult, DigestionResult]
+    - _evaluate_requirements_and_prepare_source(pkg_config, workspace_config, opts, hook_flags) -> Tuple[Optional[PackageRenderResult], bool]
+    - handle_driftignore_file(package_dir, render_pkg_dir, dry_run, no_cache, silent, drift_root) -> List[FileAction]
+        Synchronizes root .drift_ignore into .drift/ control plane and records FileAction.
+    - merge_render_actions(*action_groups) -> List[FileAction]
+        Folds sequential render phase action sequences by dst_path while preserving order.
 
 Layer 1: DAG Construction & Candidate Filtering
-    - build_phase3_payload_dag(workspace_config, pkg_config, package_dir, effective_engines) -> PackagePayloadNode
+    - _is_renderable_payload_item(item, src_dir_to_render, pkg_config) -> bool
+    - build_phase3_payload_dag(pkg_config, render_cache) -> PackagePayloadNode
         Discovers payload candidates (skipping DEFAULT_JUNK_IGNORE_PATTERNS junk such as __pycache__),
         excludes control plane files, and expands AST Merkle DAG.
 ===============================================================================
@@ -21,15 +25,17 @@ Layer 1: DAG Construction & Candidate Filtering
 
 from __future__ import annotations
 
+from functools import reduce
+from itertools import chain
 import logging
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional, TYPE_CHECKING
+from typing import Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..config.workspace_config import WorkspaceConfig
-    from ..config.package_config import PackageConfig
-    from ..config.render_engine_config import RenderEngineRegistry
+    from ..hooks.lifecycle_hooks import HookExecFlags, HookResult
+    from .render_cache import RenderCache
 
 from ..core.constants import (
     DRIFT_IGNORE_FILE_NAME,
@@ -37,29 +43,28 @@ from ..core.constants import (
     DRIFT_IGNORE_FILE_NAME_LIST,
     DRIFT_INTERNAL_DIR_NAME,
     DRIFT_HOOKS_DIR_NAME,
+    RENDER_LOCK_FILE_NAME,
     DirMode,
 )
 from ..config.package_config import PackageConfig
-from ..hooks.lifecycle_hooks import trigger_pre_source_hook
-from ..core.file_action import FileActionType
+from ..core.file_action import (
+    FileAction,
+    FileActionType,
+    NormalFileAction,
+    format_action_line,
+    is_mutating_action,
+)
 from ..models import PackageRenderResult, RenderOptions
-from ..utils.file_ops import copy_file
+from ..utils.file_inspect import contents_differ, permissions_differ
+from ..utils.file_ops import copy_file, remove_tree
+from ..utils.func_utils import branch, choose
 from ..utils.path_utils import is_relative_to, to_relative_posix
 from ..core.folder_diff import list_folder_paths
-from .render_dag import (
-    Node,
-    PathNode,
-    JsonNode,
-    UnknownPathNode,
-    EngineOutputFileNode,
-    PackagePayloadNode,
-)
-from .render_expansion import (
-    ExpansionContext,
-    expand_node_dependencies,
-)
+from .render_dag import PackagePayloadNode
+from .render_expansion import build_package_dag
 from .render_digester import (
     DigestionContext,
+    DigestionResult,
     digest_render_dag,
     is_drift_internal_path,
 )
@@ -72,20 +77,48 @@ logger = logging.getLogger(__name__)
 # Layer 1: DAG Construction & Candidate Filtering
 # =====================================================================
 
-def build_phase3_payload_dag(
-    workspace_config: WorkspaceConfig,
+def _is_renderable_payload_item(
+    item: Path,
+    src_dir_to_render: Path,
     pkg_config: PackageConfig,
-    package_dir: Path,
-    effective_engines: RenderEngineRegistry,
+) -> bool:
+    """Filters out control-plane metadata, hidden files, and hooks from Phase 3 payload candidates."""
+    rel = item.relative_to(src_dir_to_render)
+
+    # 1. Skip if the file is the package config file or its template
+    if pkg_config.is_package_config_file(item):
+        return False
+
+    # 2. Skip any '.*' files (except .drift_ignore) in rendering process and print info
+    if rel.name.startswith(".") and rel.name not in DRIFT_IGNORE_FILE_NAME_LIST:
+        logger.info(
+            f"ℹ️  [SKIP] Skipping hidden file '{rel.as_posix()}' in rendering. "
+            "All hidden files to be deployed must use the 'dot-' prefix in source templates."
+        )
+        return False
+
+    # 3. Skip root .drift_ignore (already handled by handle_driftignore_file)
+    if rel.name in DRIFT_IGNORE_FILE_NAME_LIST:
+        return False
+
+    # 4. Skip drift_hooks/ (handled in Phase 2) and .drift/ internal directory if present
+    if is_relative_to(rel, Path(DRIFT_HOOKS_DIR_NAME)) or is_relative_to(rel, Path(DRIFT_INTERNAL_DIR_NAME)):
+        return False
+
+    return True
+
+
+def build_phase3_payload_dag(
+    pkg_config: PackageConfig,
+    render_cache: "RenderCache",
 ) -> PackagePayloadNode:
     """Constructs and expands the Phase 3 AST Merkle DAG for package payload dotfiles."""
     pkg_name = pkg_config.name
-    src_dir_to_render = pkg_config.get_source_directory_to_render(package_dir)
-    if not src_dir_to_render.exists() or not src_dir_to_render.is_dir():
-        raise FileNotFoundError(f"Package '{pkg_name}' source directory not found: '{src_dir_to_render}'")
+    pkg_ctx = pkg_config.ctx
 
-    render_pkg_dir = workspace_config.render_path / pkg_name
-    translation_map = {src_dir_to_render: render_pkg_dir}
+    src_dir_to_render = pkg_config.get_source_directory_to_render()
+    if not src_dir_to_render.exists() or not src_dir_to_render.is_dir():
+        raise FileNotFoundError(f"Package '{pkg_name}' source directory not found: '{src_dir_to_render.as_posix()}'")
 
     all_items = list_folder_paths(
         src_dir=src_dir_to_render,
@@ -94,182 +127,222 @@ def build_phase3_payload_dag(
         dir_mode=DirMode.ONLY_EMPTY_DIR,
         ignore_junk_files=True,
     )
-
-    initial_nodes: list[Node] = []
-    for item in all_items:
-        rel = item.relative_to(src_dir_to_render)
-
-        # 1. Skip if the file is the package config file or its template
-        if pkg_config.is_package_config_file(item):
-            continue
-
-        # 2. Skip any '.*' files (except .drift_ignore) in rendering process and print info
-        if rel.name.startswith(".") and rel.name not in DRIFT_IGNORE_FILE_NAME_LIST:
-            logger.info(
-                f"ℹ️  [SKIP] Skipping hidden file '{rel}' in rendering. "
-                "All hidden files to be deployed must use the 'dot-' prefix in source templates."
-            )
-            continue
-
-        # 3. Skip root .drift_ignore (already handled by handle_driftignore_file)
-        if rel.name in DRIFT_IGNORE_FILE_NAME_LIST:
-            continue
-
-        # 4. Skip drift_hooks/ (handled in Phase 2)
-        if is_relative_to(rel, Path(DRIFT_HOOKS_DIR_NAME)):
-            continue
-
-        # 5. Skip .drift/ internal directory if present
-        if is_relative_to(rel, Path(DRIFT_INTERNAL_DIR_NAME)):
-            continue
-
-        initial_nodes.append(UnknownPathNode(item))
-
-    payload_root = PackagePayloadNode(pkg_name=pkg_name, payload_nodes=initial_nodes)
-
-    # NOTE: env_node deliberately hashes pkg_config.env_resolve.impact.restricted_env() rather than
-    # the entire ambient os.environ. Hashing os.environ would capture volatile session noise
-    # (SHLVL, _, OLDPWD, SSH_AUTH_SOCK, TMUX_PANE, etc.), destroying Merkle cache invariance
-    # and resulting in a 0% cache hit rate across terminal sessions. If templates require host
-    # environment variables, users should declare them in [env.fallback] (e.g. USER = "${USER}")
-    # so they are deterministically tracked in restricted_env.
-    env_node = JsonNode(pkg_config.env_resolve.impact.restricted_env())
-    exp_ctx = ExpansionContext(
-        package_name=pkg_name,
-        enable_render=pkg_config.package.enable_render,
-        env_node=env_node,
-        render_engines=effective_engines,
-        cache=workspace_config.render_cache,
-        path_translation=translation_map,
-        drift_root=workspace_config.drift_root,
-        package_render_dir=render_pkg_dir,
-        package_src_dir=package_dir,
+    payload_items = filter(
+        lambda item: _is_renderable_payload_item(item, src_dir_to_render, pkg_config),
+        all_items,
     )
-    expand_node_dependencies(payload_root, exp_ctx)
-    return payload_root
+    return build_package_dag(
+        root_cls=PackagePayloadNode,
+        items=payload_items,
+        pkg_ctx=pkg_ctx,
+        render_cache=render_cache,
+        path_translation={src_dir_to_render: pkg_ctx.render_dir},
+    )
 
 
 # =====================================================================
 # Layer 2: Single-Package Pipeline Orchestration
 # =====================================================================
 
+def _log_render_control_action(
+    action: FileAction,
+    drift_root: Optional[Path] = None,
+    silent: bool = False,
+) -> None:
+    """Logs a control-plane render action consistently with DigestionContext."""
+    line = format_action_line(action, drift_root=drift_root)
+    if silent or not is_mutating_action(action):
+        logger.debug(line)
+    else:
+        logger.info(line)
+
+
+def _merge_render_action_pair(prev: FileAction, curr: FileAction) -> FileAction:
+    """Folds two sequential render actions targeting the same dst_path within one render run."""
+    return branch(
+        curr.action_type == FileActionType.SKIP_IDENTICAL and is_mutating_action(prev),
+        lambda: prev,
+        prev.action_type == FileActionType.CREATE_COPY and curr.action_type == FileActionType.UPDATE_COPY,
+        lambda: replace(curr, action_type=FileActionType.CREATE_COPY),
+        lambda: curr,
+    )
+
+
+def merge_render_actions(*action_groups: Sequence[FileAction]) -> List[FileAction]:
+    """Merges sequential render phase action groups, deduplicating by dst_path while preserving order."""
+    all_items = tuple(chain.from_iterable(action_groups))
+    passthru_actions = tuple(filter(lambda a: a.dst_path is None, all_items))
+    path_actions = filter(lambda a: a.dst_path is not None, all_items)
+    merged_by_dst: Dict[Path, FileAction] = reduce(
+        lambda acc, act: {
+            **acc,
+            act.dst_path: branch(  # type: ignore[dict-item]
+                act.dst_path in acc,
+                lambda: _merge_render_action_pair(acc[act.dst_path], act),  # type: ignore[index]
+                lambda: act,
+            ),
+        },
+        path_actions,
+        {},
+    )
+    return [*passthru_actions, *merged_by_dst.values()]
+
+
 def handle_driftignore_file(
     package_dir: Path,
     render_pkg_dir: Path,
     dry_run: bool = False,
-) -> None:
-    """Handles warning and copying of drift ignore files into .drift/ control plane."""
+    no_cache: bool = False,
+    silent: bool = False,
+    drift_root: Optional[Path] = None,
+) -> List[FileAction]:
+    """Synchronizes .drift_ignore into .drift/ control plane and returns recorded FileActions."""
     package_name = package_dir.name
     misspelled_path = package_dir / DRIFT_IGNORE_LEGACY_FILE_NAME
     correct_path = package_dir / DRIFT_IGNORE_FILE_NAME
     dest_correct = render_pkg_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_IGNORE_FILE_NAME
 
+    src_ignore: Optional[Path] = None
     if correct_path.exists():
         if correct_path.is_dir():
-            raise ValueError(f"The path '{correct_path}' is a directory, but must be a file.")
+            raise ValueError(f"The path '{correct_path.as_posix()}' is a directory, but must be a file.")
         if misspelled_path.is_file():
             logger.warning(
                 f"Both '{DRIFT_IGNORE_FILE_NAME}' and legacy '{DRIFT_IGNORE_LEGACY_FILE_NAME}' exist in package '{package_name}'. "
                 f"The misspelled file '{DRIFT_IGNORE_LEGACY_FILE_NAME}' will be ignored; using '{DRIFT_IGNORE_FILE_NAME}'."
             )
-        if not dry_run:
-            dest_correct.parent.mkdir(parents=True, exist_ok=True)
-            copy_file(correct_path, dest_correct)
+        src_ignore = correct_path
     elif misspelled_path.is_file():
         logger.warning(
             f"Package '{package_name}' contains a misspelled ignore file '{DRIFT_IGNORE_LEGACY_FILE_NAME}'. "
             f"Please rename it to '{DRIFT_IGNORE_FILE_NAME}'."
         )
-        if not dry_run:
+        src_ignore = misspelled_path
+
+    if src_ignore is not None:
+        action_type = branch(
+            not dest_correct.is_file(),
+            lambda: FileActionType.CREATE_COPY,
+            no_cache or contents_differ(src_ignore, dest_correct) or permissions_differ(src_ignore, dest_correct),
+            lambda: FileActionType.UPDATE_COPY,
+            lambda: FileActionType.SKIP_IDENTICAL,
+        )
+        action = NormalFileAction(
+            action_type=action_type,
+            src_path=src_ignore,
+            dst_path=dest_correct,
+        )
+        _log_render_control_action(action, drift_root=drift_root, silent=silent)
+        if not dry_run and action_type != FileActionType.SKIP_IDENTICAL:
             dest_correct.parent.mkdir(parents=True, exist_ok=True)
-            copy_file(misspelled_path, dest_correct)
-    elif dest_correct.is_file():
+            copy_file(src_ignore, dest_correct)
+        return [action]
+
+    if dest_correct.is_file():
         if not dry_run:
             dest_correct.unlink()
+        del_action = NormalFileAction(
+            action_type=FileActionType.DELETE_ITEM,
+            dst_path=dest_correct,
+        )
+        _log_render_control_action(del_action, drift_root=drift_root, silent=silent)
+        return [del_action]
+
+    return []
 
 
-def render_package_files(
-    workspace_config: WorkspaceConfig,
-    package_dir: Path,
+def _trigger_prepare_source_with_notice(
     pkg_config: PackageConfig,
-    render_pkg_dir: Path,
-    options: Optional[RenderOptions] = None,
-    render_engines: Optional[RenderEngineRegistry] = None,
-) -> PackageRenderResult:
-    """Renders package source files, copies static assets, and triggers lifecycle hooks via Merkle DAG digestion."""
-    from ..core.ignore import DriftIgnore
-    package_name = package_dir.name
-    logger.info(f"📦 Rendering package '{package_name}'...")
-
-    opts = RenderOptions.resolve(options)
-    resolved_hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
-    effective_engines = (
-        render_engines
-        if render_engines is not None
-        else pkg_config.package_render_engines(workspace_config)
-    )
-
-    # 1. Trigger pre_source hook before reading / processing source files
+    render_cache: "RenderCache",
+    resolved_hook_flags: "HookExecFlags",
+) -> "HookResult":
+    """Triggers prepare_source hook, logging an informational notice when skipped in dry-run."""
     if resolved_hook_flags.dry_run and resolved_hook_flags.no_hooks:
-        if getattr(pkg_config.hooks, "pre_source", None):
+        if pkg_config.hooks.prepare_source is not None:
             logger.info(
-                f"🪝  [DRY-RUN] Skipped pre_source hook for '{package_name}' (zero-mutation mode). "
+                f"🪝  [DRY-RUN] Skipped prepare_source hook for '{pkg_config.name}' (zero-mutation mode). "
                 f"Note: Dynamically generated templates will not appear in this plan. "
                 f"Pass '--with-hooks' to execute pre-flight hooks."
             )
-    trigger_pre_source_hook(
-        workspace_config=workspace_config,
-        package_name=package_name,
+    return pkg_config.hooks.trigger_prepare_source(
+        render_cache=render_cache,
         flags=resolved_hook_flags,
-        pkg_config_override=pkg_config,
-        engines_override=effective_engines,
     )
 
-    # 2. Control plane ignore metadata
-    handle_driftignore_file(package_dir, render_pkg_dir, dry_run=opts.dry_run)
 
-    # 3. Proactively check for nested ignore files and trigger clean validation
+def _execute_phase3_payload(
+    pkg_config: PackageConfig,
+    render_cache: "RenderCache",
+    opts: RenderOptions,
+    resolved_hook_flags: "HookExecFlags",
+) -> Tuple[DigestionResult, List[FileAction], List[str], List[str]]:
+    """Executes .drift_ignore synchronization, Phase 3 payload DAG digestion, and post_render hook."""
+    from ..core.ignore import DriftIgnore
+
+    package_name = pkg_config.name
+    pkg_ctx = pkg_config.ctx
+    package_dir = pkg_ctx.source_dir
+    render_pkg_dir = pkg_ctx.render_dir
+
+    driftignore_actions = handle_driftignore_file(
+        package_dir=package_dir,
+        render_pkg_dir=render_pkg_dir,
+        dry_run=opts.dry_run,
+        no_cache=opts.no_cache,
+        silent=opts.silent,
+        drift_root=pkg_ctx.drift_root,
+    )
+
+    # Proactively check for nested ignore files and trigger clean validation
     DriftIgnore.load_from_dir(package_dir, is_source=True)
 
-    # 4. Phase 3 AST Merkle DAG construction & expansion
+    # Phase 3 AST Merkle DAG construction & expansion
     payload_root = build_phase3_payload_dag(
-        workspace_config=workspace_config,
         pkg_config=pkg_config,
-        package_dir=package_dir,
-        effective_engines=effective_engines,
+        render_cache=render_cache,
     )
 
-    # 5. Digestion & scoped pruning (strictly shielding .drift/)
+    # Digestion & scoped pruning (strictly shielding .drift/)
     lockfile = RenderLockfile.load_from_dir(render_pkg_dir)
     ctx = DigestionContext(
-        drift_root=workspace_config.drift_root,
+        drift_root=pkg_ctx.drift_root,
         package_name=package_name,
         package_render_dir=render_pkg_dir,
         lockfile=lockfile,
         bucket=RenderBucket.PAYLOAD,
-        cache=workspace_config.render_cache,
+        cache=render_cache,
         force=opts.no_cache,
         dry_run=opts.dry_run,
         silent=opts.silent,
     )
 
-    digest_render_dag(payload_root, ctx)
+    with pkg_config.package_envs():
+        digest_render_dag(payload_root, ctx)
 
-    # 6. Gather rendered vs copied files for PackageRenderResult
-    rendered_files = [
-        to_relative_posix(a.dst_path, render_pkg_dir)
-        for a in ctx.result.actions
-        if a.action_type == FileActionType.RENDER_ITEM and a.dst_path is not None
-    ]
-    copied_files = [
-        to_relative_posix(a.dst_path, render_pkg_dir)
-        for a in ctx.result.actions
-        if a.action_type in (FileActionType.CREATE_COPY, FileActionType.UPDATE_COPY)
-        and a.dst_path is not None
-        and not is_drift_internal_path(a.dst_path, render_pkg_dir)
-    ]
+    if any(a.dst_path is None for a in ctx.result.actions):
+        raise RuntimeError(f"Unexpected render action with dst_path=None in package '{package_name}'.")
+    payload_actions: Tuple[FileAction, ...] = tuple(
+        filter(
+            lambda a: not is_drift_internal_path(a.dst_path, render_pkg_dir),  # type: ignore[arg-type]
+            ctx.result.actions,
+        )
+    )
 
-    # 7. Trigger post_render hook
+    rendered_files: List[str] = list(map(
+        lambda a: to_relative_posix(a.dst_path, render_pkg_dir),  # type: ignore[arg-type]
+        filter(
+            lambda a: a.action_type == FileActionType.RENDER_ITEM,
+            payload_actions,
+        ),
+    ))
+    copied_files: List[str] = list(map(
+        lambda a: to_relative_posix(a.dst_path, render_pkg_dir),  # type: ignore[arg-type]
+        filter(
+            lambda a: a.action_type in (FileActionType.CREATE_COPY, FileActionType.UPDATE_COPY),
+            payload_actions,
+        ),
+    ))
+
     pkg_config.hooks.trigger_post_render(
         flags=resolved_hook_flags,
     )
@@ -278,19 +351,95 @@ def render_package_files(
     else:
         logger.info(f"✨ Package '{package_name}' rendered successfully.")
 
-    status = (
-        "UP_TO_DATE"
-        if (ctx.result.rendered_count == 0 and ctx.result.pruned_count == 0 and ctx.result.skipped_count > 0)
-        else "SUCCESS"
-    )
+    return ctx.result, driftignore_actions, rendered_files, copied_files
 
-    return PackageRenderResult(
-        package=package_name,
-        status=status,
-        actions=ctx.result.actions,
-        rendered_files=rendered_files,
-        copied_static_files=copied_files,
+
+def _read_optional_lockfile_text(lock_path: Path) -> Optional[str]:
+    """Reads existing render_lock.json text if present on disk, returning None otherwise."""
+    if not lock_path.is_file():
+        return None
+    try:
+        return lock_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _compile_config_and_hooks(
+    workspace_config: WorkspaceConfig,
+    package_dir: Path,
+    opts: RenderOptions,
+    scoped_opts: RenderOptions,
+) -> Tuple[PackageConfig, DigestionResult, DigestionResult]:
+    """Compiles Phase 1 package configuration and Phase 2 lifecycle/custom hooks."""
+    from .render_hooks import render_hooks
+
+    pkg_config, phase1_res = PackageConfig.compile_from_source_dir(
+        package_dir=package_dir,
+        workspace_config=workspace_config,
+        dry_run=opts.dry_run,
+        silent=opts.silent,
+        no_cache=opts.no_cache,
     )
+    phase2_res = render_hooks(
+        hooks=pkg_config.hooks,
+        render_cache=workspace_config.render_cache,
+        settings=workspace_config.settings,
+        dry_run=scoped_opts.dry_run,
+        silent=scoped_opts.silent,
+        no_cache=scoped_opts.no_cache,
+    )
+    return pkg_config, phase1_res, phase2_res
+
+
+def _evaluate_requirements_and_prepare_source(
+    pkg_config: PackageConfig,
+    workspace_config: WorkspaceConfig,
+    opts: RenderOptions,
+    hook_flags: "HookExecFlags",
+) -> Tuple[Optional[PackageRenderResult], bool]:
+    """Evaluates `[package.requirements]` / `probe` and triggers `prepare_source`.
+
+    Why `render_package` runs Phase 1 + Phase 2 *before* this stage and conditionally *after* it:
+    1. `[package.requirements]` and `[hooks]` live inside compiled `drift_package[.envst].toml` / `drift_package.py`
+       (Phase 1), and `probe` / `prepare_source` scripts in `drift_hooks/` may be templates (Phase 2).
+    2. Declarative `[package.requirements]` checks genuine host facts and host startup `os.environ` without
+       `package_envs()` mutation, while `probe` and `prepare_source` activate `package_envs()` internally
+       via `hook_flags` (`load_envs=True`).
+    3. When `prepare_source` executes (`prep_res.status == "SUCCESS"`), it may dynamically generate or
+       mutate config files or hook scripts in `src/<pkg>/`, requiring a second Phase 1 + Phase 2 pass
+       before Phase 3 payload rendering begins.
+
+    Returns:
+        `(skip_result, source_may_change)`: `skip_result` is populated when requirements fail;
+        `source_may_change` is True iff `prepare_source` executed and succeeded.
+    """
+    package_name = pkg_config.name
+    is_satisfied, failure_reason = pkg_config.evaluate_requirements(
+        render_cache=workspace_config.render_cache,
+        flags=hook_flags,
+    )
+    if not is_satisfied:
+        if opts.silent:
+            logger.debug(f"ℹ️  [SKIP] Skipping package '{package_name}': {failure_reason}")
+        else:
+            logger.info(f"ℹ️  [SKIP] Skipping package '{package_name}': {failure_reason}")
+        return (
+            PackageRenderResult(
+                package=package_name,
+                drift_root=workspace_config.drift_root,
+                status="SKIPPED",
+                skip_reason=failure_reason,
+            ),
+            False,
+        )
+
+    logger.info(f"📦 Rendering package '{package_name}'...")
+    prep_res = _trigger_prepare_source_with_notice(
+        pkg_config=pkg_config,
+        render_cache=workspace_config.render_cache,
+        resolved_hook_flags=hook_flags,
+    )
+    return None, prep_res.status == "SUCCESS"
 
 
 def render_package(
@@ -298,57 +447,109 @@ def render_package(
     package_dir: Path,
     options: Optional[RenderOptions] = None,
 ) -> PackageRenderResult:
-    """Renders all templates and copies static files in a package folder into the render directory."""
+    """Renders all templates, control-plane metadata, and static files in a package folder into render/."""
     package_name = package_dir.name
     opts = RenderOptions.resolve(options)
     hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
+    scoped_flags = hook_flags.with_overrides(load_envs=False)
+    scoped_opts = replace(opts, flags=scoped_flags)
 
-    render_pkg_dir = workspace_config.render_path / package_name
+    real_render_pkg_dir = workspace_config.render_path / package_name
+    had_render_dir = real_render_pkg_dir.exists()
+    lock_path = real_render_pkg_dir / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME
+    initial_lock_text = _read_optional_lockfile_text(lock_path)
 
-    pkg_config = PackageConfig.from_source_dir(
-        package_dir=package_dir,
+    # Pass 1: Compile initial Phase 1 (config) & Phase 2 (hooks) so [package.requirements], probe, and prepare_source can run
+    pkg_config, phase1_res, phase2_res = _compile_config_and_hooks(
         workspace_config=workspace_config,
-        dry_run=opts.dry_run,
+        package_dir=package_dir,
+        opts=opts,
+        scoped_opts=scoped_opts,
+    )
+
+    skip_res, source_may_change = _evaluate_requirements_and_prepare_source(
+        pkg_config=pkg_config,
+        workspace_config=workspace_config,
+        opts=opts,
+        hook_flags=hook_flags,
+    )
+    if skip_res is not None:
+        if not opts.dry_run and not had_render_dir and real_render_pkg_dir.exists():
+            remove_tree(real_render_pkg_dir)
+            workspace_config.render_cache.invalidate_prefix(real_render_pkg_dir)
+        return skip_res
+
+    phase1_actions: Sequence[FileAction] = phase1_res.actions
+    phase1_final_res: DigestionResult = phase1_res
+    phase2_actions: Sequence[FileAction] = phase2_res.actions
+    phase2_final_res: DigestionResult = phase2_res
+
+    # Pass 2: Re-compile Phase 1 & Phase 2 iff prepare_source ran and may have mutated src/<pkg>/
+    if source_may_change:
+        workspace_config.render_cache.invalidate_prefix(pkg_config.ctx.render_dir)
+        pkg_config, phase1_post, phase2_post = _compile_config_and_hooks(
+            workspace_config=workspace_config,
+            package_dir=package_dir,
+            opts=opts,
+            scoped_opts=scoped_opts,
+        )
+        phase1_actions = merge_render_actions(phase1_res.actions, phase1_post.actions)
+        phase1_final_res = phase1_post
+        phase2_actions = merge_render_actions(phase2_res.actions, phase2_post.actions)
+        phase2_final_res = phase2_post
+
+    with pkg_config.package_envs():
+        phase3_res, driftignore_actions, rendered_files, copied_files = _execute_phase3_payload(
+            pkg_config=pkg_config,
+            render_cache=workspace_config.render_cache,
+            opts=scoped_opts,
+            resolved_hook_flags=scoped_flags,
+        )
+
+    final_lockfile = RenderLockfile(
+        config_hashes=set(phase1_final_res.updated_lockfile.config_hashes),
+        hook_hashes=set(phase2_final_res.updated_lockfile.hook_hashes),
+        payload_hashes=set(phase3_res.updated_lockfile.payload_hashes),
+    )
+    has_unmaterialized_dry_run_nodes = opts.dry_run and any(
+        not p.exists()
+        for p in (*phase1_final_res.rendered_paths, *phase2_final_res.rendered_paths, *phase3_res.rendered_paths)
+    )
+    lock_unchanged = (
+        initial_lock_text is not None
+        and not has_unmaterialized_dry_run_nodes
+        and final_lockfile.to_json_text() == initial_lock_text
+    )
+    lock_action = NormalFileAction(
+        action_type=choose(lock_unchanged, FileActionType.SKIP_IDENTICAL, FileActionType.WRITE_CACHE),
+        src_path=lock_path,
+        dst_path=lock_path,
+    )
+    _log_render_control_action(
+        lock_action,
+        drift_root=workspace_config.drift_root,
         silent=opts.silent,
     )
 
-    scoped_flags = replace(hook_flags, load_envs=False)
-    scoped_opts = replace(opts, flags=scoped_flags)
+    all_actions = merge_render_actions(
+        phase1_actions,
+        phase2_actions,
+        driftignore_actions,
+        phase3_res.actions,
+        (lock_action,),
+    )
+    has_mutating = any(map(is_mutating_action, all_actions))
+    status = choose(
+        not has_mutating and bool(all_actions),
+        "UP_TO_DATE",
+        "SUCCESS",
+    )
 
-    with pkg_config.package_envs():
-        # Stage 2: Merge package render engines
-        effective_engines = pkg_config.package_render_engines(workspace_config)
-
-        # Phase 2: Render lifecycle hooks into render/<pkg>/.drift/hooks/
-        from .render_hooks import render_hooks
-        render_hooks(
-            workspace_config=workspace_config,
-            pkg_config=pkg_config,
-            engines_override=effective_engines,
-            dry_run=scoped_opts.dry_run,
-            silent=scoped_opts.silent,
-        )
-
-        # Pre-flight Requirements Check (declarative host facts + dynamic probe hook)
-        is_satisfied, failure_reason = pkg_config.evaluate_requirements(
-            workspace_config, flags=scoped_flags
-        )
-        if not is_satisfied:
-            if opts.silent:
-                logger.debug(f"ℹ️  [SKIP] Skipping package '{package_name}': {failure_reason}")
-            else:
-                logger.info(f"ℹ️  [SKIP] Skipping package '{package_name}': {failure_reason}")
-            return PackageRenderResult(
-                package=package_name,
-                status="SKIPPED",
-                skip_reason=failure_reason,
-            )
-
-        return render_package_files(
-            workspace_config=workspace_config,
-            pkg_config=pkg_config,
-            package_dir=package_dir,
-            render_pkg_dir=render_pkg_dir,
-            options=scoped_opts,
-            render_engines=effective_engines,
-        )
+    return PackageRenderResult(
+        package=package_name,
+        drift_root=pkg_config.ctx.drift_root,
+        status=status,
+        actions=all_actions,
+        rendered_files=rendered_files,
+        copied_static_files=copied_files,
+    )

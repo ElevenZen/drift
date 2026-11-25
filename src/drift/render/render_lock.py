@@ -11,6 +11,7 @@ Layer 1: RenderLockfile Model & Atomic IO
         - hook_hashes: Set[str]
         - payload_hashes: Set[str]
         - load_from_dir(package_render_dir) -> RenderLockfile
+        - to_json_text() -> str
         - save_to_dir(package_render_dir) -> None
         - get_bucket_hashes(bucket) -> Set[str]
         - update_bucket_hashes(bucket, hashes) -> RenderLockfile
@@ -91,25 +92,35 @@ class RenderLockfile:
         except (json.JSONDecodeError, OSError):
             return cls()
 
-    def save_to_dir(self, package_render_dir: Path) -> None:
-        """Atomically writes lockfile to <package_render_dir>/.drift/render_lock.json.
-
-        Outputs formatted JSON with sorted hash lists to ensure clean, deterministic git diffs.
-        """
-        internal_dir = package_render_dir / DRIFT_INTERNAL_DIR_NAME
-        internal_dir.mkdir(parents=True, exist_ok=True)
-
-        lock_path = internal_dir / RENDER_LOCK_FILE_NAME
-        temp_path = internal_dir / f".{RENDER_LOCK_FILE_NAME}.tmp.{os.getpid()}"
-
+    def to_json_text(self) -> str:
+        """Serializes the lockfile to deterministic formatted JSON text with sorted hash lists."""
         payload = {
             "version": 1,
             "config_hashes": sorted(self.config_hashes),
             "hook_hashes": sorted(self.hook_hashes),
             "payload_hashes": sorted(self.payload_hashes),
         }
+        return json.dumps(payload, indent=2) + "\n"
 
-        json_text = json.dumps(payload, indent=2) + "\n"
+    def save_to_dir(self, package_render_dir: Path) -> None:
+        """Atomically writes lockfile to <package_render_dir>/.drift/render_lock.json.
+
+        Outputs formatted JSON with sorted hash lists to ensure clean, deterministic git diffs,
+        skipping disk writes when the existing lockfile content already matches.
+        """
+        internal_dir = package_render_dir / DRIFT_INTERNAL_DIR_NAME
+        internal_dir.mkdir(parents=True, exist_ok=True)
+
+        lock_path = internal_dir / RENDER_LOCK_FILE_NAME
+        json_text = self.to_json_text()
+        if lock_path.is_file():
+            try:
+                if lock_path.read_text(encoding="utf-8") == json_text:
+                    return
+            except OSError:
+                pass
+
+        temp_path = internal_dir / f".{RENDER_LOCK_FILE_NAME}.tmp.{os.getpid()}"
         try:
             temp_path.write_text(json_text, encoding="utf-8")
             os.replace(temp_path, lock_path)

@@ -1,138 +1,153 @@
-"""Package lifecycle hook direct trigger engine."""
+"""Package lifecycle and custom hook direct trigger primitive (drift hook)."""
 
 from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Optional, Union, TYPE_CHECKING
+from typing import Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..config.workspace_config import WorkspaceConfig
 
 from ..config.package_config import PackageConfig
-from .lifecycle_hooks import (
-    HookExecFlags,
-    trigger_hook_with_render,
-    trigger_hook,
-)
+from ..config.package_loader import assert_package_tier_has_config
 from ..core.constants import (
-    LIFECYCLE_HOOK_NAMES,
-    PackageStage,
+    LIFECYCLE_HOOK_DEFAULT_TIERS,
+    PackageTier,
 )
 from ..core.exceptions import ConfigError
 from ..models import HookResult
+from ..utils.func_utils import branch, when_none
+from .lifecycle_hooks import HookExecFlags
 
 logger = logging.getLogger(__name__)
 
 
-def trigger_hook_from_source(
-    workspace_config: WorkspaceConfig,
+def _load_tier_package_config_for_trigger(
+    workspace_config: "WorkspaceConfig",
     package_name: str,
-    hook_name: str,
-    flags: Optional[HookExecFlags] = None,
-    cwd_override: Optional[Path] = None,
-) -> HookResult:
-    """Loads configuration and executes a lifecycle hook from the package source directory (rendering templates if needed)."""
-    src_pkg_dir = workspace_config.source_path / package_name
-
-    try:
-        pkg_config = PackageConfig.from_source_dir(
-            package_dir=src_pkg_dir,
-            workspace_config=workspace_config
-        )
-    except FileNotFoundError as e:
-        raise FileNotFoundError(
-            f"Package '{package_name}' source directory not found: '{src_pkg_dir}'"
-        ) from e
-
-    res = trigger_hook_with_render(
+    target_tier: PackageTier,
+    dry_run: bool = False,
+) -> PackageConfig:
+    """Loads PackageConfig from `target_tier` after verifying tier directory and configuration existence."""
+    assert_package_tier_has_config(
         workspace_config=workspace_config,
         package_name=package_name,
-        hook_name=hook_name,
-        cwd_override=cwd_override,
-        flags=flags,
-        pkg_config_override=pkg_config,
+        tier=target_tier,
     )
-    if res.status == "SKIPPED":
-        raise ConfigError(
-            f"No '{hook_name}' hook configured for package '{package_name}'."
-        )
-    return res
+    return PackageConfig.from_tier(
+        workspace_config=workspace_config,
+        package_name=package_name,
+        tier=target_tier,
+        dry_run=dry_run,
+    )
 
 
-def trigger_hook_from_install(
+def _build_missing_hook_error(
+    package_name: str,
+    hook_name: str,
+    pkg_config: PackageConfig,
+) -> ConfigError:
+    """Constructs a descriptive ConfigError listing configured hooks when `hook_name` is absent."""
+    configured_hook_names = tuple(pkg_config.hooks.specs.keys())
+    hint = branch(
+        bool(configured_hook_names),
+        lambda: f"Configured hooks for '{package_name}': {', '.join(configured_hook_names)}",
+        lambda: f"No hooks are configured for '{package_name}'.",
+    )
+    return ConfigError(f"No '{hook_name}' hook configured for package '{package_name}'. {hint}")
+
+
+def _resolve_trigger_target(
     workspace_config: WorkspaceConfig,
     package_name: str,
     hook_name: str,
-    flags: Optional[HookExecFlags] = None,
-    cwd_override: Optional[Path] = None,
-) -> HookResult:
-    """Loads configuration and executes a lifecycle hook directly from the install state database directory."""
-    install_pkg_dir = workspace_config.install_path / package_name
+    from_tier: Optional[PackageTier],
+    dry_run: bool,
+) -> Tuple[PackageConfig, PackageTier]:
+    """Resolves `(pkg_config, target_tier)` for `drift hook` without cross-tier fallback.
 
-    try:
-        pkg_config = PackageConfig.from_install_dir(install_pkg_dir, workspace_config)
-    except FileNotFoundError as e:
-        raise FileNotFoundError(
-            f"Package '{package_name}' is not installed in the state database. "
-            f"Install directory not found: '{install_pkg_dir}'. "
-            f"Please run 'drift deploy {package_name}' or 'drift apply {package_name}' first."
-        ) from e
+    When `from_tier` is omitted:
+    - Lifecycle hooks load from `LIFECYCLE_HOOK_DEFAULT_TIERS[hook_name]`.
+    - Custom hooks load from `PackageTier.INSTALL` (matching the default custom hook tier),
+      and then re-load `spec.default_tier` if the installed custom hook declared `tier = "source"`
+      or `tier = "render"`.
+    """
+    config_tier: PackageTier = branch(
+        from_tier is not None,
+        lambda: from_tier,  # type: ignore[return-value]
+        hook_name in LIFECYCLE_HOOK_DEFAULT_TIERS,
+        lambda: LIFECYCLE_HOOK_DEFAULT_TIERS[hook_name],
+        lambda: PackageTier.INSTALL,
+    )
+    pkg_config = _load_tier_package_config_for_trigger(
+        workspace_config=workspace_config,
+        package_name=package_name,
+        target_tier=config_tier,
+        dry_run=dry_run,
+    )
+    spec = pkg_config.hooks.get(hook_name)
+    if spec is None:
+        raise _build_missing_hook_error(package_name, hook_name, pkg_config)
 
-    resolved_flags = HookExecFlags.resolve(flags, settings=workspace_config.settings)
-    with pkg_config.package_envs():
-        res = trigger_hook(
-            pkg=package_name,
-            hook_name=hook_name,
-            metadata=pkg_config,
-            cwd=cwd_override,
-            flags=resolved_flags,
-        )
-    if res.status == "SKIPPED":
+    target_tier: PackageTier = when_none(from_tier, lambda: spec.default_tier)
+    if target_tier == config_tier:
+        return pkg_config, target_tier
+
+    target_cfg = _load_tier_package_config_for_trigger(
+        workspace_config=workspace_config,
+        package_name=package_name,
+        target_tier=target_tier,
+        dry_run=dry_run,
+    )
+    if target_cfg.hooks.get(hook_name) is None:
         raise ConfigError(
-            f"No '{hook_name}' hook configured for package '{package_name}'."
+            f"Custom hook '{hook_name}' for package '{package_name}' targets tier '{target_tier.value}', "
+            f"but is not defined in '{target_cfg.pkg_tier_dir.as_posix()}'. "
+            f"Please synchronize '{package_name}' across tiers or pass '--from {config_tier.value}'."
         )
-    return res
+    return target_cfg, target_tier
 
 
 def run_primitive_trigger_hook(
     workspace_config: WorkspaceConfig,
     package_name: str,
     hook_name: str,
-    from_stage: Optional[Union[str, PackageStage]] = None,
+    from_tier: Optional[PackageTier] = None,
     flags: Optional[HookExecFlags] = None,
-    cwd_override: Optional[Path] = None,
+    cwd: Optional[Path] = None,
 ) -> HookResult:
-    """Executes a single lifecycle hook for a specific package directly.
+    """Loads PackageConfig from the target tier and executes a lifecycle or custom hook.
 
     Args:
         workspace_config: The active Drift workspace configuration.
         package_name: Target package name.
-        hook_name: The lifecycle hook name to execute (e.g. pre_source, post_render,
-            pre_install, post_install, pre_update, post_update, pre_uninstall, post_uninstall, health).
-        from_stage: Optional stage selector ('source' or 'install'). If omitted:
-            - Hooks 'probe', 'pre_source', 'post_render' default to 'source'.
-            - All other lifecycle hooks default to 'install'.
-        flags: Optional HookExecFlags controlling execution options (e.g. streaming, no_hooks).
-        cwd_override: Optional working directory override.
+        hook_name: Lifecycle hook name or custom hook name under [hooks.custom].
+        from_tier: Optional PackageTier selector (SOURCE, RENDER, or INSTALL). If omitted:
+            - Lifecycle hooks dispatch via `LIFECYCLE_HOOK_DEFAULT_TIERS` (`probe` & `prepare_source` -> SOURCE,
+              `post_render` -> RENDER, all others -> INSTALL).
+            - Custom hooks inspect the installed package configuration (`PackageTier.INSTALL`) and dispatch
+              to `spec.default_tier` (defaulting to `PackageTier.INSTALL`).
+        flags: Optional HookExecFlags controlling execution options.
+        cwd: Optional working directory override.
 
     Returns:
-        HookResult detailing execution status, duration, CWD, hook script path, and exit status.
+        HookResult detailing execution status, duration, steps, and exit status.
     """
-    if hook_name not in LIFECYCLE_HOOK_NAMES:
-        valid_hooks = ", ".join(LIFECYCLE_HOOK_NAMES)
-        raise ConfigError(
-            f"Invalid lifecycle hook '{hook_name}'. Valid hook names are: {valid_hooks}"
-        )
-
-    if from_stage is not None:
-        stage = PackageStage.from_str(from_stage)
-    else:
-        if hook_name in ("probe", "pre_source", "post_render"):
-            stage = PackageStage.SOURCE
-        else:
-            stage = PackageStage.INSTALL
-
-    if stage == PackageStage.SOURCE:
-        return trigger_hook_from_source(workspace_config, package_name, hook_name, flags=flags, cwd_override=cwd_override)
-    return trigger_hook_from_install(workspace_config, package_name, hook_name, flags=flags, cwd_override=cwd_override)
+    if from_tier is not None and not isinstance(from_tier, PackageTier):
+        raise ConfigError(f"from_tier must be a PackageTier instance, got {type(from_tier).__name__}")
+    resolved_flags = HookExecFlags.resolve(flags, settings=workspace_config.settings)
+    pkg_config, target_tier = _resolve_trigger_target(
+        workspace_config=workspace_config,
+        package_name=package_name,
+        hook_name=hook_name,
+        from_tier=from_tier,
+        dry_run=resolved_flags.dry_run,
+    )
+    return pkg_config.hooks.trigger(
+        hook_name,
+        cwd=cwd,
+        flags=resolved_flags,
+        tier=target_tier,
+        render_cache=workspace_config.render_cache,
+    )

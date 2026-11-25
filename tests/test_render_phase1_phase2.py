@@ -6,6 +6,7 @@ lifecycle hooks digestion, lockfile persistence, scoped pruning, and permissions
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import shutil
 import stat
@@ -23,15 +24,17 @@ from drift.core.constants import (
     PACKAGE_CONFIG_FILE_NAME,
     PACKAGE_CONFIG_LOCAL_FILE_NAME,
     DEFAULT_PACKAGE_HOOK_FILE_NAME,
+    PackageTier,
 )
+from drift.core.exceptions import ConfigError
 from drift.config.workspace_config import WorkspaceConfig
 from drift.config.package_config import PackageConfig
 from drift.config.package_loader import load_package_config_from_source_dir
 from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
-from drift.render.render_hooks import render_hooks, ensure_configured_hook_permissions
+from drift.render.render_hooks import render_hooks
 from drift.render.render_lock import RenderLockfile, RenderBucket
-from drift.hooks.lifecycle_hooks import resolve_hook_exec_path
-from drift.render.render_package import render_package, RenderOptions
+from drift.hooks.lifecycle_hooks import HookExecFlags, compile_source_hook_spec
+from drift.render.render_package import render_package, _execute_phase3_payload, RenderOptions
 from drift.core.file_action import FileActionType
 from drift.primitives.plan_repo import preview_deploy, DeployOptions
 
@@ -54,14 +57,14 @@ class TestRenderPhase1AndPhase2(unittest.TestCase):
         self.env_sh.write_text("export TEST_VAR='phase1_success'\n", encoding="utf-8")
 
         self.workspace_config = WorkspaceConfig(drift_root=self.drift_root)
-        self.workspace_config.render_engine_configs = RenderEngineRegistry({
-            "envsubst": RenderEngineConfig(
+        self.workspace_config.render_engine_configs = RenderEngineRegistry([
+            RenderEngineConfig(
                 name="envsubst",
                 suffix="envst",
                 input_file=self.env_sh,
-                render_command=["bash", "-c", "source %i && envsubst < %s"],
+                render_command=("bash", "-c", "source %i && envsubst < %s"),
             )
-        })
+        ])
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
@@ -184,7 +187,7 @@ def configure_package(context):
         self.assertTrue(len(lockfile.config_hashes) > 0)
 
     def test_package_config_static_fallback(self) -> None:
-        """Verifies fallback parsing when workspace_config is None without rendering to render/."""
+        """Verifies workspace_config is required and dry_run=True avoids writing to render/."""
         pkg_dir = self.src_dir / "fallback_pkg"
         pkg_dir.mkdir(parents=True, exist_ok=True)
         (pkg_dir / PACKAGE_CONFIG_FILE_NAME).write_text("""
@@ -194,10 +197,17 @@ def configure_package(context):
         foo = "bar"
         """, encoding="utf-8")
 
-        pkg_config = load_package_config_from_source_dir(pkg_dir, workspace_config=None)
+        with self.assertRaises(ConfigError):
+            load_package_config_from_source_dir(pkg_dir, workspace_config=None)  # type: ignore[arg-type]
+
+        pkg_config = load_package_config_from_source_dir(
+            pkg_dir,
+            workspace_config=WorkspaceConfig(self.drift_root),
+            dry_run=True,
+        )
         self.assertEqual(pkg_config.name, "fallback_pkg")
         self.assertEqual(pkg_config.env_resolve.impact.restricted_env().get("foo"), "bar")
-        # render/ must not contain fallback_pkg
+        # render/ must not contain fallback_pkg when dry_run=True
         self.assertFalse((self.render_dir / "fallback_pkg").exists())
 
     # =========================================================================
@@ -216,20 +226,20 @@ def configure_package(context):
         name = "hook_render_pkg"
         [hooks]
         post_install = "drift_hooks/post_install.sh"
-        pre_source = "drift_hooks/pre_source.sh"
+        prepare_source = "drift_hooks/prepare_source.sh"
         """, encoding="utf-8")
 
         (hooks_src / "post_install.sh").write_text("#!/bin/bash\necho static\n", encoding="utf-8")
-        (hooks_src / "pre_source.envst.sh").write_text("#!/bin/bash\necho ${TEST_VAR}\n", encoding="utf-8")
+        (hooks_src / "prepare_source.envst.sh").write_text("#!/bin/bash\necho ${TEST_VAR}\n", encoding="utf-8")
 
         pkg_config = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
-        res = render_hooks(self.workspace_config, pkg_config)
+        res = render_hooks(pkg_config.hooks, self.workspace_config.render_cache, self.workspace_config.settings)
 
         self.assertGreaterEqual(res.rendered_count, 2)
         hooks_dest = self.render_dir / "hook_render_pkg" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME
         self.assertTrue((hooks_dest / "post_install.sh").is_file())
-        self.assertTrue((hooks_dest / "pre_source.sh").is_file())
-        self.assertIn("phase1_success", (hooks_dest / "pre_source.sh").read_text(encoding="utf-8"))
+        self.assertTrue((hooks_dest / "prepare_source.sh").is_file())
+        self.assertIn("phase1_success", (hooks_dest / "prepare_source.sh").read_text(encoding="utf-8"))
 
     def test_render_hooks_package_envs_scope(self) -> None:
         """Verifies template rendering inside render_hooks() receives package-defined environment variables."""
@@ -250,7 +260,7 @@ def configure_package(context):
         (hooks_src / "probe.envst.sh").write_text("#!/bin/bash\necho ${custom_greeting}\n", encoding="utf-8")
 
         pkg_config = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
-        render_hooks(self.workspace_config, pkg_config)
+        render_hooks(pkg_config.hooks, self.workspace_config.render_cache, self.workspace_config.settings)
 
         rendered_probe = self.render_dir / "env_scope_pkg" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "probe.sh"
         self.assertTrue(rendered_probe.is_file())
@@ -267,12 +277,12 @@ def configure_package(context):
         (hooks_src / "run.sh").write_text("#!/bin/bash\necho 1\n", encoding="utf-8")
 
         pkg_config = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
-        res1 = render_hooks(self.workspace_config, pkg_config)
+        res1 = render_hooks(pkg_config.hooks, self.workspace_config.render_cache, self.workspace_config.settings)
         self.assertEqual(res1.rendered_count, 1)
         self.assertEqual(res1.skipped_count, 0)
 
         # Second call
-        res2 = render_hooks(self.workspace_config, pkg_config)
+        res2 = render_hooks(pkg_config.hooks, self.workspace_config.render_cache, self.workspace_config.settings)
         self.assertEqual(res2.rendered_count, 0)
         self.assertEqual(res2.skipped_count, 1)
 
@@ -288,7 +298,7 @@ def configure_package(context):
         hook_file.write_text("#!/bin/bash\necho temp\n", encoding="utf-8")
 
         pkg_config = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
-        render_hooks(self.workspace_config, pkg_config)
+        render_hooks(pkg_config.hooks, self.workspace_config.render_cache, self.workspace_config.settings)
 
         dest_hook = self.render_dir / "prune_hook_pkg" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "temp_hook.sh"
         self.assertTrue(dest_hook.is_file())
@@ -297,7 +307,7 @@ def configure_package(context):
         hook_file.unlink()
 
         # Second run must prune dest_hook
-        res = render_hooks(self.workspace_config, pkg_config)
+        res = render_hooks(pkg_config.hooks, self.workspace_config.render_cache, self.workspace_config.settings)
         self.assertFalse(dest_hook.exists())
         self.assertIn(dest_hook, res.pruned_paths)
 
@@ -327,7 +337,7 @@ def configure_package(context):
         uncfg_script.chmod(0o644)
 
         pkg_config = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
-        render_hooks(self.workspace_config, pkg_config)
+        render_hooks(pkg_config.hooks, self.workspace_config.render_cache, self.workspace_config.settings)
 
         # Configured hook gets 0o755 in src/ by default (ensure_hooks_executable_in_src = True)
         self.assertTrue(bool(cfg_hook.stat().st_mode & 0o111))
@@ -343,7 +353,11 @@ def configure_package(context):
         if sys.platform == "win32":
             self.skipTest("POSIX file permissions not applicable on Windows")
 
-        self.workspace_config.settings.ensure_hooks_executable_in_src = False
+        from dataclasses import replace
+        self.workspace_config.settings = replace(
+            self.workspace_config.settings,
+            ensure_hooks_executable_in_src=False,
+        )
 
         pkg_dir = self.src_dir / "perm_opt_out"
         pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -362,7 +376,7 @@ def configure_package(context):
         cfg_hook.chmod(0o644)
 
         pkg_config = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
-        render_hooks(self.workspace_config, pkg_config)
+        render_hooks(pkg_config.hooks, self.workspace_config.render_cache, self.workspace_config.settings)
 
         # Source hook in src/ must remain untouched (0o644)
         self.assertFalse(bool(cfg_hook.stat().st_mode & 0o111))
@@ -371,7 +385,7 @@ def configure_package(context):
         self.assertTrue(bool(dest_cfg.stat().st_mode & 0o111))
 
     def test_resolve_hook_exec_path_integration(self) -> None:
-        """Verifies integration with resolve_hook_exec_path()."""
+        """Verifies integration with compile_source_hook_spec()."""
         pkg_dir = self.src_dir / "resolve_pkg"
         pkg_dir.mkdir(parents=True, exist_ok=True)
         hooks_src = pkg_dir / DRIFT_HOOKS_DIR_NAME
@@ -389,14 +403,28 @@ def configure_package(context):
 
         pkg_config = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
 
-        resolved_path = resolve_hook_exec_path(
-            workspace_config=self.workspace_config,
-            pkg_config=pkg_config,
-            hook_name="post_install",
-            hook_source_path=hook_src_file,
+        # Dry-run sandbox compilation compiles hook into ephemeral dir without touching real render/
+        with pkg_config.hooks.render_sandbox(enabled=True) as (sandbox_hooks, sandbox_cache):
+            sandbox_spec = compile_source_hook_spec(
+                hooks=sandbox_hooks,
+                spec=sandbox_hooks.specs["post_install"],
+                render_cache=sandbox_cache,
+            )
+            sandbox_exec_path = sandbox_spec.commands[0].script_path
+            assert sandbox_exec_path is not None
+            self.assertTrue(sandbox_exec_path.is_file())
+            self.assertNotEqual(sandbox_exec_path.parent, (self.render_dir / "resolve_pkg" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME))
+        self.assertFalse((self.render_dir / "resolve_pkg" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME).exists())
+
+        compiled_spec = compile_source_hook_spec(
+            hooks=pkg_config.hooks,
+            spec=pkg_config.hooks.specs["post_install"],
+            render_cache=self.workspace_config.render_cache,
         )
+        resolved_path = compiled_spec.commands[0].script_path
         expected_path = self.render_dir / "resolve_pkg" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "my_post_install.sh"
 
+        assert resolved_path is not None
         self.assertEqual(resolved_path.resolve(), expected_path.resolve())
         self.assertTrue(resolved_path.is_file())
 
@@ -531,6 +559,551 @@ def configure_package(context):
                     FileActionType.SKIP_IDENTICAL,
                     f"Expected SKIP_IDENTICAL in plan render phase but got {action.action_type} for {action.dst_path}",
                 )
+
+    def test_render_sandbox_and_package_context_rebinding(self) -> None:
+        """Verifies WorkspaceConfig.with_render_sandbox and PackageConfig.with_workspace/with_render_dir
+        redirect Phase 1, Phase 2, and Phase 3 outputs into an isolated directory without polluting
+        the canonical render/ folder or workspace render_cache.
+        """
+        pkg_dir = self.src_dir / "override_pkg"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        hooks_src = pkg_dir / DRIFT_HOOKS_DIR_NAME
+        hooks_src.mkdir(parents=True, exist_ok=True)
+
+        (pkg_dir / "drift_package.envst.toml").write_text("""
+        [package]
+        name = "override_pkg"
+        enable_render = true
+        [env.override]
+        pkg_var = "override_val_${TEST_VAR}"
+        [hooks]
+        post_install = "drift_hooks/post.sh"
+        """, encoding="utf-8")
+
+        (hooks_src / "post.envst.sh").write_text("#!/bin/bash\necho ${pkg_var}\n", encoding="utf-8")
+        (pkg_dir / "config.envst.txt").write_text("val=${pkg_var}\n", encoding="utf-8")
+        (pkg_dir / "static.txt").write_text("static_content\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory(prefix="override_render_") as tmp_override:
+            sandbox_render_base = Path(tmp_override).resolve() / "sandbox_render"
+            override_dir = sandbox_render_base / "override_pkg"
+            sandbox_ws = self.workspace_config.with_render_sandbox(sandbox_render_base)
+            initial_cache_len = len(self.workspace_config.render_cache._cache)
+
+            # 1. Full render_package against sandbox_ws (Pass 1: Cold)
+            res1 = render_package(
+                sandbox_ws,
+                pkg_dir,
+                options=RenderOptions(dry_run=False),
+            )
+            self.assertTrue(res1.is_success)
+            self.assertEqual(res1.status, "SUCCESS")
+            self.assertIn("config.txt", res1.rendered_files)
+            self.assertIn("static.txt", res1.copied_static_files)
+
+            # Canonical render/override_pkg must NOT exist, and workspace render_cache must NOT be polluted
+            self.assertFalse((self.render_dir / "override_pkg").exists())
+            self.assertEqual(len(self.workspace_config.render_cache._cache), initial_cache_len)
+
+            # Phase 1, Phase 2, and Phase 3 artifacts must exist inside override_dir
+            self.assertTrue((override_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).is_file())
+            hook_out = override_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "post.sh"
+            self.assertTrue(hook_out.is_file())
+            self.assertIn("override_val_phase1_success", hook_out.read_text(encoding="utf-8"))
+            payload_out = override_dir / "config.txt"
+            self.assertTrue(payload_out.is_file())
+            self.assertEqual(payload_out.read_text(encoding="utf-8"), "val=override_val_phase1_success\n")
+            self.assertEqual((override_dir / "static.txt").read_text(encoding="utf-8"), "static_content\n")
+
+            # 2. Pass 2: Warm idempotent pass on sandbox_ws
+            res2 = render_package(
+                sandbox_ws,
+                pkg_dir,
+                options=RenderOptions(dry_run=False),
+            )
+            self.assertTrue(res2.is_success)
+            self.assertEqual(res2.status, "UP_TO_DATE")
+
+            # 3. PackageContext rebinding via with_workspace, with_render_dir, with_install_dir, and assert_matches_workspace
+            pkg_cfg = PackageConfig.from_source_dir(pkg_dir, self.workspace_config, dry_run=True)
+            self.assertIs(pkg_cfg.ctx, pkg_cfg.hooks.ctx)
+            self.assertEqual(pkg_cfg.get_source_directory_to_render(), pkg_dir)
+            self.assertEqual(pkg_cfg.get_render_engines(), pkg_cfg.ctx.render_engines)
+            pkg_cfg.assert_matches_workspace(self.workspace_config)
+            with self.assertRaises(ValueError):
+                pkg_cfg.assert_matches_workspace(sandbox_ws)
+
+            rebound_ws_cfg = pkg_cfg.with_workspace(sandbox_ws)
+            rebound_ws_cfg.assert_matches_workspace(sandbox_ws)
+            self.assertIs(rebound_ws_cfg.ctx, rebound_ws_cfg.hooks.ctx)
+
+            override_dir_2 = Path(tmp_override).resolve() / "override_pkg_2"
+            rebound_dir_cfg = pkg_cfg.with_render_dir(override_dir_2)
+            self.assertEqual(rebound_dir_cfg.ctx.render_dir, override_dir_2)
+            self.assertIs(rebound_dir_cfg.ctx, rebound_dir_cfg.hooks.ctx)
+            with rebound_dir_cfg.package_envs():
+                _, _, rendered_files_3, _ = _execute_phase3_payload(
+                    rebound_dir_cfg,
+                    sandbox_ws.render_cache,
+                    RenderOptions(dry_run=False),
+                    HookExecFlags(),
+                )
+            self.assertIn("config.txt", rendered_files_3)
+            self.assertEqual((override_dir_2 / "config.txt").read_text(encoding="utf-8"), "val=override_val_phase1_success\n")
+
+            # 4. Scoped pkg_cfg.hooks.render_sandbox(enabled=True / False)
+            with pkg_cfg.hooks.render_sandbox(enabled=False, render_cache=sandbox_ws.render_cache) as (noop_hooks, noop_cache):
+                self.assertIs(noop_hooks, pkg_cfg.hooks)
+                self.assertIs(noop_cache, sandbox_ws.render_cache)
+
+            with pkg_cfg.hooks.render_sandbox(enabled=True) as (ephemeral_hooks, ephemeral_cache):
+                ephemeral_render_dir = ephemeral_hooks.ctx.render_dir
+                self.assertNotEqual(ephemeral_render_dir, pkg_cfg.ctx.render_dir)
+                self.assertIsNot(ephemeral_cache, self.workspace_config.render_cache)
+                ephemeral_cfg = pkg_cfg.with_context(ephemeral_hooks.ctx)
+                with ephemeral_cfg.package_envs():
+                    _execute_phase3_payload(
+                        ephemeral_cfg,
+                        ephemeral_cache,
+                        RenderOptions(dry_run=False),
+                        HookExecFlags(),
+                    )
+                self.assertTrue((ephemeral_render_dir / "config.txt").is_file())
+            self.assertFalse(ephemeral_render_dir.exists())
+
+            # 5. INSTALL tier with_install_dir and assert_matches_workspace
+            sandbox_install_base = Path(tmp_override).resolve() / "sandbox_install"
+            sandbox_install_ws = self.workspace_config.with_install_sandbox(sandbox_install_base)
+            install_tier_cfg = PackageConfig.from_render_dir(override_dir, sandbox_ws)
+            install_rebound = install_tier_cfg.with_context(
+                install_tier_cfg.ctx, tier=PackageTier.INSTALL
+            ).with_install_dir(sandbox_install_base / "override_pkg")
+            self.assertEqual(install_rebound.ctx.install_dir, sandbox_install_base / "override_pkg")
+            self.assertEqual(install_rebound.hooks.pkg_tier_dir, sandbox_install_base / "override_pkg")
+            with self.assertRaises(ValueError):
+                install_rebound.assert_matches_workspace(sandbox_ws)
+            install_ws_aligned = install_rebound.with_workspace(sandbox_install_ws)
+            install_ws_aligned.assert_matches_workspace(sandbox_install_ws)
+
+    def test_render_hooks_and_compile_source_hook_spec_no_cache_cold_warm_force(self) -> None:
+        """Verifies two-pass cold/warm caching and no_cache=True force recompilation for hook rendering."""
+        from drift.hooks.lifecycle_hooks import HookExecFlags, execute_source_hook_spec
+        from drift.render.render_hooks import render_hooks
+
+        pkg_name = "hook_cache_pkg"
+        pkg_src = self.src_dir / pkg_name
+        (pkg_src / "drift_hooks").mkdir(parents=True, exist_ok=True)
+        (pkg_src / "drift_hooks" / "pre.py.envst").write_text(
+            "import pathlib\npathlib.Path('marker.txt').write_text('${HOOK_VAL}', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_name}"\n\n[env.override]\nHOOK_VAL = "cached_ok"\n\n'
+            f'[hooks]\nprepare_source = "drift_hooks/pre.py"\n',
+            encoding="utf-8",
+        )
+
+        pkg_cfg = PackageConfig.from_source_dir(pkg_src, self.workspace_config)
+        cache = self.workspace_config.render_cache
+
+        # Pass 1 (Cold): renders input_file + hook script (2 nodes), skips 0
+        res_cold = render_hooks(
+            pkg_cfg.hooks,
+            cache,
+            settings=self.workspace_config.settings,
+            no_cache=False,
+        )
+        self.assertEqual(res_cold.rendered_count, 2)
+        self.assertEqual(res_cold.skipped_count, 0)
+
+        # Pass 2 (Warm / Idempotent): input_file hits in-memory RenderCache (CachedNode) and hook hits lockfile (1 skip, 0 renders)
+        res_warm = render_hooks(
+            pkg_cfg.hooks,
+            cache,
+            settings=self.workspace_config.settings,
+            no_cache=False,
+        )
+        self.assertEqual(res_warm.rendered_count, 0)
+        self.assertEqual(res_warm.skipped_count, 1)
+
+        # Pass 3 (Forced via no_cache=True): bypasses cache and re-renders both nodes (2)
+        res_forced = render_hooks(
+            pkg_cfg.hooks,
+            cache,
+            settings=self.workspace_config.settings,
+            no_cache=True,
+        )
+        self.assertEqual(res_forced.rendered_count, 2)
+        self.assertEqual(res_forced.skipped_count, 0)
+
+        # Also verify execute_source_hook_spec forwards exec_flags.no_cache cleanly
+        spec = pkg_cfg.hooks.prepare_source
+        assert spec is not None
+        with pkg_cfg.package_envs():
+            hook_res = execute_source_hook_spec(
+                pkg_cfg.hooks,
+                spec,
+                render_cache=cache,
+                flags=HookExecFlags(no_cache=True, streaming=False),
+            )
+        self.assertEqual(hook_res.status, "SUCCESS")
+
+    def test_render_package_unifies_phase1_phase2_driftignore_and_write_cache_two_pass(self) -> None:
+        """Verifies render_package merges Phase 1, Phase 2, .drift_ignore, Phase 3, and WRITE_CACHE with two-pass idempotency."""
+        from drift.core.constants import RENDER_LOCK_FILE_NAME, DRIFT_IGNORE_FILE_NAME
+        from drift.hooks.lifecycle_hooks import HookExecFlags
+
+        pkg_src = self.src_dir / "pkg_unified"
+        hooks_src = pkg_src / DRIFT_HOOKS_DIR_NAME
+        hooks_src.mkdir(parents=True, exist_ok=True)
+
+        (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "pkg_unified"\nenable_render = true\n\n[env.default]\nGREET = "v1"\n\n[hooks]\npost_install = "drift_hooks/h_static.sh"\n',
+            encoding="utf-8",
+        )
+        (hooks_src / "h_static.sh").write_text("#!/bin/sh\necho static\n", encoding="utf-8")
+        (hooks_src / "h_tmpl.envst.sh").write_text("#!/bin/sh\necho ${GREET}\n", encoding="utf-8")
+        (pkg_src / DRIFT_IGNORE_FILE_NAME).write_text("^.*\\.bak$\n", encoding="utf-8")
+        (pkg_src / "payload.txt").write_text("hello\n", encoding="utf-8")
+
+        render_pkg = self.render_dir / "pkg_unified"
+        # Pass 1 (Cold)
+        cold_res = render_package(self.workspace_config, pkg_src, options=RenderOptions(dry_run=False, silent=True))
+        self.assertEqual(cold_res.status, "SUCCESS")
+        by_dst = {a.dst_path: a.action_type for a in cold_res.actions if a.dst_path is not None}
+        self.assertEqual(
+            by_dst[render_pkg / ".drift/render/package/drift_package.toml"],
+            FileActionType.CREATE_COPY,
+        )
+        self.assertEqual(
+            by_dst[render_pkg / ".drift/drift_package.toml"],
+            FileActionType.WRITE_CONFIG,
+        )
+        self.assertEqual(
+            by_dst[render_pkg / ".drift/hooks/h_static.sh"],
+            FileActionType.CREATE_COPY,
+        )
+        self.assertEqual(
+            by_dst[render_pkg / ".drift/hooks/h_tmpl.sh"],
+            FileActionType.RENDER_ITEM,
+        )
+        self.assertEqual(
+            by_dst[render_pkg / ".drift/.drift_ignore"],
+            FileActionType.CREATE_COPY,
+        )
+        self.assertEqual(
+            by_dst[render_pkg / "payload.txt"],
+            FileActionType.CREATE_COPY,
+        )
+        self.assertEqual(
+            by_dst[render_pkg / ".drift" / RENDER_LOCK_FILE_NAME],
+            FileActionType.WRITE_CACHE,
+        )
+        # Every physical dst_path appears once (zero duplicate entries across phases)
+        dst_list = [a.dst_path for a in cold_res.actions if a.dst_path is not None]
+        self.assertEqual(len(dst_list), len(set(dst_list)))
+
+        # Pass 2 (Warm dry-run AND warm live): 100% SKIP_IDENTICAL including render_lock.json
+        for is_dry in (True, False):
+            warm_res = render_package(
+                self.workspace_config,
+                pkg_src,
+                options=RenderOptions(dry_run=is_dry, silent=True),
+            )
+            self.assertEqual(warm_res.status, "UP_TO_DATE")
+            self.assertTrue(all(a.action_type == FileActionType.SKIP_IDENTICAL for a in warm_res.actions))
+
+        # Pass 3: .drift_ignore-only update -> UPDATE_COPY on .drift/.drift_ignore, lockfile stays SKIP_IDENTICAL
+        (pkg_src / DRIFT_IGNORE_FILE_NAME).write_text("^.*\\.tmp$\n", encoding="utf-8")
+        ig_dry = render_package(self.workspace_config, pkg_src, options=RenderOptions(dry_run=True, silent=True))
+        mut_ig_dry = {a.dst_path: a.action_type for a in ig_dry.actions if a.action_type != FileActionType.SKIP_IDENTICAL}
+        self.assertEqual(mut_ig_dry, {render_pkg / ".drift/.drift_ignore": FileActionType.UPDATE_COPY})
+
+        ig_live = render_package(self.workspace_config, pkg_src, options=RenderOptions(dry_run=False, silent=True))
+        mut_ig_live = {a.dst_path: a.action_type for a in ig_live.actions if a.action_type != FileActionType.SKIP_IDENTICAL}
+        self.assertEqual(mut_ig_live, {render_pkg / ".drift/.drift_ignore": FileActionType.UPDATE_COPY})
+
+        # Pass 4: .drift_ignore deletion -> DELETE_ITEM on .drift/.drift_ignore
+        (pkg_src / DRIFT_IGNORE_FILE_NAME).unlink()
+        ig_del = render_package(self.workspace_config, pkg_src, options=RenderOptions(dry_run=False, silent=True))
+        mut_ig_del = {a.dst_path: a.action_type for a in ig_del.actions if a.action_type != FileActionType.SKIP_IDENTICAL}
+        self.assertEqual(mut_ig_del, {render_pkg / ".drift/.drift_ignore": FileActionType.DELETE_ITEM})
+
+        # Pass 5: prepare_source dynamically updating drift_package.local.toml and drift_hooks/gen.sh
+        prep_script = hooks_src / "prep.sh"
+        local_cfg = pkg_src / PACKAGE_CONFIG_LOCAL_FILE_NAME
+        gen_hook = hooks_src / "gen.sh"
+        prep_script.write_text(
+            f'#!/bin/sh\necho \'[env.override]\nGREET = "from_prep"\' > "{local_cfg.as_posix()}"\n'
+            f'printf "#!/bin/sh\\necho gen\\n" > "{gen_hook.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "pkg_unified"\nenable_render = true\n\n[env.default]\nGREET = "v1"\n\n'
+            '[hooks]\nprepare_source = "drift_hooks/prep.sh"\npost_install = "drift_hooks/h_static.sh"\n',
+            encoding="utf-8",
+        )
+        prep_res = render_package(
+            self.workspace_config,
+            pkg_src,
+            options=RenderOptions(dry_run=False, silent=True, flags=HookExecFlags(no_hooks=False, streaming=False)),
+        )
+        self.assertEqual(prep_res.status, "SUCCESS")
+        prep_by_dst = {a.dst_path: a.action_type for a in prep_res.actions if a.dst_path is not None}
+        self.assertEqual(prep_by_dst[render_pkg / ".drift/render/package/drift_package.local.toml"], FileActionType.CREATE_COPY)
+        self.assertEqual(prep_by_dst[render_pkg / ".drift/hooks/gen.sh"], FileActionType.CREATE_COPY)
+        self.assertEqual(prep_by_dst[render_pkg / ".drift/drift_package.toml"], FileActionType.WRITE_CONFIG)
+        self.assertEqual(prep_by_dst[render_pkg / ".drift" / RENDER_LOCK_FILE_NAME], FileActionType.WRITE_CACHE)
+        self.assertIn("from_prep", (render_pkg / ".drift/hooks/h_tmpl.sh").read_text(encoding="utf-8"))
+
+    def test_render_hooks_newly_configured_hook_bypasses_warm_render_cache_and_updates_lockfile(self) -> None:
+        """Verifies promoting an existing 0644 script in drift_hooks/ into [hooks] bypasses warm RenderCache,
+        plans UPDATE_COPY in dry-run, applies 0755 inside DAG digestion, and converges to SKIP_IDENTICAL on Pass 2.
+        """
+        if sys.platform == "win32":
+            self.skipTest("POSIX file permissions not applicable on Windows")
+
+        from dataclasses import replace
+
+        self.workspace_config.settings = replace(
+            self.workspace_config.settings,
+            ensure_hooks_executable_in_src=False,
+        )
+
+        pkg_dir = self.src_dir / "perm_cache_pkg"
+        hooks_src = pkg_dir / DRIFT_HOOKS_DIR_NAME
+        hooks_src.mkdir(parents=True, exist_ok=True)
+
+        script_src = hooks_src / "promote_me.sh"
+        script_src.write_text("#!/bin/sh\necho promoted\n", encoding="utf-8")
+        script_src.chmod(0o644)
+
+        # Step 1: Script is initially unconfigured -> copied as 0o644 and cached in workspace_config.render_cache
+        (pkg_dir / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "perm_cache_pkg"\n',
+            encoding="utf-8",
+        )
+        cfg_initial = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
+        res_initial = render_hooks(
+            cfg_initial.hooks,
+            self.workspace_config.render_cache,
+            self.workspace_config.settings,
+            silent=True,
+        )
+        dest_hook = self.render_dir / "perm_cache_pkg" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "promote_me.sh"
+        self.assertEqual(res_initial.actions[0].action_type, FileActionType.CREATE_COPY)
+        self.assertFalse(bool(dest_hook.stat().st_mode & 0o111))
+        self.assertTrue(self.workspace_config.render_cache.contains(dest_hook, src_path=script_src))
+
+        # Step 2: Configure promote_me.sh under [hooks] without modifying script_src (same mtime_ns & size, still 0o644)
+        (pkg_dir / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "perm_cache_pkg"\n\n[hooks]\npost_install = "drift_hooks/promote_me.sh"\n',
+            encoding="utf-8",
+        )
+        cfg_promoted = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
+
+        # Dry-run must bypass warm RenderCache and plan UPDATE_COPY without mutating dest_hook on disk
+        res_dry = render_hooks(
+            cfg_promoted.hooks,
+            self.workspace_config.render_cache,
+            self.workspace_config.settings,
+            dry_run=True,
+            silent=True,
+        )
+        self.assertEqual([a.action_type for a in res_dry.actions], [FileActionType.UPDATE_COPY])
+        self.assertFalse(bool(dest_hook.stat().st_mode & 0o111))
+
+        # Live Pass 1 (Cold permission promotion): applies 0o755 inside DAG and updates lockfile hash
+        res_live = render_hooks(
+            cfg_promoted.hooks,
+            self.workspace_config.render_cache,
+            self.workspace_config.settings,
+            dry_run=False,
+            silent=True,
+        )
+        self.assertEqual([a.action_type for a in res_live.actions], [FileActionType.UPDATE_COPY])
+        self.assertTrue(bool(dest_hook.stat().st_mode & 0o111))
+        self.assertFalse(bool(script_src.stat().st_mode & 0o111))
+
+        # Live Pass 2 (Warm idempotent pass, both with warm RenderCache and fresh RenderCache against lockfile):
+        res_warm_mem = render_hooks(
+            cfg_promoted.hooks,
+            self.workspace_config.render_cache,
+            self.workspace_config.settings,
+            dry_run=False,
+            silent=True,
+        )
+        self.assertEqual([a.action_type for a in res_warm_mem.actions], [FileActionType.SKIP_IDENTICAL])
+
+        self.workspace_config.render_cache.clear()
+        res_warm_lock = render_hooks(
+            cfg_promoted.hooks,
+            self.workspace_config.render_cache,
+            self.workspace_config.settings,
+            dry_run=False,
+            silent=True,
+        )
+        self.assertEqual([a.action_type for a in res_warm_lock.actions], [FileActionType.SKIP_IDENTICAL])
+
+    def test_phase1_package_config_collision_cold_and_warm_cache(self) -> None:
+        """Verifies Phase 1 raises RenderCollisionError when static + templated or multi-engine package configs collide."""
+        from drift.core.exceptions import RenderCollisionError
+
+        pkg_dir = self.src_dir / "pkg_cfg_collision"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        static_cfg = pkg_dir / PACKAGE_CONFIG_FILE_NAME
+        envst_cfg = pkg_dir / "drift_package.envst.toml"
+
+        # 1. Pass 1 with static config only -> populates warm RenderCache
+        static_cfg.write_text('[package]\nname = "pkg_cfg_collision"\n', encoding="utf-8")
+        cfg_ok = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
+        self.assertEqual(cfg_ok.name, "pkg_cfg_collision")
+
+        # 2. Adding colliding drift_package.envst.toml fails fast even while static_cfg is warm in RenderCache
+        envst_cfg.write_text('[package]\nname = "pkg_cfg_collision"\n', encoding="utf-8")
+        with self.assertRaises(RenderCollisionError) as cm_warm:
+            load_package_config_from_source_dir(pkg_dir, self.workspace_config)
+        self.assertIn("drift_package.toml", str(cm_warm.exception))
+        self.assertIn("drift_package.envst.toml", str(cm_warm.exception))
+
+        # 3. Cold RenderCache also fails fast with RenderCollisionError
+        self.workspace_config.render_cache.clear()
+        with self.assertRaises(RenderCollisionError):
+            render_package(self.workspace_config, pkg_dir)
+
+        # 4. Multi-engine config templates (drift_package.envst.toml + drift_package.alt.toml) also collide
+        static_cfg.unlink()
+        ws_multi = WorkspaceConfig(
+            drift_root=self.drift_root,
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(name="envst", suffix="envst", render_command=("internal",)),
+                RenderEngineConfig(name="alt", suffix="alt", render_command=("internal",)),
+            ]),
+        )
+        (pkg_dir / "drift_package.alt.toml").write_text('[package]\nname = "pkg_cfg_collision"\n', encoding="utf-8")
+        with self.assertRaises(RenderCollisionError) as cm_multi:
+            load_package_config_from_source_dir(pkg_dir, ws_multi)
+        self.assertIn("drift_package.envst.toml", str(cm_multi.exception))
+        self.assertIn("drift_package.alt.toml", str(cm_multi.exception))
+
+    def test_executable_src_paths_warm_cache_bypass_and_ambient_env_isolation_and_dynamic_config_two_pass(self) -> None:
+        """Verifies executable_src_paths warm-cache bypass, ambient shell noise immunity vs [env.fallback] invalidation, and prepare_source mutating drift_package.local.toml across 2 passes."""
+        import sys
+        from drift.core.file_action import FileActionType
+        from drift.render.render_hooks import render_hooks
+        from drift.utils.env_utils import env_scope
+
+        # 1. executable_src_paths bypasses warm RenderCache when ensure_hooks_executable_in_src=True
+        if sys.platform != "win32":
+            pkg_exec = self.src_dir / "pkg_exec_src"
+            (pkg_exec / "drift_hooks").mkdir(parents=True, exist_ok=True)
+            src_sh = pkg_exec / "drift_hooks" / "helper.sh"
+            src_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            src_sh.chmod(0o644)
+            (pkg_exec / PACKAGE_CONFIG_FILE_NAME).write_text('[package]\nname = "pkg_exec_src"\n', encoding="utf-8")
+
+            # Pass 1 without hook reference -> helper.sh cached in RenderCache at 0o644
+            cfg1 = load_package_config_from_source_dir(pkg_exec, self.workspace_config)
+            render_hooks(cfg1.hooks, self.workspace_config.render_cache, self.workspace_config.settings, silent=True)
+            self.assertFalse(bool(src_sh.stat().st_mode & 0o111))
+
+            # Promote helper.sh into [hooks] while warm in RenderCache -> executable_src_paths forces chmod 0o755!
+            (pkg_exec / PACKAGE_CONFIG_FILE_NAME).write_text(
+                '[package]\nname = "pkg_exec_src"\n[hooks]\npost_install = "drift_hooks/helper.sh"\n',
+                encoding="utf-8",
+            )
+            cfg2 = load_package_config_from_source_dir(pkg_exec, self.workspace_config)
+            render_hooks(cfg2.hooks, self.workspace_config.render_cache, self.workspace_config.settings, silent=True)
+            self.assertTrue(bool(src_sh.stat().st_mode & 0o111))
+
+        # 2. Ambient noise (SHLVL) keeps render UP_TO_DATE while [env.fallback] outer var mutation re-renders template
+        pkg_env = self.src_dir / "pkg_env_noise"
+        pkg_env.mkdir(parents=True, exist_ok=True)
+        (pkg_env / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "pkg_env_noise"\n[env.fallback]\nDECLARED_OUTER = "default_val"\n',
+            encoding="utf-8",
+        )
+        (pkg_env / "out.envst.txt").write_text("val=${DECLARED_OUTER}\n", encoding="utf-8")
+        (pkg_env / "static.txt").write_text("unchanged\n", encoding="utf-8")
+
+        with env_scope({"SHLVL": "1", "UNDECLARED_NOISE": "aaa"}, overwrite=True):
+            r_cold = render_package(self.workspace_config, pkg_env)
+            self.assertEqual(r_cold.status, "SUCCESS")
+
+        self.workspace_config.render_cache.clear()
+        with env_scope({"SHLVL": "99", "UNDECLARED_NOISE": "zzz"}, overwrite=True):
+            r_noise = render_package(self.workspace_config, pkg_env)
+            self.assertEqual(r_noise.status, "UP_TO_DATE")
+
+        self.workspace_config.render_cache.clear()
+        with env_scope({"DECLARED_OUTER": "overridden_by_host"}, overwrite=True):
+            r_re = render_package(self.workspace_config, pkg_env)
+            self.assertEqual(r_re.status, "SUCCESS")
+            self.assertEqual(
+                (self.render_dir / "pkg_env_noise" / "out.txt").read_text(encoding="utf-8"),
+                "val=overridden_by_host\n",
+            )
+            static_actions = [a for a in r_re.actions if a.dst_path.name == "static.txt"]
+            self.assertEqual([a.action_type for a in static_actions], [FileActionType.SKIP_IDENTICAL])
+
+        # 3. prepare_source dynamically generating drift_package.local.toml triggers Phase 1 reload & converges on Pass 2
+        pkg_dyn = self.src_dir / "pkg_dyn_local_cfg"
+        (pkg_dyn / "drift_hooks").mkdir(parents=True, exist_ok=True)
+        local_toml = pkg_dyn / "drift_package.local.toml"
+        prep_py = pkg_dyn / "drift_hooks" / "gen_local.py"
+        prep_py.write_text(
+            f"import pathlib\npathlib.Path({local_toml.as_posix()!r}).write_text('[env.default]\\nDYN_PORT = \"9090\"\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (pkg_dyn / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "pkg_dyn_local_cfg"\n[env.default]\nDYN_PORT = "8080"\n[hooks]\nprepare_source = "drift_hooks/gen_local.py"\n',
+            encoding="utf-8",
+        )
+        (pkg_dyn / "srv.envst.conf").write_text("port=${DYN_PORT}\n", encoding="utf-8")
+
+        res_dyn_1 = render_package(self.workspace_config, pkg_dyn)
+        self.assertEqual(res_dyn_1.status, "SUCCESS")
+        self.assertEqual(
+            (self.render_dir / "pkg_dyn_local_cfg" / "srv.conf").read_text(encoding="utf-8"),
+            "port=9090\n",
+        )
+
+        # Pass 2: prepare_source rewrites identical drift_package.local.toml -> lockfile converges to UP_TO_DATE!
+        res_dyn_2 = render_package(self.workspace_config, pkg_dyn)
+        self.assertEqual(res_dyn_2.status, "UP_TO_DATE")
+
+    def test_templated_base_package_config_yields_to_static_local_override(self) -> None:
+        """Regression test (P0-1): drift_package.envst.toml + drift_package.local.toml preserves base-before-local precedence."""
+        from drift.core.constants import InstallMethod
+
+        pkg_dir = self.src_dir / "pkg_tmpl_local_order"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "drift_package.envst.toml").write_text(
+            '[package]\nname = "pkg_tmpl_local_order"\ninstall_method = "copy"\nsudo = false\n'
+            '[env.default]\nBASE_ONLY = "from_base"\nOVERRIDE_ME = "from_base"\n',
+            encoding="utf-8",
+        )
+        (pkg_dir / "drift_package.local.toml").write_text(
+            '[package]\ninstall_method = "symlink"\nsudo = true\n'
+            '[env.default]\nOVERRIDE_ME = "from_local"\n',
+            encoding="utf-8",
+        )
+        (pkg_dir / "app.envst.conf").write_text("b=${BASE_ONLY}\no=${OVERRIDE_ME}\n", encoding="utf-8")
+
+        # Pass 1 (Cold)
+        cfg1 = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
+        self.assertEqual(cfg1.package.install_method, InstallMethod.SYMLINK)
+        self.assertTrue(cfg1.package.sudo)
+        res1 = render_package(self.workspace_config, pkg_dir)
+        self.assertEqual(res1.status, "SUCCESS")
+        self.assertEqual(
+            (self.render_dir / "pkg_tmpl_local_order" / "app.conf").read_text(encoding="utf-8"),
+            "b=from_base\no=from_local\n",
+        )
+
+        # Pass 2 (Warm idempotent)
+        res2 = render_package(self.workspace_config, pkg_dir)
+        self.assertEqual(res2.status, "UP_TO_DATE")
 
 
 if __name__ == "__main__":

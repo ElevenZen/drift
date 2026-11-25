@@ -24,6 +24,7 @@ from drift.core.constants import (
     set_test_mode,
 )
 from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
+from drift.config.package_config import PackageConfig
 from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
 from drift.render.render_core import render_template, render_template_to_file, RenderError
 from drift.utils.toml_utils import parse_toml
@@ -82,7 +83,7 @@ class TestRenderEngine(unittest.TestCase):
             name="envsubst",
             input_file=Path("dummy.sh"),
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"]
+            render_command=("bash", "-c", "source %i && envsubst < %s")
         )
 
         # Call render_template within effective env scope
@@ -111,7 +112,7 @@ class TestRenderEngine(unittest.TestCase):
             name="bash_env_engine",
             input_file=Path("env.sh"),
             suffix="sh",
-            render_command=["bash", "-c", "source %i && source %s"]
+            render_command=("bash", "-c", "source %i && source %s")
         )
 
         # Call render_template with explicit input file path and drift_root
@@ -128,7 +129,7 @@ class TestRenderEngine(unittest.TestCase):
             name="cat_engine",
             input_file=None,
             suffix="txt",
-            render_command=["cat", "%s"]
+            render_command=("cat", "%s")
         )
         non_existent_path = self.drift_root / "non_existent.txt"
         with self.assertRaises(FileNotFoundError):
@@ -146,7 +147,7 @@ class TestRenderEngine(unittest.TestCase):
             name="env_engine",
             input_file=Path("non_existent_env.sh"),
             suffix="sh",
-            render_command=["bash", "-c", "source %i && cat %s"]
+            render_command=("bash", "-c", "source %i && cat %s")
         )
         # Calling without passing explicit input_file_path will try to resolve relative to 'config' under drift_root
         with self.assertRaises(FileNotFoundError):
@@ -157,15 +158,31 @@ class TestRenderEngine(unittest.TestCase):
             )
 
     def test_render_template_missing_input_raises_render_error_if_unresolved(self) -> None:
+        from drift.core.exceptions import ConfigError
+
         template_path = self.drift_root / "template.txt"
         template_path.write_text("Some template content", encoding="utf-8")
 
+        # Direct construction rejects %i with input_file=None via ConfigError
+        with self.assertRaises(ConfigError):
+            RenderEngineConfig(
+                name="env_engine",
+                input_file=None,
+                suffix="sh",
+                render_command=("bash", "-c", "source %i && cat %s"),
+            )
+
+        # FrozenInstanceError blocks direct mutation; corrupting via object.__setattr__ still hits the runtime RenderError guard
+        from dataclasses import FrozenInstanceError
         engine_config = RenderEngineConfig(
             name="env_engine",
-            input_file=None, # Empty input file
+            input_file=Path("dummy.sh"),
             suffix="sh",
-            render_command=["bash", "-c", "source %i && cat %s"]
+            render_command=("bash", "-c", "source %i && cat %s"),
         )
+        with self.assertRaises(FrozenInstanceError):
+            engine_config.input_file = None  # type: ignore[misc]
+        object.__setattr__(engine_config, "input_file", None)
         with self.assertRaises(RenderError):
             render_template(
                 engine_config=engine_config,
@@ -174,6 +191,8 @@ class TestRenderEngine(unittest.TestCase):
             )
 
     def test_render_template_without_input_placeholder_or_empty_command(self) -> None:
+        from drift.core.exceptions import ConfigError
+
         template_path = self.drift_root / "template.txt"
         template_path.write_text("Some content", encoding="utf-8")
 
@@ -182,7 +201,7 @@ class TestRenderEngine(unittest.TestCase):
             name="no_input_i",
             input_file=None,
             suffix="txt",
-            render_command=["cat", "%s"]
+            render_command=("cat", "%s")
         )
         output = render_template(
             engine_config=engine_config_no_input,
@@ -191,13 +210,26 @@ class TestRenderEngine(unittest.TestCase):
         )
         self.assertEqual(output, "Some content")
 
-        # Empty render_command raises RenderError in render_template
+        # Direct construction with empty render_command raises ConfigError
+        with self.assertRaises(ConfigError):
+            RenderEngineConfig(
+                name="empty_cmd",
+                input_file=None,
+                suffix="txt",
+                render_command=(),
+            )
+
+        # FrozenInstanceError blocks direct mutation; corrupting via object.__setattr__ still hits RenderError in render_template
+        from dataclasses import FrozenInstanceError
         engine_config_empty = RenderEngineConfig(
             name="empty_cmd",
             input_file=None,
             suffix="txt",
-            render_command=[]
+            render_command=("cat", "%s"),
         )
+        with self.assertRaises(FrozenInstanceError):
+            engine_config_empty.render_command = ()  # type: ignore[misc]
+        object.__setattr__(engine_config_empty, "render_command", ())
         with self.assertRaises(RenderError) as ctx:
             render_template(
                 engine_config=engine_config_empty,
@@ -216,7 +248,7 @@ class TestRenderEngine(unittest.TestCase):
             name="failing_engine",
             input_file=Path("unused.sh"),
             suffix="sh",
-            render_command=["false", "%i", "%s"]
+            render_command=("false", "%i", "%s")
         )
         with self.assertRaises(RenderError) as ctx:
             render_template(
@@ -240,7 +272,7 @@ class TestRenderEngine(unittest.TestCase):
             name="env_engine",
             input_file=input_path, # Using absolute path
             suffix="sh",
-            render_command=["bash", "-c", "source %i && source %s"]
+            render_command=("bash", "-c", "source %i && source %s")
         )
         # Should auto-resolve because input_file is absolute/exists
         output = render_template(
@@ -266,7 +298,7 @@ class TestRenderEngine(unittest.TestCase):
             name="env_engine",
             input_file=Path(config_input_file), # Relative path
             suffix="sh",
-            render_command=["bash", "-c", "source %i && source %s"]
+            render_command=("bash", "-c", "source %i && source %s")
         )
         output = render_template(
             engine_config=engine_config,
@@ -287,7 +319,7 @@ class TestRenderEngine(unittest.TestCase):
             name="cat_engine",
             input_file=Path("unused.txt"),
             suffix="txt",
-            render_command=["cat", "%s"]
+            render_command=("cat", "%s")
         )
 
         output_path = self.drift_root / "nested" / "output.txt"
@@ -313,10 +345,10 @@ class TestDependencyResolver(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_find_engine_for_file(self) -> None:
-        registry = RenderEngineRegistry({
-            "envsubst": RenderEngineConfig(name="envsubst", input_file=Path("env.bash"), suffix="envst", render_command=["cmd"]),
-            "mustache": RenderEngineConfig(name="mustache", input_file=Path("mustache.json"), suffix="mustache", render_command=["cmd"])
-        })
+        registry = RenderEngineRegistry([
+            RenderEngineConfig(name="envsubst", input_file=Path("env.bash"), suffix="envst", render_command=("cmd",)),
+            RenderEngineConfig(name="mustache", input_file=Path("mustache.json"), suffix="mustache", render_command=("cmd",)),
+        ])
         # Match by intermediate segment
         engine1 = registry.find_engine_for_file("mustache.envst.json")
         self.assertIsNotNone(engine1)
@@ -331,8 +363,8 @@ class TestDependencyResolver(unittest.TestCase):
         self.assertIsNone(registry.find_engine_for_file("static.json"))
 
     def test_strip_engine_suffix(self) -> None:
-        envst_engine = RenderEngineConfig(name="envsubst", input_file=None, suffix="envst", render_command=[])
-        mustache_engine = RenderEngineConfig(name="mustache", input_file=None, suffix="mustache", render_command=[])
+        envst_engine = RenderEngineConfig(name="envsubst", input_file=None, suffix="envst", render_command=("internal",))
+        mustache_engine = RenderEngineConfig(name="mustache", input_file=None, suffix="mustache", render_command=("internal",))
         
         self.assertEqual(envst_engine.strip_suffix("mustache.envst.json"), "mustache.json")
         self.assertEqual(mustache_engine.strip_suffix("settings.mustache.json"), "settings.json")
@@ -377,9 +409,9 @@ class TestRenderPackage(unittest.TestCase):
             name="envsubst",
             input_file=config_dir / "env.sh",
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"]
+            render_command=("bash", "-c", "source %i && envsubst < %s")
         )
-        workspace_config.render_engine_configs = RenderEngineRegistry({"envsubst": envsubst_engine})
+        workspace_config.render_engine_configs = RenderEngineRegistry([envsubst_engine])
 
         # 3. Create a package src directory
         pkg_dir = drift_root / "src" / "my_pkg"
@@ -427,9 +459,9 @@ class TestRenderPackage(unittest.TestCase):
         drift_root = self.drift_root
         workspace_config = WorkspaceConfig(
             drift_root=drift_root,
-            render_engine_configs=RenderEngineRegistry({
-                "envst": RenderEngineConfig(name="envst", suffix="envst", render_command=["internal"])
-            })
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(name="envst", suffix="envst", render_command=("internal",))
+            ])
         )
 
         pkg_dir = drift_root / "src" / "my_pkg"
@@ -447,6 +479,10 @@ class TestRenderPackage(unittest.TestCase):
 
         with open(pkg_dir / "config.txt.envst", "w", encoding="utf-8") as f:
             f.write("Unrendered $VARIABLE")
+
+        hooks_dir = pkg_dir / DRIFT_HOOKS_DIR_NAME
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        (hooks_dir / "hook.sh.envst").write_text("#!/bin/sh\necho $VARIABLE\n", encoding="utf-8")
 
         # Run render_package
         res = render_package(workspace_config, pkg_dir)
@@ -466,6 +502,11 @@ class TestRenderPackage(unittest.TestCase):
         self.assertTrue((render_pkg_dir / "config.txt.envst").exists())
         self.assertFalse((render_pkg_dir / "config.txt").exists())
         self.assertEqual((render_pkg_dir / "config.txt.envst").read_text(encoding="utf-8"), "Unrendered $VARIABLE")
+
+        # Phase 2 hook template was also NOT compiled when enable_render=False
+        render_hooks_dir = render_pkg_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME
+        self.assertTrue((render_hooks_dir / "hook.sh.envst").is_file())
+        self.assertFalse((render_hooks_dir / "hook.sh").exists())
 
     def test_render_package_with_empty_directories(self) -> None:
         """Verifies that empty directories in source packages are created in render/ without raising IsADirectoryError."""
@@ -536,9 +577,9 @@ class TestRenderPackage(unittest.TestCase):
             name="envsubst",
             input_file=Path("env.sh"),
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"]
+            render_command=("bash", "-c", "source %i && envsubst < %s")
         )
-        workspace_config.render_engine_configs = RenderEngineRegistry({"envsubst": envsubst_engine})
+        workspace_config.render_engine_configs = RenderEngineRegistry([envsubst_engine])
 
         pkg_dir = drift_root / "src" / "my_pkg"
         pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -575,9 +616,9 @@ class TestRenderPackage(unittest.TestCase):
             name="envsubst",
             input_file=config_dir / Path("env.sh"),
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"]
+            render_command=("bash", "-c", "source %i && envsubst < %s")
         )
-        workspace_config.render_engine_configs = RenderEngineRegistry({"envsubst": envsubst_engine})
+        workspace_config.render_engine_configs = RenderEngineRegistry([envsubst_engine])
 
         pkg_dir = drift_root / "src" / "my_pkg"
         pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -586,7 +627,8 @@ class TestRenderPackage(unittest.TestCase):
         with open(pkg_dir / "drift_package.envst.toml", "w", encoding="utf-8") as f:
             f.write("""
             [package]
-            name = "$PKG_NAME"
+            name = "my_pkg"
+            target_directory = "/tmp/$PKG_NAME"
             enable_render = true
             """)
 
@@ -600,7 +642,7 @@ class TestRenderPackage(unittest.TestCase):
         rendered_config_path = render_pkg_dir / ".drift" / PACKAGE_CONFIG_FILE_NAME
         self.assertTrue(rendered_config_path.is_file())
         content = rendered_config_path.read_text(encoding="utf-8")
-        self.assertIn('name = "rendered_pkg_name"', content)
+        self.assertIn("rendered_pkg_name", content)
 
         # There shouldn't be any package.envst.toml in render dir
         self.assertFalse((render_pkg_dir / "package.envst.toml").exists())
@@ -627,20 +669,20 @@ class TestRenderPackage(unittest.TestCase):
             name="envsubst",
             input_file=env_sh,
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"],
+            render_command=("bash", "-c", "source %i && envsubst < %s"),
         )
         mustache_engine = RenderEngineConfig(
             name="mustache",
             input_file=mustache_input_template,
             suffix="mustache",
-            render_command=["bash", "-c", "cat %i %s"],
+            render_command=("bash", "-c", "cat %i %s"),
         )
 
         workspace_config = WorkspaceConfig(drift_root=drift_root)
-        workspace_config.render_engine_configs = RenderEngineRegistry({
-            "envsubst": envsubst_engine,
-            "mustache": mustache_engine,
-        })
+        workspace_config.render_engine_configs = RenderEngineRegistry([
+            envsubst_engine,
+            mustache_engine,
+        ])
 
         # 2. Setup package with a template using mustache
         pkg_dir = drift_root / "src" / "chain_pkg"
@@ -651,7 +693,8 @@ class TestRenderPackage(unittest.TestCase):
         # 3. Render package
         res = render_package(workspace_config, pkg_dir)
         self.assertEqual(res.status, "SUCCESS")
-        self.assertIn("app_config", res.rendered_files)
+        self.assertEqual(res.rendered_files, ["app_config"])
+        self.assertEqual(res.copied_static_files, [])
 
         # 4. Check intermediate engine input was compiled into render/chain_pkg/.drift/render/workspace/
         compiled_input = drift_root / "render" / "chain_pkg" / ".drift" / "render" / "workspace" / "mustache.json"
@@ -854,7 +897,7 @@ class TestRenderPackage(unittest.TestCase):
             name="envsubst",
             input_file=config_dir / "env.sh",
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"]
+            render_command=("bash", "-c", "source %i && envsubst < %s")
         )
         # Mustache engine depends on rendered mustache.json (from mustache.envst.json)
         mustache_engine = RenderEngineConfig(
@@ -864,12 +907,12 @@ class TestRenderPackage(unittest.TestCase):
             # We'll use a simple python command to 'render' mustache-like if mustache is not installed
             # But here we just want to verify the orchestration.
             # Using cat and some markers to simulate mustache.
-            render_command=["bash", "-c", "cat %i %s"]
+            render_command=("bash", "-c", "cat %i %s")
         )
-        workspace_config.render_engine_configs = RenderEngineRegistry({
-            "envsubst": envsubst_engine,
-            "mustache": mustache_engine
-        })
+        workspace_config.render_engine_configs = RenderEngineRegistry([
+            envsubst_engine,
+            mustache_engine
+        ])
 
         # 3. Create a package that uses mustache
         pkg_dir = drift_root / "src" / "my_pkg"
@@ -985,7 +1028,7 @@ class TestRenderPackage(unittest.TestCase):
         self.assertTrue(any("Skipping hidden file" in log_msg for log_msg in log_capture.output))
 
     def test_secrets_env_load_and_unload_helpers(self) -> None:
-        from drift.utils.env_utils import parse_secrets_env, load_env_settings, unload_env_settings
+        from drift.utils.env_utils import parse_env_file, load_env_settings, unload_env_settings
 
         # Setup temporary secrets.env file
         config_dir = self.drift_root / CONFIG_DIR_NAME
@@ -1003,7 +1046,7 @@ class TestRenderPackage(unittest.TestCase):
         os.environ["PRE_EXISTING_SECRET"] = "old_value"
 
         # 1. Parse secrets file
-        secrets = parse_secrets_env(self.drift_root)
+        secrets = parse_env_file(secrets_file)
         self.assertEqual(len(secrets), 2)
         self.assertEqual(secrets["MY_SECRET_VAR"], "secret_value")
         self.assertEqual(secrets["PRE_EXISTING_SECRET"], "new_secret_value")
@@ -1066,14 +1109,14 @@ class TestRenderPackage(unittest.TestCase):
 
         # Load workspace config
         workspace_config = WorkspaceConfig.from_workspace_dir(self.drift_root)
-        workspace_config.render_engine_configs = RenderEngineRegistry({
-            "envsubst": RenderEngineConfig(
+        workspace_config.render_engine_configs = RenderEngineRegistry([
+            RenderEngineConfig(
                 name="envsubst",
                 input_file=config_dir / "envsubst.sh",
                 suffix="envst",
-                render_command=["bash", "-c", "envsubst < %s # %i"]
+                render_command=("bash", "-c", "envsubst < %s # %i")
             )
-        })
+        ])
 
         # Assert environment variable is NOT in current env
         self.assertNotIn("PRIMITIVE_SECRET_VAR", os.environ)
@@ -1089,8 +1132,8 @@ class TestRenderPackage(unittest.TestCase):
         # Assert environment variable is cleaned up from current environment
         self.assertNotIn("PRIMITIVE_SECRET_VAR", os.environ)
 
-    def test_render_pre_source_hook_generates_dynamic_files(self) -> None:
-        """Verifies that pre_source hook executes in src/pkg before rendering and can dynamically generate source templates."""
+    def test_render_prepare_source_hook_generates_dynamic_files(self) -> None:
+        """Verifies that prepare_source hook executes in src/pkg before rendering and can dynamically generate source templates."""
         pkg_dir = self.drift_root / "src" / "pkg_dynamic"
         pkg_dir.mkdir(parents=True, exist_ok=True)
         scripts_dir = pkg_dir / DRIFT_HOOKS_DIR_NAME
@@ -1108,7 +1151,7 @@ class TestRenderPackage(unittest.TestCase):
             "[package]\n"
             "name = \"pkg_dynamic\"\n\n"
             "[hooks]\n"
-            "pre_source = \"drift_hooks/gen_dynamic.sh\"\n",
+            "prepare_source = \"drift_hooks/gen_dynamic.sh\"\n",
             encoding="utf-8"
         )
 
@@ -1128,8 +1171,8 @@ class TestRenderPackage(unittest.TestCase):
         self.assertTrue(dynamic_render.is_file())
         self.assertEqual(dynamic_render.read_text(encoding="utf-8").strip(), "DYNAMIC_OUTPUT=123")
 
-    def test_render_pre_source_hook_failure_aborts_render(self) -> None:
-        """Verifies that an error in pre_source hook is not suppressed and aborts rendering."""
+    def test_render_prepare_source_hook_failure_aborts_render(self) -> None:
+        """Verifies that an error in prepare_source hook is not suppressed and aborts rendering."""
         pkg_dir = self.drift_root / "src" / "pkg_failing_hook"
         pkg_dir.mkdir(parents=True, exist_ok=True)
         scripts_dir = pkg_dir / DRIFT_HOOKS_DIR_NAME
@@ -1149,7 +1192,7 @@ class TestRenderPackage(unittest.TestCase):
             "[package]\n"
             "name = \"pkg_failing_hook\"\n\n"
             "[hooks]\n"
-            "pre_source = \"drift_hooks/failing.sh\"\n",
+            "prepare_source = \"drift_hooks/failing.sh\"\n",
             encoding="utf-8"
         )
 
@@ -1174,14 +1217,14 @@ class TestRenderPackage(unittest.TestCase):
 
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
-            render_engine_configs=RenderEngineRegistry({
-                "envsubst": RenderEngineConfig(
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(
                     name="envsubst",
                     input_file=config_dir / "envsubst.bash",
                     suffix="envst",
-                    render_command=["bash", "-c", "source %i && envsubst < %s"]
+                    render_command=("bash", "-c", "source %i && envsubst < %s")
                 )
-            })
+            ])
         )
 
         pkg_dir = self.drift_root / "src" / "pkg_env_test"
@@ -1226,13 +1269,13 @@ class TestRenderPackage(unittest.TestCase):
             packages_enable={"pkg_good": True, "pkg_broken": True},
             packages_enable_default=False
         )
-        disabled_engine = RenderEngineConfig(
+        failing_engine = RenderEngineConfig(
             name="jinja2",
-            input_file=None, # disabled!
+            input_file=None,
             suffix="jinja2",
-            render_command=["jinja2", "%i", "%s"]
+            render_command=("false", "%s")
         )
-        workspace_config.render_engine_configs = RenderEngineRegistry({"jinja2": disabled_engine})
+        workspace_config.render_engine_configs = RenderEngineRegistry([failing_engine])
 
         # Setup pkg_good
         pkg_good_dir = self.drift_root / "src" / "pkg_good"
@@ -1258,17 +1301,15 @@ class TestRenderPackage(unittest.TestCase):
         self.assertTrue(rendered_good_file.exists())
         self.assertEqual(rendered_good_file.read_text(encoding="utf-8"), "hello world")
 
-    def test_pre_source_hook_static_in_src_copied_and_executed_with_src_cwd(self) -> None:
-        """Verifies that a static pre_source hook located inside src/ is copied into render/ before executing with cwd=src/."""
-        from drift.hooks.lifecycle_hooks import trigger_pre_source_hook
-
+    def test_prepare_source_hook_static_in_src_copied_and_executed_with_src_cwd(self) -> None:
+        """Verifies that a static prepare_source hook located inside src/ is copied into render/ before executing with cwd=src/."""
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
             packages_enable={"pkg_static_hook": True},
             packages_enable_default=False
         )
 
-        # Setup pkg_static_hook with a static pre_source hook
+        # Setup pkg_static_hook with a static prepare_source hook
         pkg_src_dir = self.drift_root / "src" / "pkg_static_hook"
         pkg_src_dir.mkdir(parents=True, exist_ok=True)
         scripts_dir = pkg_src_dir / DRIFT_HOOKS_DIR_NAME
@@ -1280,34 +1321,33 @@ class TestRenderPackage(unittest.TestCase):
         install_method = "copy"
 
         [hooks]
-        pre_source = "drift_hooks/generate_static.sh"
+        prepare_source = "drift_hooks/generate_static.sh"
         """, encoding="utf-8")
 
         hook_script = scripts_dir / "generate_static.sh"
         hook_script.write_text("""#!/bin/sh
-echo "STATIC_PRE_SOURCE_RAN" > generated_static_file.txt
+echo "STATIC_PREPARE_SOURCE_RAN" > generated_static_file.txt
 """, encoding="utf-8")
 
-        # Trigger pre_source hook
-        trigger_pre_source_hook(
+        # Trigger prepare_source hook via PackageHooks
+        pkg_config = PackageConfig.from_source_dir(
+            pkg_src_dir,
             workspace_config=workspace_config,
-            package_name="pkg_static_hook",
         )
+        pkg_config.hooks.trigger_prepare_source()
 
         # 1. Copied script should exist in render/pkg_static_hook/.drift/hooks/generate_static.sh
         copied_hook = self.drift_root / "render" / "pkg_static_hook" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "generate_static.sh"
         self.assertTrue(copied_hook.is_file())
-        self.assertIn("STATIC_PRE_SOURCE_RAN", copied_hook.read_text(encoding="utf-8"))
+        self.assertIn("STATIC_PREPARE_SOURCE_RAN", copied_hook.read_text(encoding="utf-8"))
 
         # 2. Output file from script execution should exist in render/pkg_static_hook/.drift/hooks (proving cwd was hook_path.parent)
         created_file = copied_hook.parent / "generated_static_file.txt"
         self.assertTrue(created_file.is_file())
-        self.assertEqual(created_file.read_text(encoding="utf-8").strip(), "STATIC_PRE_SOURCE_RAN")
+        self.assertEqual(created_file.read_text(encoding="utf-8").strip(), "STATIC_PREPARE_SOURCE_RAN")
 
-    def test_pre_source_hook_rendered_in_render_dir_and_executed_with_src_cwd(self) -> None:
-        """Verifies that a pre_source hook located inside src/ is rendered into render/ before executing with cwd=hook_path.parent."""
-        from drift.hooks.lifecycle_hooks import trigger_pre_source_hook
-
+    def test_prepare_source_hook_rendered_in_render_dir_and_executed_with_src_cwd(self) -> None:
+        """Verifies that a prepare_source hook located inside src/ is rendered into render/ before executing with cwd=hook_path.parent."""
         # Setup workspace config with envsubst engine
         config_dir = self.drift_root / "config"
         config_dir.mkdir(parents=True, exist_ok=True)
@@ -1317,7 +1357,7 @@ echo "STATIC_PRE_SOURCE_RAN" > generated_static_file.txt
             name="envsubst",
             input_file=config_dir / "env.sh",
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"]
+            render_command=("bash", "-c", "source %i && envsubst < %s")
         )
 
         workspace_config = WorkspaceConfig(
@@ -1325,9 +1365,9 @@ echo "STATIC_PRE_SOURCE_RAN" > generated_static_file.txt
             packages_enable={"pkg_hook": True},
             packages_enable_default=False
         )
-        workspace_config.render_engine_configs = RenderEngineRegistry({"envsubst": envsubst_engine})
+        workspace_config.render_engine_configs = RenderEngineRegistry([envsubst_engine])
 
-        # Setup pkg_hook with a templated pre_source hook
+        # Setup pkg_hook with a templated prepare_source hook
         pkg_src_dir = self.drift_root / "src" / "pkg_hook"
         pkg_src_dir.mkdir(parents=True, exist_ok=True)
         scripts_dir = pkg_src_dir / DRIFT_HOOKS_DIR_NAME
@@ -1339,7 +1379,7 @@ echo "STATIC_PRE_SOURCE_RAN" > generated_static_file.txt
         install_method = "copy"
 
         [hooks]
-        pre_source = "drift_hooks/generate.sh"
+        prepare_source = "drift_hooks/generate.sh"
         """, encoding="utf-8")
 
         hook_script = scripts_dir / "generate.envst.sh"
@@ -1347,11 +1387,12 @@ echo "STATIC_PRE_SOURCE_RAN" > generated_static_file.txt
 echo "CREATED_BY_${drift_package_name}" > generated_file.txt
 """, encoding="utf-8")
 
-        # Trigger pre_source hook
-        trigger_pre_source_hook(
+        # Trigger prepare_source hook via PackageHooks
+        pkg_config = PackageConfig.from_source_dir(
+            pkg_src_dir,
             workspace_config=workspace_config,
-            package_name="pkg_hook",
         )
+        pkg_config.hooks.trigger_prepare_source()
 
         # 1. Rendered script should exist in render/pkg_hook/.drift/hooks/generate.sh
         rendered_hook = self.drift_root / "render" / "pkg_hook" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "generate.sh"
@@ -1401,7 +1442,7 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
             name="envsubst",
             input_file=Path("envsubst.bash"),
             suffix="envst",
-            render_command=["bash", "-c", "source %i && nonexistent_envsubst_binary_xyz < %s"]
+            render_command=("bash", "-c", "source %i && nonexistent_envsubst_binary_xyz < %s")
         )
 
         with patch.dict(os.environ, {"FALLBACK_VAR": "internal_rendered"}):
@@ -1425,7 +1466,7 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         engine_config = RenderEngineConfig(
             name="var",
             suffix="var",
-            render_command=["internal"]
+            render_command=("internal",)
         )
         self.assertTrue(engine_config.is_internal)
 
@@ -1452,7 +1493,7 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         engine_config = RenderEngineConfig(
             name="var",
             suffix="envst",
-            render_command=["internal"]
+            render_command=("internal",)
         )
 
         with patch.dict(os.environ, {"GREETING": "hello world"}):
@@ -1467,10 +1508,10 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         self.assertEqual(rendered_script.stat().st_mode & 0o777, template_script.stat().st_mode & 0o777)
         self.assertTrue(bool(rendered_script.stat().st_mode & 0o111))
 
-    def test_no_hooks_bypasses_pre_source_and_post_render_hooks(self) -> None:
-        """Verifies that no_hooks=True completely bypasses pre_source and post_render hook execution."""
-        from drift.hooks.lifecycle_hooks import trigger_pre_source_hook
+    def test_no_hooks_bypasses_prepare_source_and_post_render_hooks(self) -> None:
+        """Verifies that no_hooks=True completely bypasses prepare_source and post_render hook execution."""
         from drift.render.render_package import render_package, RenderOptions
+        from drift.hooks.lifecycle_hooks import HookExecFlags
 
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
@@ -1489,7 +1530,7 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         install_method = "copy"
 
         [hooks]
-        pre_source = "drift_hooks/fail_pre.sh"
+        prepare_source = "drift_hooks/fail_pre.sh"
         post_render = "drift_hooks/fail_post.sh"
         """, encoding="utf-8")
 
@@ -1499,13 +1540,15 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         (scripts_dir / "fail_pre.sh").chmod(0o755)
         (scripts_dir / "fail_post.sh").chmod(0o755)
 
-        # 1. Direct hook functions with no_hooks=True should return without error
-        from drift.hooks.lifecycle_hooks import HookExecFlags
-        trigger_pre_source_hook(
+        # 1. Direct hook functions with no_hooks=True should return SKIPPED without error
+        pkg_config = PackageConfig.from_source_dir(
+            pkg_src_dir,
             workspace_config=workspace_config,
-            package_name="pkg_hooks_bypass",
-            flags=HookExecFlags(no_hooks=True)
         )
+        hook_res = pkg_config.hooks.trigger_prepare_source(
+            flags=HookExecFlags(no_hooks=True),
+        )
+        self.assertEqual(hook_res.status, "SKIPPED")
 
         # 2. Rendering package with no_hooks=True should succeed without executing failing hooks
         result = render_package(workspace_config, pkg_src_dir, options=RenderOptions(flags=HookExecFlags(no_hooks=True)))
@@ -1585,13 +1628,13 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
             drift_root=self.drift_root,
             packages_enable={"pkg_bad_ignore": True},
             packages_enable_default=False,
-            render_engine_configs=RenderEngineRegistry({
-                "envsubst": RenderEngineConfig(
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(
                     name="envsubst",
                     suffix="envst",
-                    render_command=[INTERNAL_RENDER_COMMAND],
+                    render_command=(INTERNAL_RENDER_COMMAND,),
                 )
-            })
+            ])
         )
 
         pkg_src_dir = self.drift_root / "src" / "pkg_bad_ignore"
@@ -1621,14 +1664,14 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
 
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
-            render_engine_configs=RenderEngineRegistry({
-                "envsubst": RenderEngineConfig(
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(
                     name="envsubst",
                     input_file=Path("env.sh"),
                     suffix="envst",
-                    render_command=[INTERNAL_RENDER_COMMAND]
+                    render_command=(INTERNAL_RENDER_COMMAND,)
                 )
-            })
+            ])
         )
 
         pkg_src_dir = self.drift_root / "src" / "my_templated_pkg"
@@ -1675,20 +1718,20 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
 
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
-            render_engine_configs=RenderEngineRegistry({
-                "envsubst": RenderEngineConfig(
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(
                     name="envsubst",
                     input_file=Path("env.sh"),
                     suffix="envst",
-                    render_command=[INTERNAL_RENDER_COMMAND],
+                    render_command=(INTERNAL_RENDER_COMMAND,),
                 ),
-                "mustache": RenderEngineConfig(
+                RenderEngineConfig(
                     name="mustache",
                     input_file=Path("mustache_in.json"),
                     suffix="mustache",
-                    render_command=[INTERNAL_RENDER_COMMAND],
+                    render_command=(INTERNAL_RENDER_COMMAND,),
                 ),
-            }),
+            ]),
         )
 
         pkg_src_dir = self.drift_root / "src" / "collision_pkg"
@@ -1718,14 +1761,14 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
 
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
-            render_engine_configs=RenderEngineRegistry({
-                "envsubst": RenderEngineConfig(
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(
                     name="envsubst",
                     input_file=Path("env.sh"),
                     suffix="envst",
-                    render_command=[INTERNAL_RENDER_COMMAND],
+                    render_command=(INTERNAL_RENDER_COMMAND,),
                 )
-            }),
+            ]),
         )
 
         pkg_src_dir = self.drift_root / "src" / "static_template_collision"
@@ -1754,14 +1797,14 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
 
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
-            render_engine_configs=RenderEngineRegistry({
-                "envsubst": RenderEngineConfig(
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(
                     name="envsubst",
                     input_file=Path("env.sh"),
                     suffix="envst",
-                    render_command=[INTERNAL_RENDER_COMMAND],
+                    render_command=(INTERNAL_RENDER_COMMAND,),
                 )
-            }),
+            ]),
         )
 
         pkg_src_dir = self.drift_root / "src" / "hook_collision_pkg"
@@ -1795,14 +1838,14 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
             packages_enable={"collision_pkg": True},
-            render_engine_configs=RenderEngineRegistry({
-                "envsubst": RenderEngineConfig(
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(
                     name="envsubst",
                     input_file=Path("env.sh"),
                     suffix="envst",
-                    render_command=[INTERNAL_RENDER_COMMAND],
+                    render_command=(INTERNAL_RENDER_COMMAND,),
                 )
-            }),
+            ]),
         )
 
         pkg_src_dir = self.drift_root / "src" / "collision_pkg"
@@ -1878,7 +1921,7 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         name = "pkg_failing_hook_dry"
 
         [hooks]
-        pre_source = "drift_hooks/failing.sh"
+        prepare_source = "drift_hooks/failing.sh"
         """, encoding="utf-8")
 
         failing_script = hooks_dir / "failing.sh"
@@ -1903,13 +1946,13 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         name = "pkg_dry_hooks"
 
         [hooks]
-        pre_source = "drift_hooks/pre_source.sh"
+        prepare_source = "drift_hooks/prepare_source.sh"
         post_render = "drift_hooks/post_render.sh"
         """, encoding="utf-8")
 
-        (hooks_dir / "pre_source.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (hooks_dir / "prepare_source.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         (hooks_dir / "post_render.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        (hooks_dir / "pre_source.sh").chmod(0o755)
+        (hooks_dir / "prepare_source.sh").chmod(0o755)
         (hooks_dir / "post_render.sh").chmod(0o755)
 
         workspace_config = WorkspaceConfig(drift_root=self.drift_root)
@@ -1919,8 +1962,8 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         render_hooks_dir = self.drift_root / "render" / "pkg_dry_hooks" / DRIFT_INTERNAL_DIR_NAME / "hooks"
         self.assertFalse(render_hooks_dir.exists())
 
-    def test_render_package_pure_dry_run_skips_pre_source_with_notice(self) -> None:
-        """Verifies that pure dry-run skips pre_source hook and logs notice regarding --with-hooks."""
+    def test_render_package_pure_dry_run_skips_prepare_source_with_notice(self) -> None:
+        """Verifies that pure dry-run skips prepare_source hook and logs notice regarding --with-hooks."""
         from drift.render.render_package import render_package, RenderOptions
         from drift.core.constants import set_test_mode
 
@@ -1934,12 +1977,12 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         name = "pkg_dry_notice"
 
         [hooks]
-        pre_source = "drift_hooks/pre_source.sh"
+        prepare_source = "drift_hooks/prepare_source.sh"
         """, encoding="utf-8")
 
         dynamic_src = pkg_src / "generated.txt"
-        (hooks_dir / "pre_source.sh").write_text(f"#!/bin/sh\necho 'hello' > '{dynamic_src}'\n", encoding="utf-8")
-        (hooks_dir / "pre_source.sh").chmod(0o755)
+        (hooks_dir / "prepare_source.sh").write_text(f"#!/bin/sh\necho 'hello' > '{dynamic_src}'\n", encoding="utf-8")
+        (hooks_dir / "prepare_source.sh").chmod(0o755)
 
         workspace_config = WorkspaceConfig(drift_root=self.drift_root)
         set_test_mode(True, enable_logging=True)
@@ -1982,8 +2025,8 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         self.assertIn("Probe hook failed", res.skip_reason or "")
         self.assertFalse((self.drift_root / "render" / "pkg_dry_failing_probe").exists())
 
-    def test_render_package_dry_run_with_hooks_executes_pre_source_and_plans_payload(self) -> None:
-        """Verifies that dry-run with hooks executes pre_source to generate dynamic files into plan."""
+    def test_render_package_dry_run_with_hooks_executes_prepare_source_and_plans_payload(self) -> None:
+        """Verifies that dry-run with hooks executes prepare_source to generate dynamic files into plan."""
         from drift.render.render_package import render_package, RenderOptions
         from drift.hooks.lifecycle_hooks import HookExecFlags
         from drift.core.file_action import FileActionType
@@ -2000,21 +2043,21 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         name = "pkg_dry_dynamic"
 
         [hooks]
-        pre_source = "drift_hooks/pre_source.sh"
+        prepare_source = "drift_hooks/prepare_source.sh"
         """, encoding="utf-8")
 
         dynamic_src = pkg_src / "dynamic_template.envst.json"
-        (hooks_dir / "pre_source.sh").write_text(
+        (hooks_dir / "prepare_source.sh").write_text(
             f"#!/bin/sh\necho '{{\"dynamic\": true}}' > '{dynamic_src}'\n",
             encoding="utf-8",
         )
-        (hooks_dir / "pre_source.sh").chmod(0o755)
+        (hooks_dir / "prepare_source.sh").chmod(0o755)
 
         workspace_config = WorkspaceConfig(
             drift_root=self.drift_root,
-            render_engine_configs=RenderEngineRegistry({
-                "envst": RenderEngineConfig(name="envst", suffix="envst", render_command=[INTERNAL_RENDER_COMMAND])
-            })
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(name="envst", suffix="envst", render_command=(INTERNAL_RENDER_COMMAND,))
+            ])
         )
         flags = HookExecFlags(dry_run=True, no_hooks=False, streaming=False)
         res = render_package(workspace_config, pkg_src, options=RenderOptions(dry_run=True, flags=flags))
@@ -2024,6 +2067,73 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         self.assertIn(FileActionType.RENDER_ITEM, action_types)
         # Ensure render/ directory was not created or modified
         self.assertFalse((self.drift_root / "render" / "pkg_dry_dynamic").exists())
+
+    def test_render_hooks_two_pass_idempotency_lifecycle_and_custom(self) -> None:
+        """Verifies two-pass (cold/warm) idempotency for render_hooks across static, templated, and [hooks.custom] internal hooks."""
+        from drift.render.render_hooks import render_hooks
+        from drift.core.file_action import FileActionType
+        from drift.core.constants import INTERNAL_RENDER_COMMAND
+
+        pkg_src = self.drift_root / "src" / "pkg_custom_render"
+        pkg_src.mkdir(parents=True, exist_ok=True)
+        hooks_dir = pkg_src / DRIFT_HOOKS_DIR_NAME
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+
+        (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text("""
+        [package]
+        name = "pkg_custom_render"
+
+        [hooks]
+        post_install = ["drift_hooks/static_hook.sh --flag", "echo done"]
+
+        [hooks.custom]
+        reload = "drift_hooks/custom_reload.sh --env prod"
+        """, encoding="utf-8")
+
+        (hooks_dir / "static_hook.sh").write_text("#!/bin/sh\necho static\n", encoding="utf-8")
+        (hooks_dir / "custom_reload.envst.sh").write_text(
+            "#!/bin/sh\necho reload_${drift_package_name}\n",
+            encoding="utf-8",
+        )
+
+        workspace_config = WorkspaceConfig(
+            drift_root=self.drift_root,
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(name="envst", suffix="envst", render_command=(INTERNAL_RENDER_COMMAND,))
+            ]),
+        )
+        pkg_config = PackageConfig.from_source_dir(
+            pkg_src,
+            workspace_config=workspace_config,
+        )
+
+        # Pass 1 (Cold): renders both static_hook.sh and custom_reload.sh into render/pkg_custom_render/.drift/hooks/
+        res_cold = render_hooks(
+            hooks=pkg_config.hooks,
+            render_cache=workspace_config.render_cache,
+            settings=workspace_config.settings,
+        )
+        action_types_cold = [a.action_type for a in res_cold.actions]
+        self.assertIn(FileActionType.CREATE_COPY, action_types_cold)
+        self.assertIn(FileActionType.RENDER_ITEM, action_types_cold)
+
+        rendered_hooks_dir = (
+            self.drift_root / "render" / "pkg_custom_render" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME
+        )
+        self.assertTrue((rendered_hooks_dir / "static_hook.sh").is_file())
+        self.assertTrue((rendered_hooks_dir / "custom_reload.sh").is_file())
+        self.assertIn(
+            "reload_pkg_custom_render",
+            (rendered_hooks_dir / "custom_reload.sh").read_text(encoding="utf-8"),
+        )
+
+        # Pass 2 (Warm): immediate re-execution plans SKIP_IDENTICAL for all internal hooks
+        res_warm = render_hooks(
+            hooks=pkg_config.hooks,
+            render_cache=workspace_config.render_cache,
+            settings=workspace_config.settings,
+        )
+        self.assertTrue(all(a.action_type == FileActionType.SKIP_IDENTICAL for a in res_warm.actions))
 
 
 if __name__ == "__main__":
