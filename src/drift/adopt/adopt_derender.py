@@ -247,12 +247,12 @@ def split_rh_deletes_at_tr_boundaries(
     """
     tr_uniq_starts = tuple(dict.fromkeys(u.r_start for u in tr_units))
     rh_deletes = filter(lambda e: e.unit_type == DiffUnitType.DELETE, rh_units)
-    enclosed_cut_points = set(chain.from_iterable(map(
+    enclosed_cut_points: Set[int] = set(chain.from_iterable(map(
             lambda e: _get_interior_cut_points(e.r_start, e.r_end, tr_uniq_starts),
             rh_deletes,
     )))
     # Case 2.5b has to be tagged before splitting RH_DELETE units
-    updated_tr = tuple(map(
+    updated_tr: Tuple[DiffUnit, ...] = tuple(map(
             lambda u: choose(
                 u.unit_type == DiffUnitType.DELETE and u.r_start in enclosed_cut_points,
                 replace(u, is_conflict=True),
@@ -260,7 +260,7 @@ def split_rh_deletes_at_tr_boundaries(
             ),
             tr_units,
     ))
-    split_rh = tuple(chain.from_iterable(map(
+    split_rh: Tuple[DiffUnit, ...] = tuple(chain.from_iterable(map(
             lambda e: _split_single_rh_delete(e, tr_uniq_starts),
             rh_units
     )))
@@ -363,11 +363,11 @@ def _eval_rh_edit_or_delete_conflicts(
     d1, d2 = rh_unit.r_start, rh_unit.r_end
     overlap_idx_range = range(bisect_right(tr_r_ends, d1), bisect_left(tr_r_starts, d2))
     interior_idx_range = range(bisect_right(tr_r_starts, d1), bisect_left(tr_r_ends, d2))
-    overlapping_pos_tr = tuple(filter(
+    overlapping_pos_tr: Tuple[DiffUnit, ...] = tuple(filter(
         lambda u: u.unit_type != DiffUnitType.DELETE,
         map(lambda i: tr_units[i], overlap_idx_range),
     ))
-    enclosed_tr_dels = tuple(filter(
+    enclosed_tr_dels: Tuple[DiffUnit, ...] = tuple(filter(
         lambda u: u.unit_type == DiffUnitType.DELETE,
         map(lambda i: tr_units[i], interior_idx_range),
     ))
@@ -471,8 +471,8 @@ def _classify_orthogonal_units(
     init_tr = {idx for idx, u in enumerate(tr_units) if u.is_conflict}
     init_rh = {idx for idx, e in enumerate(rh_units) if e.is_conflict}
     conflict_tuples = [*per_rh_sets, (init_tr, init_rh)]
-    conflict_tr_indices = set(chain.from_iterable(map(lambda pair: pair[0], conflict_tuples)))
-    conflict_rh_indices = set(chain.from_iterable(map(lambda pair: pair[1], conflict_tuples)))
+    conflict_tr_indices: Set[int] = set(chain.from_iterable(map(lambda pair: pair[0], conflict_tuples)))
+    conflict_rh_indices: Set[int] = set(chain.from_iterable(map(lambda pair: pair[1], conflict_tuples)))
     return (
         tuple(starmap(
             lambda tr_idx, u: choose(tr_idx in conflict_tr_indices, replace(u, is_conflict=True), u),
@@ -568,7 +568,7 @@ def _merge_positive_conflict_r_ranges(
     a synchronized `(T, R, H)` boundary at `prev_e` and remain split as independent, finer-grained
     conflict blocks.
     """
-    raw_ranges = sorted(map(
+    raw_ranges: List[Tuple[int, int]] = sorted(map(
         lambda u: (u.r_start, u.r_end),
         filter(lambda u: u.is_conflict, chain(tr_pos, rh_pos)),
     ))
@@ -645,7 +645,7 @@ def _build_zero_conflict_spans(
             and bisect_right(pos_conf_ends, z.r_start) == bisect_left(pos_conf_starts, z.r_start)
         )
 
-    conflict_zero_r_points = sorted(set(map(
+    conflict_zero_r_points: List[int] = sorted(set(map(
         lambda z: z.r_start,
         filter(_is_uncovered_zero_conflict, chain(tr_zero, rh_zero)),
     )))
@@ -757,14 +757,14 @@ def _build_clean_edit_spans(
     def is_disjoint_from_all_conflicts(e: DiffUnit) -> bool:
         return bisect_right(pos_conf_ends, e.r_start) == bisect_left(pos_conf_starts, e.r_end)
 
-    candidate_pos_rh = tuple(filter(
+    candidate_pos_rh: Tuple[DiffUnit, ...] = tuple(filter(
         lambda e: (
             (e.unit_type != DiffUnitType.EQUAL or e.dst_end == len(h_tokens))
             and is_disjoint_from_all_conflicts(e)
         ),
         rh_pos,
     ))
-    pos_t_ranges = tuple(map(
+    pos_t_ranges: Tuple[Tuple[int, int], ...] = tuple(map(
         lambda tr_sub: (tr_sub[0].src_start, tr_sub[-1].src_end),
         map(
             lambda e: tr_pos[bisect_right(tr_pos_ends, e.r_start) : bisect_left(tr_pos_starts, e.r_end)],
@@ -811,7 +811,7 @@ def _build_clean_edit_spans(
     # so all non-conflicting tr_zeros are handled above.
     # rh_zero are only RH_INSERT, so we can just find the corresponding T point for each R point.
     rh_zero_pts = [e.r_start for e in rh_zero]
-    clean_zero_r_points = sorted(set(map(
+    clean_zero_r_points: List[int] = sorted(set(map(
         lambda e: e.r_start,
         filter(lambda e: not e.is_conflict, rh_zero),
     )))
@@ -823,7 +823,7 @@ def _build_clean_edit_spans(
         lambda pt: _resolve_t_point_at_r(pt, tr_pos, tr_pos_starts),
         clean_zero_r_points,
     )
-    zero_clean_spans = tuple(starmap(
+    zero_clean_spans: Tuple[_DerenderSpan, ...] = tuple(starmap(
         lambda pt, rh_z_sub, t_pt: _DerenderSpan(
             t_start=t_pt,
             t_end=t_pt,

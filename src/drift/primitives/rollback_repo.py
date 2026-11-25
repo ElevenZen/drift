@@ -253,7 +253,7 @@ def rollback_reinstall_committed_package(
         flags,
         fallback=HookExecFlags(raise_on_error=False),
     )
-    install_res = run_primitive_5_install(
+    run_primitive_5_install(
         workspace_config=workspace_config,
         target_pkgs=[pkg],
         options=InstallOptions(
@@ -267,8 +267,6 @@ def rollback_reinstall_committed_package(
         ),
     )
     clear_package_wal(pkg_backup_root, sudo=sudo)
-    if install_res.status != "SUCCESS":
-        raise RuntimeError(install_res.error_message or f"Rollback reinstallation failed for package '{pkg}'.")
 
 
 def rollback_uninstalled_first_time_package(
@@ -303,7 +301,7 @@ def run_primitive_8_rollback_recovery(
 
     Args:
         workspace_config: The workspace configuration instance.
-        package_names: Specific package name(s) to rollback, or None for all target packages.
+        package_names: Specific package name(s) to rollback, or empty sequence for all eligible packages.
         force: If True, bypasses the failed midway conflict state safeguard ('staging', 'staged', or 'installing'),
             allowing a hard reset of packages to their last committed clean Git HEAD state even if they
             are currently in 'installed' state.

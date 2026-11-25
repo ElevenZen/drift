@@ -1,5 +1,6 @@
-import unittest
 import json
+import sys
+import unittest
 from pathlib import Path
 
 from drift.utils.path_utils import rebase_path
@@ -11,6 +12,8 @@ from drift.core.file_action import (
     rebase_file_action,
     is_mutating_action,
     filter_display_actions,
+    format_action_line,
+    format_action_summary,
 )
 from drift.models import (
     PackageRenderResult,
@@ -84,8 +87,11 @@ class TestPathRebasing(unittest.TestCase):
 
 
 class TestPackageDeployPreview(unittest.TestCase):
+    def setUp(self) -> None:
+        self.drift_root = Path("/workspace").resolve()
+
     def test_empty_preview(self) -> None:
-        preview = PackageDeployPreview(package_name="nvim")
+        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root)
         self.assertEqual(preview.package_name, "nvim")
         self.assertFalse(preview.has_changes)
         self.assertIsNone(preview.error)
@@ -95,6 +101,7 @@ class TestPackageDeployPreview(unittest.TestCase):
     def test_has_changes_with_render_actions(self) -> None:
         render_res = PackageRenderResult(
             package="nvim",
+            drift_root=self.drift_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.RENDER_ITEM,
@@ -103,12 +110,13 @@ class TestPackageDeployPreview(unittest.TestCase):
                 )
             ],
         )
-        preview = PackageDeployPreview(package_name="nvim", render_plan=render_res)
+        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root, render_plan=render_res)
         self.assertTrue(preview.has_changes)
 
     def test_has_changes_with_stage_actions(self) -> None:
         stage_plan = PackageStagePlan(
             package="nvim",
+            drift_root=self.drift_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.CREATE_COPY,
@@ -117,12 +125,13 @@ class TestPackageDeployPreview(unittest.TestCase):
                 )
             ],
         )
-        preview = PackageDeployPreview(package_name="nvim", stage_plan=stage_plan)
+        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root, stage_plan=stage_plan)
         self.assertTrue(preview.has_changes)
 
     def test_has_changes_with_install_actions(self) -> None:
         install_plan = PackageInstallPlan(
             package="nvim",
+            drift_root=self.drift_root,
             target_directory="/host/target",
             actions=[
                 NormalFileAction(
@@ -132,12 +141,13 @@ class TestPackageDeployPreview(unittest.TestCase):
                 )
             ],
         )
-        preview = PackageDeployPreview(package_name="nvim", install_plan=install_plan)
+        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root, install_plan=install_plan)
         self.assertTrue(preview.has_changes)
 
     def test_has_no_changes_when_only_skip_identical(self) -> None:
         render_res = PackageRenderResult(
             package="nvim",
+            drift_root=self.drift_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.SKIP_IDENTICAL,
@@ -154,6 +164,7 @@ class TestPackageDeployPreview(unittest.TestCase):
 
         stage_plan = PackageStagePlan(
             package="nvim",
+            drift_root=self.drift_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.SKIP_IDENTICAL,
@@ -172,6 +183,7 @@ class TestPackageDeployPreview(unittest.TestCase):
 
         stage_plan_with_mutation = PackageStagePlan(
             package="nvim",
+            drift_root=self.drift_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.CREATE_COPY,
@@ -185,6 +197,7 @@ class TestPackageDeployPreview(unittest.TestCase):
 
         install_plan = PackageInstallPlan(
             package="nvim",
+            drift_root=self.drift_root,
             target_directory="/host/target",
             can_skip=True,
             actions=[
@@ -199,6 +212,7 @@ class TestPackageDeployPreview(unittest.TestCase):
 
         reverse_sync_plan = PackageReverseSyncPlan(
             package="nvim",
+            drift_root=self.drift_root,
             target_directory="/host/target",
             actions=[
                 NormalFileAction(
@@ -217,6 +231,7 @@ class TestPackageDeployPreview(unittest.TestCase):
 
         uninstall_plan = PackageUninstallPlan(
             package="nvim",
+            drift_root=self.drift_root,
             target_directory="/host/target",
             actions=[
                 NormalFileAction(
@@ -230,6 +245,7 @@ class TestPackageDeployPreview(unittest.TestCase):
 
         preview = PackageDeployPreview(
             package_name="nvim",
+            drift_root=self.drift_root,
             render_plan=render_res,
             stage_plan=stage_plan,
             install_plan=install_plan,
@@ -250,18 +266,19 @@ class TestPackageDeployPreview(unittest.TestCase):
 
     def test_error_object_preservation(self) -> None:
         err = RenderError("syntax error in template: line 42")
-        preview = PackageDeployPreview(package_name="nvim", error=err)
+        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root, error=err)
         self.assertIs(preview.error, err)
         self.assertIsInstance(preview.error, RenderError)
         self.assertEqual(preview.error_type, "RenderError")
         self.assertIn("syntax error in template: line 42", preview.error_message or "")
 
 
-
 class TestWorkspaceDeployPreview(unittest.TestCase):
     def setUp(self) -> None:
+        self.drift_root = Path("/workspace").resolve()
         self.render_res = PackageRenderResult(
             package="zsh",
+            drift_root=self.drift_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.RENDER_ITEM,
@@ -271,9 +288,9 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
             ],
         )
         self.err = RenderError("Engine failed")
-        self.p1 = PackageDeployPreview(package_name="zsh", render_plan=self.render_res)
-        self.p2 = PackageDeployPreview(package_name="tmux", error=self.err)
-        self.p3 = PackageDeployPreview(package_name="git")
+        self.p1 = PackageDeployPreview(package_name="zsh", drift_root=self.drift_root, render_plan=self.render_res)
+        self.p2 = PackageDeployPreview(package_name="tmux", drift_root=self.drift_root, error=self.err)
+        self.p3 = PackageDeployPreview(package_name="git", drift_root=self.drift_root)
 
     def test_alias_equality(self) -> None:
         self.assertIs(DeployPreview, WorkspaceDeployPreview)
@@ -362,14 +379,18 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
 
     def test_verbose_format_text_filtering_across_plans(self) -> None:
         """Verifies that format_text(verbose=False) hides SKIP_IDENTICAL and INFO_MESSAGE, and verbose=True shows them."""
+        ws_root = Path("/workspace").resolve()
+        host_home = Path("/home/user").resolve()
+        ws_prefix = f"{ws_root.as_posix()}/"
         # 1. PackageRenderResult
         render_res = PackageRenderResult(
             package="render_test",
+            drift_root=ws_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.SKIP_IDENTICAL,
-                    src_path=Path("/workspace/src/render_test/unchanged.txt"),
-                    dst_path=Path("/workspace/render/render_test/unchanged.txt"),
+                    src_path=ws_root / "src/render_test/unchanged.txt",
+                    dst_path=ws_root / "render/render_test/unchanged.txt",
                     reason="hash match",
                 ),
                 NormalFileAction(
@@ -378,8 +399,8 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
                 ),
                 NormalFileAction(
                     action_type=FileActionType.RENDER_ITEM,
-                    src_path=Path("/workspace/src/render_test/changed.txt"),
-                    dst_path=Path("/workspace/render/render_test/changed.txt"),
+                    src_path=ws_root / "src/render_test/changed.txt",
+                    dst_path=ws_root / "render/render_test/changed.txt",
                 ),
             ],
         )
@@ -397,11 +418,12 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         # 2. PackageStagePlan
         stage_plan = PackageStagePlan(
             package="stage_test",
+            drift_root=ws_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.SKIP_IDENTICAL,
-                    src_path=Path("/workspace/render/stage_test/same.txt"),
-                    dst_path=Path("/workspace/install/stage_test/same.txt"),
+                    src_path=ws_root / "render/stage_test/same.txt",
+                    dst_path=ws_root / "install/stage_test/same.txt",
                 ),
                 NormalFileAction(
                     action_type=FileActionType.INFO_MESSAGE,
@@ -409,8 +431,8 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
                 ),
                 NormalFileAction(
                     action_type=FileActionType.CREATE_COPY,
-                    src_path=Path("/workspace/render/stage_test/new.txt"),
-                    dst_path=Path("/workspace/install/stage_test/new.txt"),
+                    src_path=ws_root / "render/stage_test/new.txt",
+                    dst_path=ws_root / "install/stage_test/new.txt",
                 ),
             ],
         )
@@ -428,12 +450,13 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         # 3. PackageInstallPlan
         install_plan = PackageInstallPlan(
             package="install_test",
-            target_directory="/home/user",
+            drift_root=ws_root,
+            target_directory=host_home.as_posix(),
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.SKIP_IDENTICAL,
-                    src_path=Path("/workspace/install/install_test/dot-link"),
-                    dst_path=Path("/home/user/.link"),
+                    src_path=ws_root / "install/install_test/dot-link",
+                    dst_path=host_home / ".link",
                 ),
                 NormalFileAction(
                     action_type=FileActionType.INFO_MESSAGE,
@@ -441,8 +464,8 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
                 ),
                 NormalFileAction(
                     action_type=FileActionType.CREATE_SYMLINK,
-                    src_path=Path("/workspace/install/install_test/dot-newlink"),
-                    dst_path=Path("/home/user/.newlink"),
+                    src_path=ws_root / "install/install_test/dot-newlink",
+                    dst_path=host_home / ".newlink",
                 ),
             ],
         )
@@ -460,16 +483,17 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         # 4. PackageReverseSyncPlan
         rev_plan = PackageReverseSyncPlan(
             package="rev_test",
+            drift_root=ws_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.SKIP_IDENTICAL,
-                    src_path=Path("/home/user/.dotfile"),
-                    dst_path=Path("/workspace/install/rev_test/dot-dotfile"),
+                    src_path=host_home / ".dotfile",
+                    dst_path=ws_root / "install/rev_test/dot-dotfile",
                 ),
                 NormalFileAction(
                     action_type=FileActionType.UPDATE_COPY,
-                    src_path=Path("/home/user/.changed"),
-                    dst_path=Path("/workspace/install/rev_test/dot-changed"),
+                    src_path=host_home / ".changed",
+                    dst_path=ws_root / "install/rev_test/dot-changed",
                 ),
             ],
         )
@@ -485,6 +509,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         # 5. PackageDeployPreview
         pkg_preview = PackageDeployPreview(
             package_name="combo_test",
+            drift_root=ws_root,
             render_plan=render_res,
             stage_plan=stage_plan,
             install_plan=install_plan,
@@ -501,6 +526,33 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         verbose_deploy = pkg_preview.format_text(verbose=True)
         self.assertIn("SKIP_IDENTICAL", verbose_deploy)
         self.assertIn("[INFO]", verbose_deploy)
+        self.assertIn("src/render_test/changed.txt", verbose_deploy)
+        self.assertNotIn(ws_prefix, verbose_deploy)
+
+        # 6. Self-contained drift_root-relative formatting across all 4 sections + external host path preservation
+        self.assertIn("render/stage_test/new.txt -> install/stage_test/new.txt", non_verbose_stage)
+        self.assertNotIn(ws_prefix, non_verbose_stage)
+
+        self.assertIn(f"install/install_test/dot-newlink -> {host_home.as_posix()}/.newlink", non_verbose_install)
+        self.assertNotIn(ws_prefix, non_verbose_install)
+
+        self.assertIn(f"{host_home.as_posix()}/.changed -> install/rev_test/dot-changed", non_verbose_rev)
+        self.assertNotIn(ws_prefix, non_verbose_rev)
+
+        ws_preview_rel = WorkspaceDeployPreview(
+            command="plan",
+            status="DRIFT_DETECTED",
+            packages_install_order=["combo_test"],
+            package_previews={"combo_test": pkg_preview},
+        )
+        ws_text = ws_preview_rel.format_text(verbose=True)
+        self.assertIn("src/render_test/changed.txt -> render/render_test/changed.txt", ws_text)
+        self.assertIn("render/stage_test/new.txt -> install/stage_test/new.txt", ws_text)
+        self.assertIn(f"install/install_test/dot-newlink -> {host_home.as_posix()}/.newlink", ws_text)
+        self.assertIn(f"{host_home.as_posix()}/.changed -> install/rev_test/dot-changed", ws_text)
+        self.assertNotIn(ws_prefix, ws_text)
+        self.assertNotIn("drift_root", pkg_preview.to_dict())
+        self.assertNotIn("drift_root", ws_preview_rel.to_dict())
 
     def test_package_deploy_preview_format_text_hooks_and_staging_matrix(self) -> None:
         """Verifies format_text displays hooks and install block when package is staged, even without host file mutations."""
@@ -517,14 +569,17 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
 
         stage_plan_with_changes = PackageStagePlan(
             package="pkg_hooks",
+            drift_root=self.drift_root,
             actions=[action_stage],
         )
         stage_plan_no_changes = PackageStagePlan(
             package="pkg_hooks",
+            drift_root=self.drift_root,
             actions=[action_skip],
         )
         install_plan_no_mutations_with_hooks = PackageInstallPlan(
             package="pkg_hooks",
+            drift_root=self.drift_root,
             target_directory="/target",
             actions=[action_skip],
             hooks_to_trigger=["post_install", "post_update"],
@@ -532,6 +587,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         )
         install_plan_no_mutations_no_hooks = PackageInstallPlan(
             package="pkg_hooks",
+            drift_root=self.drift_root,
             target_directory="/target",
             actions=[action_skip],
             hooks_to_trigger=[],
@@ -539,6 +595,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         )
         install_plan_with_mutations = PackageInstallPlan(
             package="pkg_hooks",
+            drift_root=self.drift_root,
             target_directory="/target",
             actions=[
                 NormalFileAction(
@@ -551,20 +608,21 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
             can_skip=False,
         )
 
-        # Case A: Staging has changes, 0 host mutations, but hooks present -> Must display Install Actions and Hooks
+        # Case A: Staging has control-plane changes, 0 host mutations, but hooks present -> Must display Install Actions and Hooks
         preview_a = PackageDeployPreview(
             package_name="pkg_hooks",
+            drift_root=self.drift_root,
             stage_plan=stage_plan_with_changes,
             install_plan=install_plan_no_mutations_with_hooks,
         )
         text_a = preview_a.format_text(verbose=False)
-        self.assertIn("Install Actions", text_a)
+        self.assertIn("Install Actions: (no host file changes)", text_a)
         self.assertIn("Hooks: post_install, post_update", text_a)
-        self.assertIn("0 actions", text_a)
 
-        # Case B: Staging has changes, 0 host mutations, NO hooks -> Install Actions cleanly suppressed in non-verbose
+        # Case B: Staging has control-plane changes, 0 host mutations, NO hooks -> Install Actions cleanly suppressed in non-verbose
         preview_b = PackageDeployPreview(
             package_name="pkg_hooks",
+            drift_root=self.drift_root,
             stage_plan=stage_plan_with_changes,
             install_plan=install_plan_no_mutations_no_hooks,
         )
@@ -572,9 +630,100 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         self.assertNotIn("Install Actions", text_b)
         self.assertNotIn("Hooks:", text_b)
 
+        # Case B2: Symlink package with payload stage changes and 0 host symlink mutations -> Shows in-place symlink note!
+        from drift.core.constants import InstallMethod
+        stage_plan_payload_update = PackageStagePlan(
+            package="pkg_symlink",
+            drift_root=self.drift_root,
+            actions=[
+                NormalFileAction(
+                    action_type=FileActionType.UPDATE_COPY,
+                    src_path=Path("/render/pkg_symlink/dot-zshrc"),
+                    dst_path=Path("/install/pkg_symlink/dot-zshrc"),
+                )
+            ],
+        )
+        install_plan_symlink_in_place = PackageInstallPlan(
+            package="pkg_symlink",
+            drift_root=self.drift_root,
+            target_directory="/target",
+            actions=[
+                NormalFileAction(
+                    action_type=FileActionType.SKIP_IDENTICAL,
+                    src_path=Path("/install/pkg_symlink/dot-zshrc"),
+                    dst_path=Path("/target/.zshrc"),
+                )
+            ],
+            hooks_to_trigger=[],
+            can_skip=True,
+            install_method=InstallMethod.SYMLINK,
+        )
+        preview_b2 = PackageDeployPreview(
+            package_name="pkg_symlink",
+            drift_root=self.drift_root,
+            stage_plan=stage_plan_payload_update,
+            install_plan=install_plan_symlink_in_place,
+        )
+        text_b2 = preview_b2.format_text(verbose=False)
+        self.assertIn("Install Actions: (in-place via existing symlinks)", text_b2)
+        self.assertIn("(already linked)", text_b2)
+        self.assertNotIn("Hooks:", text_b2)
+
+        # Case B3: Symlink package where ONLY an ignored (non-linked) file changed -> Suppressed (no false in-place note)
+        stage_plan_ignored_only = PackageStagePlan(
+            package="pkg_symlink",
+            drift_root=self.drift_root,
+            actions=[
+                NormalFileAction(
+                    action_type=FileActionType.UPDATE_COPY,
+                    src_path=Path("/render/pkg_symlink/README.md"),
+                    dst_path=Path("/install/pkg_symlink/README.md"),
+                )
+            ],
+        )
+        preview_b3 = PackageDeployPreview(
+            package_name="pkg_symlink",
+            drift_root=self.drift_root,
+            stage_plan=stage_plan_ignored_only,
+            install_plan=install_plan_symlink_in_place,
+        )
+        self.assertNotIn("Install Actions", preview_b3.format_text(verbose=False))
+
+        # Case B4: Symlink package with BOTH a newly added symlink AND an in-place updated existing symlink
+        install_plan_mixed_symlink = PackageInstallPlan(
+            package="pkg_symlink",
+            drift_root=self.drift_root,
+            target_directory="/target",
+            actions=[
+                NormalFileAction(
+                    action_type=FileActionType.CREATE_SYMLINK,
+                    src_path=Path("/install/pkg_symlink/dot-bashrc"),
+                    dst_path=Path("/target/.bashrc"),
+                ),
+                NormalFileAction(
+                    action_type=FileActionType.SKIP_IDENTICAL,
+                    src_path=Path("/install/pkg_symlink/dot-zshrc"),
+                    dst_path=Path("/target/.zshrc"),
+                ),
+            ],
+            hooks_to_trigger=[],
+            can_skip=False,
+            install_method=InstallMethod.SYMLINK,
+        )
+        preview_b4 = PackageDeployPreview(
+            package_name="pkg_symlink",
+            drift_root=self.drift_root,
+            stage_plan=stage_plan_payload_update,
+            install_plan=install_plan_mixed_symlink,
+        )
+        text_b4 = preview_b4.format_text(verbose=False)
+        self.assertIn("Install Actions: (1 action)", text_b4)
+        self.assertIn("(1 updated in-place via existing symlinks)", text_b4)
+
         # Case C: Staging has NO changes, 0 host mutations, hooks defined (Untouched package) -> Suppressed
         preview_c = PackageDeployPreview(
             package_name="pkg_hooks",
+            drift_root=self.drift_root,
             stage_plan=stage_plan_no_changes,
             install_plan=install_plan_no_mutations_with_hooks,
         )
@@ -586,6 +735,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         # Case D: Host mutations present -> Install Actions and Hooks displayed regardless of stage plan
         preview_d = PackageDeployPreview(
             package_name="pkg_hooks",
+            drift_root=self.drift_root,
             stage_plan=stage_plan_no_changes,
             install_plan=install_plan_with_mutations,
         )
@@ -654,6 +804,7 @@ class TestFilterDisplayActions(unittest.TestCase):
             FileActionType.CREATE_SYMLINK,
             FileActionType.RENDER_ITEM,
             FileActionType.WRITE_CONFIG,
+            FileActionType.WRITE_CACHE,
             FileActionType.ENSURE_DIR,
             FileActionType.DELETE_ITEM,
         ]
@@ -665,20 +816,39 @@ class TestFilterDisplayActions(unittest.TestCase):
             )
             self.assertTrue(is_mutating_action(action))
 
+        ws_root = Path("/workspace").resolve()
+        cache_action = NormalFileAction(
+            action_type=FileActionType.WRITE_CACHE,
+            dst_path=ws_root / "render/pkg/.drift/render_lock.json",
+        )
+        self.assertIn(
+            "💾 [WRITE_CACHE]     render/pkg/.drift/render_lock.json",
+            format_action_line(cache_action, drift_root=ws_root),
+        )
+        self.assertEqual(format_action_summary([cache_action]), "1 cache")
+
     def test_package_uninstall_plan_verbose_filtering(self) -> None:
-        """Verifies PackageUninstallPlan.format_text obeys verbosity filtering."""
+        """Verifies PackageUninstallPlan.format_text obeys verbosity filtering and relative backup path formatting."""
+        repo_root = Path("/repo").resolve()
+        opt_app = Path("/opt/app").resolve()
         plan = PackageUninstallPlan(
             package="uninstall_test",
-            target_directory="/opt/app",
+            drift_root=repo_root,
+            target_directory=opt_app.as_posix(),
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.DELETE_ITEM,
-                    dst_path=Path("/opt/app/binary"),
+                    dst_path=opt_app / "binary",
+                ),
+                NormalFileAction(
+                    action_type=FileActionType.BACKUP_PRUNE,
+                    src_path=repo_root / "backup/uninstall_test/overwritten/binary",
+                    dst_path=opt_app / "binary",
                 ),
                 NormalFileAction(
                     action_type=FileActionType.SKIP_IDENTICAL,
-                    src_path=Path("/opt/app/keep"),
-                    dst_path=Path("/opt/app/keep"),
+                    src_path=opt_app / "keep",
+                    dst_path=opt_app / "keep",
                 ),
                 NormalFileAction(
                     action_type=FileActionType.INFO_MESSAGE,
@@ -688,6 +858,8 @@ class TestFilterDisplayActions(unittest.TestCase):
         )
         non_verbose = plan.format_text(verbose=False)
         self.assertIn("DELETE_ITEM", non_verbose)
+        self.assertIn("backup/uninstall_test/overwritten/binary", non_verbose)
+        self.assertNotIn(f"{repo_root.as_posix()}/", non_verbose)
         self.assertNotIn("SKIP_IDENTICAL", non_verbose)
         self.assertNotIn("[INFO]", non_verbose)
 
@@ -697,29 +869,62 @@ class TestFilterDisplayActions(unittest.TestCase):
         self.assertIn("[INFO]", verbose)
 
     def test_add_resource_plan_verbose_filtering(self) -> None:
-        """Verifies AddResourcePlan.format_text obeys verbosity filtering."""
+        """Verifies AddResourcePlan.format_text obeys verbosity filtering and relative destination path formatting."""
+        repo_root = Path("/repo").resolve()
+        host_dir = Path("/host").resolve()
         plan = AddResourcePlan(
             package="add_test",
+            drift_root=repo_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.CREATE_COPY,
-                    src_path=Path("/host/file.conf"),
-                    dst_path=Path("/repo/src/add_test/file.conf"),
+                    src_path=host_dir / "file.conf",
+                    dst_path=repo_root / "src/add_test/file.conf",
                 ),
                 NormalFileAction(
                     action_type=FileActionType.SKIP_IDENTICAL,
-                    src_path=Path("/host/same.conf"),
-                    dst_path=Path("/repo/src/add_test/same.conf"),
+                    src_path=host_dir / "same.conf",
+                    dst_path=repo_root / "src/add_test/same.conf",
                 ),
             ],
         )
         non_verbose = plan.format_text(verbose=False)
         self.assertIn("CREATE_COPY", non_verbose)
+        self.assertIn(f"{host_dir.as_posix()}/file.conf -> src/add_test/file.conf", non_verbose)
+        self.assertNotIn(f"{repo_root.as_posix()}/", non_verbose)
         self.assertNotIn("SKIP_IDENTICAL", non_verbose)
 
         verbose = plan.format_text(verbose=True)
         self.assertIn("CREATE_COPY", verbose)
         self.assertIn("SKIP_IDENTICAL", verbose)
+
+    def test_required_drift_root_validation_and_json_omission_across_leaf_plans(self) -> None:
+        """Verifies all 7 leaf plan/preview models require an absolute Path drift_root and omit it from JSON."""
+        leaf_classes = (
+            PackageRenderResult,
+            PackageStagePlan,
+            PackageInstallPlan,
+            PackageUninstallPlan,
+            PackageReverseSyncPlan,
+            AddResourcePlan,
+            PackageDeployPreview,
+        )
+        for cls in leaf_classes:
+            with self.assertRaises(TypeError):
+                cls("pkg")  # type: ignore[call-arg]
+            for bad_type in ("relative/path", None, 123):
+                with self.assertRaises(TypeError):
+                    cls("pkg", bad_type)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                cls("pkg", Path("relative/path"))
+            if sys.platform == "win32":
+                for part_p in (Path("/workspace"), Path("\\workspace"), Path("C:workspace")):
+                    with self.assertRaises(ValueError):
+                        cls("pkg", part_p)
+
+            valid = cls("pkg", Path("/workspace").resolve())
+            self.assertNotIn("drift_root", valid.to_dict())
+            self.assertNotIn("drift_root", json.loads(valid.to_json()))
 
 
 if __name__ == "__main__":

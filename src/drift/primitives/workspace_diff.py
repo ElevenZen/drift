@@ -12,8 +12,7 @@ Layer 5: Primitive Entry Point
 
         Structured Diff Detail Collection:
             collect_git_repo_diff_details(repo_path, pkg) [Layer 3]
-                parse_git_status_porcelain(repo_path, pkg)
-                    get_git_status_porcelain(repo_path, pkg_path) -> check_is_trackable
+                parse_git_status_porcelain(repo_path, pkg) -> check_is_trackable
             collect_pending_folder_diff_details(workspace_config, pkg) [Layer 3]
                 compare_folders / tree_files -> check_is_trackable
 
@@ -583,7 +582,7 @@ def run_primitive_15_workspace_diff(
     quiet: bool = False
 ) -> DiffResult:
     """
-    Visualizes changes between configuration layers and returns structured DiffResult.
+    Visualizes changes between configuration layers (across all discovered packages when package_names is empty) and returns structured DiffResult.
     1. Ensures repositories are up-to-date (Transient Render/Reverse-Sync).
     2. Executes appropriate git diff command or side-by-side editor if not quiet.
     3. Returns DiffResult containing package and file diff details.

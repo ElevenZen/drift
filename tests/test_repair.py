@@ -403,17 +403,50 @@ class TestWorkspaceRepair(unittest.TestCase):
         self.assertIn("config/secrets.env", res.stdout.strip())
 
     def test_cli_repair_command_executes_cleanly(self) -> None:
-        """Verifies that 'drift repair' CLI command runs and heals damaged workspaces."""
+        """Verifies 'drift repair' (Pass 1 heal + Pass 2 idempotent healthy, dry-run, --json, both backends) and RepairResult.format_text."""
+        import json
+        from drift.cli.argparse_backend import run_argparse_cli
+        from drift.primitives.workspace_repair import run_primitive_14_repair_workspace
+
         init_drift_workspace(self.drift_root)
         shutil.rmtree(self.drift_root / "render" / ".git")
 
-        # Run CLI repair
-        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
-            main(["-C", self.drift_root.as_posix(), "repair"])
+        # 0. Dry-run via Argparse backend reports simulation without mutating disk
+        buf_dry = StringIO()
+        with patch("sys.stdout", buf_dry), patch("sys.stderr", StringIO()):
+            run_argparse_cli(["-C", self.drift_root.as_posix(), "repair", "--dry-run"])
+        self.assertIn(f"Repairing workspace at '{self.drift_root.as_posix()}'", buf_dry.getvalue())
+        self.assertIn("[Dry-Run] Workspace repair simulation complete.", buf_dry.getvalue())
+        self.assertFalse((self.drift_root / "render" / ".git").exists())
 
+        # 1. Pass 1 (Cold heal via Typer/main): heals damaged workspace and reports completion
+        buf_live = StringIO()
+        with patch("sys.stdout", buf_live), patch("sys.stderr", StringIO()):
+            main(["-C", self.drift_root.as_posix(), "repair"])
+        self.assertIn("Workspace repair complete!", buf_live.getvalue())
         self.assertTrue((self.drift_root / "render" / ".git").is_dir())
         report = check_existing_workspace_status(self.drift_root)
         self.assertTrue(report.is_healthy())
+
+        # 2. Pass 2 (Warm idempotent no-op): healthy workspace reports already healthy & omits drift_root from JSON
+        res_warm = run_primitive_14_repair_workspace(self.drift_root)
+        self.assertEqual(res_warm.overall_health, "good")
+        self.assertEqual(res_warm.actions_performed, [])
+        self.assertIn(
+            f"Workspace at '{self.drift_root.as_posix()}' is already complete and healthy. No repairs needed.",
+            res_warm.format_text(),
+        )
+        self.assertNotIn("drift_root", json.loads(res_warm.to_json()))
+
+        # 3. Post-repair --json on broken workspace reflects post-repair 'good' health
+        shutil.rmtree(self.drift_root / "install" / ".git")
+        buf_json = StringIO()
+        with patch("sys.stdout", buf_json), patch("sys.stderr", StringIO()):
+            run_argparse_cli(["-C", self.drift_root.as_posix(), "repair", "--json"])
+        payload = json.loads(buf_json.getvalue())
+        self.assertEqual(payload["command"], "repair")
+        self.assertEqual(payload["overall_health"], "good")
+        self.assertTrue(len(payload["actions_performed"]) >= 1)
 
     def test_init_refuses_partial_workspace_and_hints_repair(self) -> None:
         """drift init on a damaged workspace refuses to run and recommends 'drift repair'."""

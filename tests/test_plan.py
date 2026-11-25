@@ -555,7 +555,7 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
         self.assertEqual(preview_indep.render_plan.status, "SUCCESS")
 
     def test_plan_with_hooks_flag(self) -> None:
-        """Verifies that pre_source lifecycle hooks are bypassed by default in plan but execute with --with-hooks."""
+        """Verifies that prepare_source lifecycle hooks are bypassed by default in plan but execute with --with-hooks."""
         pkg_name = "pkg_hook_plan"
         marker_file = self.test_dir / "hook_marker.txt"
         if marker_file.exists():
@@ -574,12 +574,12 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
         target_directory = "{target_dir.as_posix()}"
 
         [hooks]
-        pre_source = "drift_hooks/pre_source.sh"
+        prepare_source = "drift_hooks/prepare_source.sh"
         """
         (pkg_dir / "drift_package.toml").write_text(config_text, encoding="utf-8")
         hooks_dir = pkg_dir / "drift_hooks"
         hooks_dir.mkdir(parents=True, exist_ok=True)
-        hook_script = hooks_dir / "pre_source.sh"
+        hook_script = hooks_dir / "prepare_source.sh"
         hook_script.write_text(f"""#!/bin/sh\necho "hook_ran" > "{marker_file.as_posix()}"\n""", encoding="utf-8")
         hook_script.chmod(0o755)
         with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
@@ -943,10 +943,10 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
 
         orig_plan_stage = __import__("drift.primitives.plan_repo", fromlist=["plan_package_stage"]).plan_package_stage
 
-        def mock_plan_stage(pkg, install_base, render_base):
+        def mock_plan_stage(pkg, install_base, render_base, drift_root):
             if pkg == "pkg_s_fail":
                 raise RuntimeError("Simulated stage failure on pkg_s_fail")
-            return orig_plan_stage(pkg, install_base, render_base)
+            return orig_plan_stage(pkg, install_base, render_base, drift_root)
 
         with patch("drift.primitives.plan_repo.plan_package_stage", side_effect=mock_plan_stage):
             preview = preview_deploy(workspace_config, ["pkg_s_fail", "pkg_s_ok"])
@@ -1089,6 +1089,386 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
                 with patch("sys.stdout", stdout_dep), patch("sys.stderr", io.StringIO()):
                     runner(["-C", self.drift_root.as_posix(), "deploy", "-n", flag, "pkg_disabled_plan"])
                 self.assertIn("pkg_disabled_plan", stdout_dep.getvalue())
+
+    def test_plan_missing_compiled_package_config_marks_render_failure_and_blocks_dependents(self) -> None:
+        """Verifies missing compiled .drift/drift_package.toml after render marks render failure and skips install planning."""
+        from drift.models import PackageRenderResult
+        from drift.render.render_package import render_package as real_render_package
+
+        self._setup_package("pkg_missing_cfg", {"data.txt": "hello\n"})
+        self._setup_package("pkg_child_dep", {"child.txt": "world\n"}, deps=["pkg_missing_cfg"])
+        workspace_config = load_workspace_config(self.drift_root)
+
+        def fake_render(ws_cfg, pkg_dir, *args, **kwargs):
+            if pkg_dir.name == "pkg_missing_cfg":
+                (ws_cfg.render_path / "pkg_missing_cfg").mkdir(parents=True, exist_ok=True)
+                return PackageRenderResult(
+                    package="pkg_missing_cfg",
+                    drift_root=ws_cfg.drift_root,
+                    status="SUCCESS",
+                )
+            return real_render_package(ws_cfg, pkg_dir, *args, **kwargs)
+
+        with patch("drift.primitives.plan_repo.render_package", side_effect=fake_render):
+            preview = preview_deploy(workspace_config, ["pkg_missing_cfg", "pkg_child_dep"])
+
+        self.assertEqual(preview.status, "FAILED")
+        broken_prev = preview.package_previews["pkg_missing_cfg"]
+        self.assertIsNotNone(broken_prev.error)
+        self.assertIn("drift_package.toml", str(broken_prev.error))
+        self.assertIsNone(broken_prev.stage_plan)
+        self.assertIsNone(broken_prev.install_plan)
+
+        child_prev = preview.package_previews["pkg_child_dep"]
+        self.assertIsNotNone(child_prev.error)
+        self.assertIn("Prerequisite package 'pkg_missing_cfg' failed to render.", str(child_prev.error))
+        self.assertIsNone(child_prev.install_plan)
+
+    def test_plan_loads_from_install_dir_with_masked_canonical_paths(self) -> None:
+        """Verifies sandbox install planning loads PackageConfig.from_install_dir and preserves canonical masked tier paths."""
+        from drift.config.package_config import PackageConfig
+        from drift.utils.toml_utils import parse_toml
+
+        pkg_name = "pkg_masked_paths"
+        pkg_dir = self.src_dir / pkg_name
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = self.host_target / pkg_name
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        (pkg_dir / "drift_package.tmpl.toml").write_text(
+            f"""
+[package]
+name = "{pkg_name}"
+enable_render = true
+enable_install = true
+install_method = "copy"
+target_directory = "{target_dir.as_posix()}"
+
+[env.override]
+RECORDED_RENDER_DIR = "${{drift_package_render_dir}}"
+RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
+""",
+            encoding="utf-8",
+        )
+        (pkg_dir / "paths.tmpl.txt").write_text(
+            "render=${RECORDED_RENDER_DIR}\ninstall=${RECORDED_INSTALL_DIR}\n",
+            encoding="utf-8",
+        )
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            main(["-C", self.drift_root.as_posix(), "enable", pkg_name])
+
+        workspace_config = load_workspace_config(self.drift_root)
+        captured_configs = []
+        orig_from_install = PackageConfig.from_install_dir
+
+        def spy_from_install(cls_or_pkg, *args, **kwargs):
+            cfg = orig_from_install(cls_or_pkg, *args, **kwargs)
+            captured_configs.append((cfg, parse_toml((cfg.pkg_tier_dir / ".drift" / "drift_package.toml").read_text(encoding="utf-8"))))
+            return cfg
+
+        with patch.object(PackageConfig, "from_install_dir", side_effect=spy_from_install):
+            preview = preview_deploy(workspace_config, [pkg_name])
+
+        self.assertEqual(preview.status, "SUCCESS")
+        self.assertEqual(len(captured_configs), 1)
+        loaded_cfg, compiled_dict = captured_configs[0]
+        canonical_render = (workspace_config.render_path / pkg_name).as_posix()
+        canonical_install = (workspace_config.install_path / pkg_name).as_posix()
+        self.assertEqual(compiled_dict["env"]["override"]["RECORDED_RENDER_DIR"], canonical_render)
+        self.assertEqual(compiled_dict["env"]["override"]["RECORDED_INSTALL_DIR"], canonical_install)
+        self.assertEqual(loaded_cfg.ctx.env_resolve.effective.override["RECORDED_RENDER_DIR"], canonical_render)
+        self.assertEqual(loaded_cfg.ctx.env_resolve.effective.override["RECORDED_INSTALL_DIR"], canonical_install)
+
+    def test_plan_symlink_content_update_reports_in_place_via_existing_symlinks(self) -> None:
+        """Verifies modifying a symlinked package file shows '(in-place via existing symlinks)' and no unconfigured hooks."""
+        from drift.utils.file_inspect import check_can_symlink
+        if not check_can_symlink():
+            self.skipTest("Symlinks not supported on this host")
+
+        pkg_name = "pkg_sym_update"
+        pkg_dir = self._setup_package(
+            pkg_name,
+            {"dot-config/app.conf": "v = 1\n"},
+            install_method="symlink",
+        )
+        self._deploy_package_clean(pkg_name)
+
+        # Modify source file content while host symlink already points to install/pkg_sym_update/dot-config/app.conf
+        (pkg_dir / "dot-config/app.conf").write_text("v = 2\n", encoding="utf-8")
+
+        workspace_config = load_workspace_config(self.drift_root)
+        preview = preview_deploy(workspace_config, [pkg_name])
+        self.assertEqual(preview.status, "SUCCESS")
+
+        pkg_prev = preview.package_previews[pkg_name]
+        self.assertTrue(pkg_prev.has_changes)
+        assert pkg_prev.install_plan is not None
+        self.assertEqual(pkg_prev.install_plan.hooks_to_trigger, [])
+        self.assertEqual(len(pkg_prev.install_plan.skipped), 1)
+
+        text = preview.format_text()
+        self.assertIn("🚀 Install Actions: (in-place via existing symlinks)", text)
+        self.assertIn("(already linked)", text)
+        self.assertNotIn("🚀 Install Actions: (0 actions)", text)
+
+    def test_plan_catches_missing_hook_by_default_and_handles_skipped_requirements(self) -> None:
+        """Verifies default `drift plan` catches missing hook scripts and treats unmet `[package.requirements]` as SKIPPED."""
+        # 1. Missing hook script is caught on default `drift plan` (and bypassed with no_hooks=True)
+        pkg_bad_hook = self._setup_package("pkg_missing_hook", {"a.txt": "1\n"})
+        cfg_path = pkg_bad_hook / "drift_package.toml"
+        cfg_path.write_text(
+            cfg_path.read_text(encoding="utf-8") + '\n[hooks]\npost_install = "drift_hooks/does_not_exist.sh"\n',
+            encoding="utf-8",
+        )
+        ws = load_workspace_config(self.drift_root)
+        prev_fail = preview_deploy(ws, ["pkg_missing_hook"])
+        self.assertEqual(prev_fail.status, "FAILED")
+        self.assertIn("does_not_exist.sh", str(prev_fail.package_previews["pkg_missing_hook"].error))
+
+        prev_bypass = preview_deploy(ws, ["pkg_missing_hook"], options=DeployOptions(no_hooks=True))
+        self.assertEqual(prev_bypass.status, "SUCCESS")
+
+        # 2. Package skipped due to unmet [package.requirements] succeeds with SKIPPED status instead of FAILED
+        pkg_skip = self._setup_package("pkg_unmet_os", {"b.txt": "2\n"})
+        skip_cfg = pkg_skip / "drift_package.toml"
+        skip_cfg.write_text(
+            skip_cfg.read_text(encoding="utf-8") + '\n[package.requirements]\nos = ["__nonexistent_os__"]\n',
+            encoding="utf-8",
+        )
+        ws2 = load_workspace_config(self.drift_root)
+        prev_skip = preview_deploy(ws2, ["pkg_unmet_os"])
+        self.assertEqual(prev_skip.status, "SUCCESS")
+        skip_pkg_prev = prev_skip.package_previews["pkg_unmet_os"]
+        self.assertIsNone(skip_pkg_prev.error)
+        self.assertIsNone(skip_pkg_prev.stage_plan)
+        self.assertIsNone(skip_pkg_prev.install_plan)
+        self.assertIn("[SKIPPED]", skip_pkg_prev.format_text())
+
+    def test_plan_formats_paths_inside_drift_root_as_relative_posix_paths(self) -> None:
+        """Verifies `drift plan` and `drift deploy -n` display paths inside drift_root as relative POSIX paths while keeping external host paths absolute."""
+        pkg_name = "pkg_relpath"
+        pkg_dir = self._setup_package(pkg_name, {"existing.conf": "v = 1\n"}, install_method="copy")
+        self._deploy_package_clean(pkg_name)
+
+        # Trigger host drift (Reverse Sync Plan) AND new source payload (Render + Stage + Install Actions)
+        host_existing = self.host_target / pkg_name / "existing.conf"
+        host_added = self.host_target / pkg_name / "added.conf"
+        host_existing.write_text("v = 99\n", encoding="utf-8")
+        (pkg_dir / "added.conf").write_text("added = true\n", encoding="utf-8")
+
+        ws = load_workspace_config(self.drift_root)
+        preview = preview_deploy(ws, [pkg_name])
+        text = preview.format_text()
+
+        self.assertNotIn(self.drift_root.as_posix(), text)
+        self.assertIn(f"{host_existing.as_posix()} -> install/{pkg_name}/existing.conf", text)
+        self.assertIn(f"src/{pkg_name}/added.conf -> render/{pkg_name}/added.conf", text)
+        self.assertIn(f"render/{pkg_name}/added.conf -> install/{pkg_name}/added.conf", text)
+        self.assertIn(f"install/{pkg_name}/added.conf -> {host_added.as_posix()}", text)
+
+        # Verify both Typer (`main`) and Argparse (`run_argparse_cli`) CLI outputs
+        for runner, cmd_args in (
+            (main, ["-C", self.drift_root.as_posix(), "plan", pkg_name]),
+            (run_argparse_cli, ["-C", self.drift_root.as_posix(), "deploy", "-n", pkg_name]),
+        ):
+            out_buf = io.StringIO()
+            with patch("sys.stdout", out_buf), patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    runner(cmd_args)
+            self.assertEqual(cm.exception.code, ExitCode.DRIFT_DETECTED)
+            cli_out = out_buf.getvalue()
+            self.assertIn_stripped(f"src/{pkg_name}/added.conf -> render/{pkg_name}/added.conf", cli_out)
+            self.assertIn_stripped(f"render/{pkg_name}/added.conf -> install/{pkg_name}/added.conf", cli_out)
+            self.assertIn_stripped(f"install/{pkg_name}/added.conf -> {host_added.as_posix()}", cli_out)
+            self.assertIn_stripped(f"{host_existing.as_posix()} -> install/{pkg_name}/existing.conf", cli_out)
+            self.assertNotIn(self.drift_root.as_posix(), cli_out)
+
+        # Verify `--json` mode keeps canonical absolute paths and does not leak internal `drift_root` field
+        json_buf = io.StringIO()
+        with patch("sys.stdout", json_buf), patch("sys.stderr", io.StringIO()):
+            main(["-C", self.drift_root.as_posix(), "plan", "--force", "--json", pkg_name])
+        payload = json.loads(json_buf.getvalue())
+        self.assertNotIn("drift_root", payload)
+        self.assertNotIn("drift_root", payload["package_previews"][pkg_name])
+        stage_actions = payload["package_previews"][pkg_name]["stage_plan"]["actions"]
+        added_stage = [a for a in stage_actions if str(a.get("dst_path", "")).endswith("added.conf")]
+        self.assertEqual(len(added_stage), 1)
+        self.assertEqual(
+            added_stage[0]["dst_path"],
+            (self.drift_root / "install" / pkg_name / "added.conf").as_posix(),
+        )
+
+    def test_plan_render_actions_match_stage_actions_for_config_hooks_and_driftignore(self) -> None:
+        """Verifies `drift plan` and `drift render -n` surface 1:1 Render Actions matching Stage Actions for config, hooks, .drift_ignore, and WRITE_CACHE."""
+        from drift.primitives.render_repo import run_primitive_2_render_packages
+        from drift.models import RenderOptions
+
+        pkg_name = "pkg_ctrl_1to1"
+        pkg_dir = self._setup_package(pkg_name, {"app.conf": "hello = 1\n"}, install_method="copy")
+        hooks_dir = pkg_dir / "drift_hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        (hooks_dir / "h1.sh").write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+        (hooks_dir / "old.sh").write_text("#!/bin/sh\necho old\n", encoding="utf-8")
+        self._deploy_package_clean(pkg_name)
+
+        # 1. Static drift_package.toml update -> 3 Render Actions == 3 Stage Actions
+        cfg_file = pkg_dir / "drift_package.toml"
+        cfg_file.write_text(cfg_file.read_text(encoding="utf-8") + '\n[env.default]\nFOO = "2"\n', encoding="utf-8")
+        ws1 = load_workspace_config(self.drift_root)
+        render_dry1 = run_primitive_2_render_packages(ws1, [pkg_name], RenderOptions(dry_run=True, silent=True))
+        prev1 = preview_deploy(ws1, [pkg_name])
+        p1 = prev1.package_previews[pkg_name]
+        assert p1.render_plan is not None and p1.stage_plan is not None
+        r1_mut = [a for a in p1.render_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
+        s1_mut = [a for a in p1.stage_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
+        self.assertEqual(len(r1_mut), 3)
+        self.assertEqual(len(s1_mut), 3)
+        self.assertEqual(
+            {a.action_type for a in r1_mut},
+            {FileActionType.UPDATE_COPY, FileActionType.WRITE_CONFIG, FileActionType.WRITE_CACHE},
+        )
+        self.assertEqual(
+            [(a.action_type, a.dst_path) for a in render_dry1.packages[0].actions],
+            [(a.action_type, a.dst_path) for a in p1.render_plan.actions],
+        )
+        text1 = prev1.format_text()
+        self.assertIn("🎨 Render Actions: (3 actions)", text1)
+        self.assertIn("⚙️ [WRITE_CONFIG]    render/pkg_ctrl_1to1/.drift/drift_package.toml", text1)
+        self.assertIn("💾 [WRITE_CACHE]     render/pkg_ctrl_1to1/.drift/render_lock.json", text1)
+        self.assertIn("📁 Stage Actions: (3 actions)", text1)
+
+        # Deploy clean baseline before Case 2
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            main(["-C", self.drift_root.as_posix(), "deploy", pkg_name])
+
+        # 2. drift_hooks/* add + modify + delete -> 4 Render Actions == 4 Stage Actions
+        (hooks_dir / "h1.sh").write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
+        (hooks_dir / "new_hook.tmpl.sh").write_text("#!/bin/sh\necho ${FOO}\n", encoding="utf-8")
+        (hooks_dir / "old.sh").unlink()
+        ws2 = load_workspace_config(self.drift_root)
+        render_dry2 = run_primitive_2_render_packages(ws2, [pkg_name], RenderOptions(dry_run=True, silent=True))
+        prev2 = preview_deploy(ws2, [pkg_name])
+        p2 = prev2.package_previews[pkg_name]
+        assert p2.render_plan is not None and p2.stage_plan is not None
+        r2_mut = [a for a in p2.render_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
+        s2_mut = [a for a in p2.stage_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
+        self.assertEqual(len(r2_mut), 4)
+        self.assertEqual(len(s2_mut), 4)
+        self.assertEqual(
+            {a.action_type for a in r2_mut},
+            {
+                FileActionType.UPDATE_COPY,
+                FileActionType.RENDER_ITEM,
+                FileActionType.DELETE_ITEM,
+                FileActionType.WRITE_CACHE,
+            },
+        )
+        self.assertEqual(
+            [(a.action_type, a.dst_path) for a in render_dry2.packages[0].actions],
+            [(a.action_type, a.dst_path) for a in p2.render_plan.actions],
+        )
+
+        # Deploy clean baseline before Case 3
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            main(["-C", self.drift_root.as_posix(), "deploy", pkg_name])
+
+        # 3. .drift_ignore creation -> 1 Render Action == 1 Stage Action (lockfile untouched)
+        (pkg_dir / ".drift_ignore").write_text("^.*\\.bak$\n", encoding="utf-8")
+        ws3 = load_workspace_config(self.drift_root)
+        prev3 = preview_deploy(ws3, [pkg_name])
+        p3 = prev3.package_previews[pkg_name]
+        assert p3.render_plan is not None and p3.stage_plan is not None
+        r3_mut = [a for a in p3.render_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
+        s3_mut = [a for a in p3.stage_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
+        self.assertEqual(len(r3_mut), 1)
+        self.assertEqual(len(s3_mut), 1)
+        self.assertEqual(r3_mut[0].action_type, FileActionType.CREATE_COPY)
+        self.assertEqual(
+            r3_mut[0].dst_path,
+            self.drift_root / "render" / pkg_name / ".drift" / ".drift_ignore",
+        )
+
+    def test_plan_staged_state_and_hook_only_stage_delta_align_with_deploy(self) -> None:
+        """Verifies 'staged' state is not treated as a midway error in plan, and can_skip matches live deploy."""
+        from drift.core.constants import STATE_REGISTRY_FILE_NAME
+        from drift.core.state_registry import load_state_registry
+
+        pkg_name = "pkg_plan_staged"
+        pkg_dir = self.drift_root / "src" / pkg_name
+        hooks_dir = pkg_dir / "drift_hooks"
+        hooks_dir.mkdir(parents=True)
+        hook_file = hooks_dir / "upd.py"
+        hook_file.write_text("#!/usr/bin/env python3\nprint('v1')\n", encoding="utf-8")
+        hook_file.chmod(0o755)
+        target_dir = self.host_target / pkg_name
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "drift_package.toml").write_text(
+            f'[package]\nname = "{pkg_name}"\ntarget_directory = "{target_dir.as_posix()}"\n'
+            f'install_method = "copy"\n\n[hooks]\npost_update = "drift_hooks/upd.py"\n',
+            encoding="utf-8",
+        )
+        (pkg_dir / "app.conf").write_text("k=1\n", encoding="utf-8")
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            main(["-C", self.drift_root.as_posix(), "enable", pkg_name])
+            main(["-C", self.drift_root.as_posix(), "deploy", pkg_name])
+
+        # 1. Hook-only source edit on an 'installed' package -> stage_plan.has_changes=True => install_plan.can_skip=False
+        hook_file.write_text("#!/usr/bin/env python3\nprint('v2')\n", encoding="utf-8")
+        ws1 = load_workspace_config(self.drift_root)
+        prev1 = preview_deploy(ws1, [pkg_name])
+        self.assertEqual(prev1.status, "SUCCESS")
+        p1 = prev1.package_previews[pkg_name]
+        assert p1.install_plan is not None
+        self.assertFalse(p1.install_plan.can_skip)
+        self.assertIn("Hooks: post_update", prev1.format_text())
+
+        # 2. Manual `render` + `stage` puts state.toml into 'staged' (0 remaining stage diff) -> plan still succeeds & shows hook
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            main(["-C", self.drift_root.as_posix(), "render", pkg_name])
+            main(["-C", self.drift_root.as_posix(), "stage", pkg_name])
+
+        state_file = self.drift_root / "install" / STATE_REGISTRY_FILE_NAME
+        reg = load_state_registry(state_file)
+        self.assertEqual(reg.get_package_state(pkg_name), "staged")
+
+        ws2 = load_workspace_config(self.drift_root)
+        prev2 = preview_deploy(ws2, [pkg_name])
+        self.assertEqual(prev2.status, "SUCCESS")
+        p2 = prev2.package_previews[pkg_name]
+        self.assertIsNone(p2.error)
+        assert p2.install_plan is not None
+        self.assertFalse(p2.install_plan.can_skip)
+        text2 = prev2.format_text()
+        self.assertIn("Install Actions: (no host file changes)", text2)
+        self.assertIn("Hooks: post_update", text2)
+
+        # 3. Genuine midway state ('installing') MUST still be flagged as FAILED
+        reg.set_package_state(pkg_name, "installing")
+        reg.save()
+        prev_midway = preview_deploy(ws2, [pkg_name])
+        self.assertEqual(prev_midway.status, "FAILED")
+        self.assertIn("midway transaction state 'installing'", str(prev_midway.package_previews[pkg_name].error))
+
+    def test_preview_deploy_preserves_explicit_hook_exec_flags_no_hooks_false(self) -> None:
+        """Verifies Q8a: DeployOptions(flags=HookExecFlags(no_hooks=False)) executes prepare_source in sandbox without requiring with_hooks=True."""
+        from drift.hooks.lifecycle_hooks import HookExecFlags
+
+        pkg_name = "pkg_explicit_flags"
+        pkg_dir = self._setup_package(pkg_name, {"static.txt": "ok\n"}, install_method="copy")
+        hooks_dir = pkg_dir / "drift_hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        marker = self.drift_root / "explicit_flags_ran.txt"
+        (hooks_dir / "prep.py").write_text(
+            f"import pathlib\npathlib.Path({marker.as_posix()!r}).write_text('RAN', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        cfg = pkg_dir / "drift_package.toml"
+        cfg.write_text(cfg.read_text(encoding="utf-8") + '\n[hooks]\nprepare_source = "drift_hooks/prep.py"\n', encoding="utf-8")
+
+        ws = load_workspace_config(self.drift_root)
+        prev = preview_deploy(ws, [pkg_name], options=DeployOptions(flags=HookExecFlags(no_hooks=False, streaming=False)))
+        self.assertEqual(prev.status, "SUCCESS")
+        self.assertTrue(marker.is_file())
 
 
 if __name__ == "__main__":

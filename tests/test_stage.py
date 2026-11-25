@@ -41,6 +41,7 @@ from drift.primitives.stage_repo import (
     StageResult,
 )
 from drift.render.render_package import render_package
+from tests.test_utils import make_package_hooks
 
 
 class TestStageRepo(unittest.TestCase):
@@ -917,6 +918,7 @@ class TestStageRepo(unittest.TestCase):
             pkg="pkg_a",
             install_base=self.install_dir,
             render_base=self.render_dir,
+            drift_root=self.drift_root,
         )
 
         self.assertEqual(plan.package, "pkg_a")
@@ -966,7 +968,7 @@ class TestStageRepo(unittest.TestCase):
             NormalFileAction(action_type=FileActionType.DELETE_ITEM, dst_path=Path("/tmp/d.txt")),
             NormalFileAction(action_type=FileActionType.ENSURE_DIR, dst_path=Path("/tmp/sub")),
         ]
-        plan = PackageStagePlan(package="test_pkg", actions=actions)
+        plan = PackageStagePlan(package="test_pkg", drift_root=self.drift_root, actions=actions)
 
         self.assertEqual(plan.package, "test_pkg")
         self.assertEqual(plan.package_name, "test_pkg")
@@ -985,7 +987,7 @@ class TestStageRepo(unittest.TestCase):
         self.assertIn("DELETE_ITEM", formatted)
 
         # Empty plan
-        empty_plan = PackageStagePlan("empty_pkg")
+        empty_plan = PackageStagePlan("empty_pkg", self.drift_root)
         self.assertFalse(empty_plan.has_changes)
         self.assertEqual(empty_plan.created, [])
         self.assertEqual(empty_plan.updated, [])
@@ -1258,8 +1260,31 @@ class TestStageRepo(unittest.TestCase):
         registry = StateRegistry()
 
         # 1. Missing hook files aggregated across all failing packages
-        meta_a.hooks.post_install = self.drift_root / "nonexistent" / "missing_a.sh"
-        meta_b.hooks.post_install = self.drift_root / "nonexistent" / "missing_b.sh"
+        from drift.core.constants import PackageTier
+
+        meta_a = PackageConfig.create(
+            package=meta_a.package,
+            ctx=meta_a.ctx,
+            hooks=make_package_hooks(
+                {"post_install": (self.drift_root / "nonexistent" / "missing_a.sh").as_posix()},
+                package_name="pkg_a",
+                tier=PackageTier.RENDER,
+                workspace_config=self.workspace_config,
+            ),
+            tier=meta_a.tier,
+        )
+        meta_b = PackageConfig.create(
+            package=meta_b.package,
+            ctx=meta_b.ctx,
+            hooks=make_package_hooks(
+                {"post_install": (self.drift_root / "nonexistent" / "missing_b.sh").as_posix()},
+                package_name="pkg_b",
+                tier=PackageTier.RENDER,
+                workspace_config=self.workspace_config,
+            ),
+            tier=meta_b.tier,
+        )
+        pkg_metadata = {"pkg_a": meta_a, "pkg_b": meta_b}
         with self.assertRaises(HookMissingError) as ctx:
             assert_packages_stage_ready(
                 pkg_metadata=pkg_metadata,
@@ -1272,9 +1297,11 @@ class TestStageRepo(unittest.TestCase):
         self.assertIn("pkg_a", str(ctx.exception))
         self.assertIn("pkg_b", str(ctx.exception))
 
-        # Reset hooks
-        meta_a.hooks.post_install = None
-        meta_b.hooks.post_install = None
+        # Reset hooks by reloading clean metadata from render/
+        pkg_metadata = {
+            "pkg_a": PackageConfig.from_render_dir(self.render_dir / "pkg_a", self.workspace_config),
+            "pkg_b": PackageConfig.from_render_dir(self.render_dir / "pkg_b", self.workspace_config),
+        }
 
         # 2. Midway transaction states aggregated across all packages
         registry.set_package_state("pkg_a", "installing")
@@ -1465,8 +1492,8 @@ class TestStageDependencies(unittest.TestCase):
 
         # 2. Valid full_universe_deps passes
         valid_deps = {
-            "pkg_a": PackageDependencies(items=[]),
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
+            "pkg_a": PackageDependencies(items=()),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
         }
         assert_packages_stage_ready(
             pkg_metadata=metadata,
@@ -1478,8 +1505,8 @@ class TestStageDependencies(unittest.TestCase):
 
         # 3. Cyclic dependency raises ConfigError
         cyclic_deps = {
-            "pkg_a": PackageDependencies(items=[PackageDependency(name="pkg_b")]),
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
+            "pkg_a": PackageDependencies(items=(PackageDependency(name="pkg_b"),)),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
         }
         with self.assertRaises(ConfigError) as ctx:
             assert_packages_stage_ready(
@@ -1581,13 +1608,15 @@ class TestStageDependencies(unittest.TestCase):
         self.assertEqual(empty_res.format_text(), "No changes staged. All files are up-to-date.")
 
         # 2. Populated StageResult
+        tmp_root = Path("/tmp").resolve()
         plan_a = PackageStagePlan(
             package="pkg_a",
+            drift_root=tmp_root,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.CREATE_COPY,
-                    src_path=Path("/tmp/render/pkg_a/foo.txt"),
-                    dst_path=Path("/tmp/install/pkg_a/foo.txt"),
+                    src_path=tmp_root / "render/pkg_a/foo.txt",
+                    dst_path=tmp_root / "install/pkg_a/foo.txt",
                 )
             ],
         )
@@ -1795,6 +1824,84 @@ class TestStageDependencies(unittest.TestCase):
         last_pkg_y_idx = max(i for i, p in enumerate(copied_packages) if p == "pkg_y")
         first_pkg_x_idx = min(i for i, p in enumerate(copied_packages) if p == "pkg_x")
         self.assertLess(last_pkg_y_idx, first_pkg_x_idx)
+
+    def test_prepare_stage_packages_payload_satisfied_external_hook_validation(self) -> None:
+        """Verifies stage readiness allows payload-delivered post_install external scripts while rejecting pre_install."""
+        from drift.core.exceptions import HookMissingError
+
+        target_dir = Path(self.temp_dir.name).resolve() / "payload_hook_target"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        ext_hook_on_host = target_dir / ".local" / "bin" / "bootstrap.sh"
+
+        # 1. post_install referencing a dot-local payload script not yet on host succeeds during stage readiness
+        pkg_ok = "pkg_payload_post"
+        pkg_ok_render = self.render_dir / pkg_ok
+        (pkg_ok_render / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_ok_render / "dot-local" / "bin").mkdir(parents=True, exist_ok=True)
+        (pkg_ok_render / "dot-local" / "bin" / "bootstrap.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (pkg_ok_render / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f"""
+[package]
+name = "{pkg_ok}"
+enable_install = true
+target_directory = "{target_dir.as_posix()}"
+
+[hooks]
+post_install = "{ext_hook_on_host.as_posix()}"
+""",
+            encoding="utf-8",
+        )
+        plan = prepare_stage_packages(self.workspace_config, target_pkgs=[pkg_ok])
+        self.assertEqual(plan.packages_stage_order, [pkg_ok])
+
+        # 2. pre_install referencing the same not-yet-installed payload script fails with HookMissingError
+        pkg_bad = "pkg_payload_pre"
+        pkg_bad_render = self.render_dir / pkg_bad
+        (pkg_bad_render / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_bad_render / "dot-local" / "bin").mkdir(parents=True, exist_ok=True)
+        (pkg_bad_render / "dot-local" / "bin" / "bootstrap.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (pkg_bad_render / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f"""
+[package]
+name = "{pkg_bad}"
+enable_install = true
+target_directory = "{target_dir.as_posix()}"
+
+[hooks]
+pre_install = "{ext_hook_on_host.as_posix()}"
+""",
+            encoding="utf-8",
+        )
+        with self.assertRaises(HookMissingError):
+            prepare_stage_packages(self.workspace_config, target_pkgs=[pkg_bad])
+
+        # 3. --no-hooks skips assert_packages_hooks_exist in StageOptions
+        from drift.hooks.lifecycle_hooks import HookExecFlags
+        from drift.models import StageOptions
+
+        plan_no_hooks = prepare_stage_packages(
+            self.workspace_config,
+            target_pkgs=[pkg_bad],
+            options=StageOptions(flags=HookExecFlags(no_hooks=True)),
+        )
+        self.assertEqual(plan_no_hooks.packages_stage_order, [pkg_bad])
+
+        # 4. Live two-pass stage with --no-hooks stages payload into install/ (Pass 1) and is idempotent on Pass 2
+        self.workspace_config.packages_enable[pkg_bad] = True
+        res_live_1 = run_primitive_4_stage_render_to_install(
+            self.workspace_config,
+            target_pkgs=[pkg_bad],
+            options=StageOptions(flags=HookExecFlags(no_hooks=True)),
+        )
+        self.assertEqual(res_live_1.packages_changed, [pkg_bad])
+        self.assertTrue((self.install_dir / pkg_bad / "dot-local" / "bin" / "bootstrap.sh").is_file())
+
+        res_live_2 = run_primitive_4_stage_render_to_install(
+            self.workspace_config,
+            target_pkgs=[pkg_bad],
+            options=StageOptions(flags=HookExecFlags(no_hooks=True)),
+        )
+        self.assertEqual(res_live_2.packages_changed, [])
 
 
 if __name__ == "__main__":

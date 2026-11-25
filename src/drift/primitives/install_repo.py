@@ -21,7 +21,7 @@ Pipeline Architecture:
             - Autonomous Context Construction (PackageInstallContext.from_package)
             - Declarative Plan Compilation (plan_package_install)
             - Skip Partitioning (partition splits packages_install_order and skipped_packages via plan.can_skip)
-            -> Returns InstallPlan(pkg_metadata_map, state_registry, packages_install_order, options, contexts, package_plans, skipped_packages)
+            -> Returns InstallPlan(state_registry, options, packages_install_order, skipped_packages, contexts, package_plans)
 
     2. Single-Package Installation Execution:
         execute_install(workspace_config, plan: InstallPlan) [Layer 4]
@@ -30,14 +30,13 @@ Pipeline Architecture:
             - Resolves hook flags once per batch (HookExecFlags.resolve)
             - Iterates over plan.packages_install_order in strict topological sequence:
                 execute_package_install [Layer 2]
-                    * with context.package_envs():
-                        execute_package_install_impl [Layer 2]
-                            - state_registry.set_package_state("installing") & save
-                            - trigger pre_install / pre_update hook
-                            - state_registry.sync_deployed_files & save
-                            - execute_package_actions (applies FileAction items deterministically)
-                            - trigger post_install / post_update hook
-                            - update_state_registry_post_install ("installed") & save
+                    * execute_package_install_impl [Layer 2]
+                        - state_registry.set_package_state("installing") & save
+                        - trigger pre_install / pre_update hook (load_envs-gated via PackageHooks.trigger)
+                        - state_registry.sync_deployed_files & save
+                        - execute_package_actions (applies FileAction items deterministically)
+                        - trigger post_install / post_update hook (load_envs-gated via PackageHooks.trigger)
+                        - update_state_registry_post_install ("installed") & save
             - Appends SKIPPED results for plan.skipped_packages at the end
             -> Returns Aggregated InstallResult
 
@@ -65,7 +64,6 @@ Layers (ordered bottom-up by dependency):
     Layer 1: Context & Action Compilation
         PackageInstallContext
         plan_package_install
-        check_package_has_mutations
         execute_package_actions
         update_state_registry_post_install
     Layer 2: Single-Package Pipeline & Pre-flight Validation
@@ -132,7 +130,7 @@ from .package_assertions import (
     resolve_target_package_order,
 )
 from ..utils.process_utils import run_command, assert_can_escalate
-from ..utils.func_utils import partition
+from ..utils.func_utils import choose, partition
 from ..core.file_action import (
     FileActionExecutionContext,
     FileActionType,
@@ -175,11 +173,12 @@ def plan_package_install(
 
     Does NOT modify the host filesystem, execute hooks, or touch state.toml.
     """
-    hooks_to_trigger = (
-        ["pre_install", "post_install"]
-        if context.is_first_time
-        else ["pre_update", "post_update"]
+    candidate_hooks = choose(
+        context.is_first_time,
+        ("pre_install", "post_install"),
+        ("pre_update", "post_update"),
     )
+    hooks_to_trigger = list(filter(lambda h: context.hooks.get(h) is not None, candidate_hooks))
     actions: List[FileAction] = []
 
     # 1. Undeploy from previous location if target directory migrated
@@ -227,26 +226,20 @@ def plan_package_install(
         not context.reinstall
         and not context.run_hooks_when_unchanged
         and not context.is_first_time
+        and not context.has_pending_state
         and target_migrated_from is None
         and not has_mutations
     )
 
     return PackageInstallPlan(
         package=context.pkg_name,
+        drift_root=context.drift_root,
         target_directory=context.target_dir.as_posix(),
         install_method=context.install_method,
         actions=actions,
         hooks_to_trigger=hooks_to_trigger,
         can_skip=can_skip,
     )
-
-
-def check_package_has_mutations(plan: PackageInstallPlan) -> bool:
-    """Checks whether the package install plan contains physical filesystem mutations.
-
-    Returns False if all planned actions are informational or skipped identical paths.
-    """
-    return plan.has_mutations
 
 
 def execute_package_actions(
@@ -390,27 +383,26 @@ def execute_package_install(
     # If only a hook script or package config was modified while deployable files on the host remain identical,
     # has_mutations evaluates to False and Primitive 5 will SKIP the package (and bypass hook execution)
     # unless options.reinstall or options.run_hooks_when_unchanged is True.
-    # When invoking Primitive 5 via the deploy pipeline ('drift deploy'), deploy_repo bridges this by
-    # filtering changed packages at the staging boundary and setting options.run_hooks_when_unchanged=True.
-    # When invoking Primitive 5 directly ('drift apply'), callers must supply -r / --reinstall to execute
-    # hooks when only non-deployable package files have changed.
+    # When invoking Primitive 5 via 'drift deploy', deploy_repo passes options.run_hooks_when_unchanged=True
+    # on staging-filtered targets. When invoking 'drift stage' -> 'drift apply', context.has_pending_state
+    # prevents skipping 'staged' packages so update hooks run and state transitions to 'installed'.
+    # Already-'installed' packages with zero host mutations require -r / --reinstall to re-run hooks.
     if plan.can_skip:
         logger.info(f"Skipping package '{context.pkg_name}' installation (no changes detected and reinstall is False).")
         return PackageInstallResult(
             plan=plan,
             is_first_time=False,
             status="SKIPPED",
-            error="No changes detected and reinstall is False",
+            skip_reason="No changes detected and reinstall is False",
         )
 
-    with context.package_envs():
-        return execute_package_install_impl(
-            context=context,
-            plan=plan,
-            state_registry=state_registry,
-            hook_flags=hook_flags,
-            options=options,
-        )
+    return execute_package_install_impl(
+        context=context,
+        plan=plan,
+        state_registry=state_registry,
+        hook_flags=hook_flags,
+        options=options,
+    )
 
 
 def install_one_package(
@@ -458,7 +450,7 @@ def install_one_package(
             plan=plan,
             is_first_time=False,
             status="SKIPPED",
-            error="No changes detected and reinstall is False",
+            skip_reason="No changes detected and reinstall is False",
         )
 
     if context.sudo:
@@ -512,15 +504,11 @@ def assert_packages_install_ready(
     assert_packages_target_dirs_valid(active_packages, workspace_config)
 
     # 4. Target directories permissions
-    assert_packages_target_dirs_writable(active_packages, workspace_config)
+    assert_packages_target_dirs_writable(active_packages)
 
     # 5. Lifecycle hook scripts
     if not hook_flags.no_hooks:
-        assert_packages_hooks_exist(
-            active_packages,
-            workspace_config.install_path,
-            is_source=False,
-        )
+        assert_packages_hooks_exist(active_packages, will_install_payload=True)
 
     # 6. Audit cross-package destination collisions
     assert_no_cross_package_conflicts(
@@ -581,7 +569,6 @@ def prepare_install(
     if not pkg_metadata_map:
         logger.info("No active packages are enabled for installation. Skipping.")
         return InstallPlan(
-            pkg_metadata_map={},
             state_registry=state_registry,
             packages_install_order=[],
             options=opts,
@@ -635,7 +622,6 @@ def prepare_install(
     )
 
     return InstallPlan(
-        pkg_metadata_map=pkg_metadata_map,
         state_registry=state_registry,
         packages_install_order=packages_install_order,
         options=opts,
@@ -741,7 +727,7 @@ def execute_install(
                 plan=plan.package_plans[pkg],
                 is_first_time=False,
                 status="SKIPPED",
-                error="No changes detected and reinstall is False",
+                skip_reason="No changes detected and reinstall is False",
             )
             for pkg in plan.skipped_packages
         ]
@@ -760,7 +746,7 @@ def execute_install(
     rollback_policy = opts.resolve_rollback_policy(settings=workspace_config.settings)
     results: List[PackageInstallResult] = []
     attempted_pkgs: List[str] = []
-    batch_candidates = list(plan.pkg_metadata_map.keys()) or list(plan.packages_install_order)
+    batch_candidates = [*plan.packages_install_order, *plan.skipped_packages]
 
     # 1. Execute physical installation strictly in topological packages_install_order
     for pkg in plan.packages_install_order:
@@ -799,7 +785,7 @@ def execute_install(
                 plan=plan.package_plans[pkg],
                 is_first_time=False,
                 status="SKIPPED",
-                error="No changes detected and reinstall is False",
+                skip_reason="No changes detected and reinstall is False",
             )
         )
 
@@ -841,11 +827,12 @@ def run_primitive_6_commit_install_repo(
     workspace_config: WorkspaceConfig,
     commit_message: str,
     target_pkgs: Sequence[str] = ()
-) -> None:
+) -> bool:
     """Stages and commits changes inside the install/ state Git repository (Primitive 6).
 
-    If target_pkgs is specified, only those packages' subdirectories are staged and committed.
-    If there are no changes to commit, it returns gracefully without raising an error.
+    If target_pkgs is non-empty, only those packages' subdirectories (plus state.toml) are staged and committed;
+    an empty sequence stages and commits all changes across install/.
+    If there are no changes to commit, it returns False gracefully without raising an error.
     """
     from ..utils.git_utils import commit_repo_changes
     from .workspace_gc import purge_redundant_wal_folders
@@ -869,3 +856,4 @@ def run_primitive_6_commit_install_repo(
         target_pkgs=target_pkgs,
         log_level=logging.DEBUG,
     )
+    return committed

@@ -247,7 +247,9 @@ class TestWorkspaceGc(unittest.TestCase):
 
     def _setup_valid_pkg_dirs(self, pkg: str) -> None:
         """Helper to create valid package directories across src/, render/, and install/."""
-        for base in (self.source_dir, self.render_dir, self.install_dir):
+        (self.source_dir / pkg).mkdir(parents=True, exist_ok=True)
+        (self.source_dir / pkg / PACKAGE_CONFIG_FILE_NAME).write_text("[package]\n", encoding="utf-8")
+        for base in (self.render_dir, self.install_dir):
             internal = base / pkg / DRIFT_INTERNAL_DIR_NAME
             internal.mkdir(parents=True, exist_ok=True)
             (internal / PACKAGE_CONFIG_FILE_NAME).write_text("[package]\n", encoding="utf-8")
@@ -461,6 +463,77 @@ class TestWorkspaceGc(unittest.TestCase):
         run_primitive_6_commit_install_repo(self.workspace_config, "Commit all")
         self.assertFalse(check_has_package_wal_dir(self.backup_dir / pkg_b))
         self.assertTrue(check_has_package_wal_dir(self.backup_dir / pkg_midway))
+
+    def test_gc_uninstalls_deleted_source_and_enable_install_false_orphans_two_pass(self) -> None:
+        """Verifies drift gc uninstalls installed packages deleted from src/ or with enable_install=false (Pass 1 + Pass 2 warm no-op)."""
+        from drift.core.constants import InstallMethod
+        from drift.core.state_registry import PackageState, StateRegistry, load_state_registry
+
+        # 1. Package deleted from src/ (still enabled by default in workspace_config)
+        pkg_deleted = "pkg_deleted_src_installed"
+        (self.install_dir / pkg_deleted / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (self.install_dir / pkg_deleted / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_deleted}"\ninstall_method = "copy"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (self.install_dir / pkg_deleted / "del.conf").write_text("del", encoding="utf-8")
+        host_del = self.system_target_dir / "del.conf"
+        host_del.write_text("del", encoding="utf-8")
+
+        # 2. Package present in src/ and enabled in workspace_config, but enable_install = false
+        pkg_no_inst = "pkg_enable_install_false"
+        (self.source_dir / pkg_no_inst).mkdir(parents=True, exist_ok=True)
+        (self.source_dir / pkg_no_inst / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_no_inst}"\nenable_install = false\ntarget_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (self.install_dir / pkg_no_inst / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (self.install_dir / pkg_no_inst / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_no_inst}"\ninstall_method = "copy"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (self.install_dir / pkg_no_inst / "noinst.conf").write_text("noinst", encoding="utf-8")
+        host_no_inst = self.system_target_dir / "noinst.conf"
+        host_no_inst.write_text("noinst", encoding="utf-8")
+
+        self.workspace_config.packages_enable[pkg_deleted] = True
+        self.workspace_config.packages_enable[pkg_no_inst] = True
+
+        state_file = self.install_dir / "state.toml"
+        StateRegistry(
+            packages={
+                pkg_deleted: PackageState(
+                    state="installed",
+                    target_directory=self.system_target_dir,
+                    install_method=InstallMethod.COPY,
+                    deployed_files=[Path("del.conf")],
+                ),
+                pkg_no_inst: PackageState(
+                    state="installed",
+                    target_directory=self.system_target_dir,
+                    install_method=InstallMethod.COPY,
+                    deployed_files=[Path("noinst.conf")],
+                ),
+            },
+            state_file=state_file,
+        ).save()
+        subprocess.run(["git", "add", "."], cwd=self.install_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Initial installed"], cwd=self.install_dir, check=True, capture_output=True)
+
+        # Pass 1 (Cold mutation)
+        res1 = run_primitive_9_purge_workspace_garbage(self.workspace_config)
+        self.assertEqual(res1.status, "SUCCESS")
+        self.assertCountEqual(res1.uninstalled_orphans, [pkg_deleted, pkg_no_inst])
+        self.assertFalse(host_del.exists())
+        self.assertFalse(host_no_inst.exists())
+        self.assertFalse((self.install_dir / pkg_deleted).exists())
+        self.assertFalse((self.install_dir / pkg_no_inst).exists())
+        self.assertEqual(load_state_registry(state_file).packages, {})
+
+        # Pass 2 (Warm idempotent no-op)
+        res2 = run_primitive_9_purge_workspace_garbage(self.workspace_config)
+        self.assertEqual(res2.status, "SUCCESS")
+        self.assertEqual(res2.uninstalled_orphans, [])
 
 
 if __name__ == "__main__":

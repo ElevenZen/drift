@@ -51,7 +51,6 @@ from .install_repo import (
     execute_package_install,
     execute_package_install_impl,
     plan_package_install,
-    check_package_has_mutations,
     execute_package_actions,
     assert_packages_install_ready,
 )
@@ -98,6 +97,7 @@ from .workspace_clone import (
 from .workspace_repair import (
     repair_drift_workspace,
     build_repair_result,
+    run_primitive_14_repair_workspace,
 )
 from .workspace_diff import (
     run_primitive_15_workspace_diff,
@@ -113,7 +113,6 @@ from .deploy_repo import (
 )
 from .plan_repo import (
     preview_deploy,
-    run_primitive_plan,
 )
 from ..adopt import (
     adopt_one_package_drifts,
@@ -186,7 +185,6 @@ __all__ = [
     "execute_package_install",
     "execute_package_install_impl",
     "plan_package_install",
-    "check_package_has_mutations",
     "execute_package_actions",
     "run_primitive_7_uninstall_packages",
     "UninstallOptions",
@@ -214,6 +212,7 @@ __all__ = [
     "run_primitive_clone",
     "repair_drift_workspace",
     "build_repair_result",
+    "run_primitive_14_repair_workspace",
     "run_primitive_15_workspace_diff",
     "PackageStatus",
     "run_primitive_status",
@@ -221,7 +220,6 @@ __all__ = [
     "run_primitive_deploy_pipeline",
     "DeployOptions",
     "preview_deploy",
-    "run_primitive_plan",
     "ItemAdoptOutcome",
     "AdoptOptions",
     "AdoptPlan",

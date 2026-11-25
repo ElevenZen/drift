@@ -12,7 +12,7 @@ Pipeline Architecture:
             -> Returns sorted list of drifted package names
 
     2. Single-Package Adoption Planner:
-        plan_package_adopt(workspace_config, pkg, skip_patches, pre_source_already_triggered, force) [Layer 4]
+        plan_package_adopt(workspace_config, pkg, skip_patches, prepare_source_already_triggered, force) [Layer 4]
             - Source Context Resolution (_resolve_package_source_context [Layer 1])
                 * Resolves (src_dir_to_render, render_engines) via PackageConfig.from_source_dir
             - Early Exit Guard: returns empty PackageAdoptPlan if install/<pkg>/ has no Git changes
@@ -55,7 +55,7 @@ Pipeline Architecture:
                             * Templated -> generate_derendered_patch [adopt_derender]
                             * Static -> generate_install_git_patch [adopt_patch] -> _build_static_adopt_patch
                         -> Returns mod_patches: Dict[str, AdoptPatch]
-            -> Returns PackageAdoptPlan(package, src_pkg_dir, src_dir_to_render, install_pkg_dir, render_pkg_dir, render_engines, drifts, mod_patches, pre_source_already_triggered)
+            -> Returns PackageAdoptPlan(package, src_pkg_dir, src_dir_to_render, install_pkg_dir, render_pkg_dir, render_engines, drifts, mod_patches, prepare_source_already_triggered)
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -161,8 +161,8 @@ def _resolve_package_source_context(
             silent=dry_run,
         )
         return (
-            pkg_config.get_source_directory_to_render(src_pkg_dir),
-            pkg_config.package_render_engines(workspace_config),
+            pkg_config.get_source_directory_to_render(),
+            pkg_config.get_render_engines(),
         )
     except Exception:
         return src_pkg_dir, render_engines
@@ -691,7 +691,7 @@ def plan_package_adopt(
     workspace_config: WorkspaceConfig,
     pkg: str,
     skip_patches: bool = False,
-    pre_source_already_triggered: bool = False,
+    prepare_source_already_triggered: bool = False,
     force: bool = False,
 ) -> PackageAdoptPlan:
     """Plans drift adoption for a single package via a 3-stage pipeline:
@@ -715,7 +715,7 @@ def plan_package_adopt(
             install_pkg_dir=install_pkg_dir,
             render_pkg_dir=render_pkg_dir,
             render_engines=render_engines,
-            pre_source_already_triggered=pre_source_already_triggered,
+            prepare_source_already_triggered=prepare_source_already_triggered,
         )
 
     with _temporary_stage_package_index(install_base, pkg):
@@ -754,5 +754,5 @@ def plan_package_adopt(
         render_engines=render_engines,
         drifts=routed_drifts,
         mod_patches=mod_patches,
-        pre_source_already_triggered=pre_source_already_triggered,
+        prepare_source_already_triggered=prepare_source_already_triggered,
     )

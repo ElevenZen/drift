@@ -22,6 +22,7 @@ from drift.core.constants import (
     DRIFT_HOOKS_DIR_NAME,
     InstallMethod,
     BackupSubfolder,
+    PackageTier,
     set_test_mode,
 )
 from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig, SettingsConfig
@@ -95,6 +96,13 @@ from drift.utils.file_ops import (
 
 
 class TestInstallRepo(unittest.TestCase):
+    def _empty_hooks(self, pkg: str = "pkg_test") -> PackageHooks:
+        from drift.config.package_context import PackageContext
+        return PackageHooks(
+            ctx=PackageContext.create(package_name=pkg, workspace_config=self.workspace_config),
+            tier=PackageTier.INSTALL,
+        )
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         temp_root = Path(self.temp_dir.name).resolve()
@@ -453,29 +461,31 @@ class TestInstallRepo(unittest.TestCase):
         self.assertEqual(target_file.read_text(encoding="utf-8"), "actual content")
 
     def test_lifecycle_hook_failure_and_timeout(self) -> None:
-        """Verifies trigger_hook handles failures and timeouts with detailed logging and RuntimeError."""
+        """Verifies PackageHooks.trigger handles failures and timeouts with detailed logging and RuntimeError."""
         from unittest.mock import patch
         import subprocess
-        from drift.hooks.lifecycle_hooks import trigger_hook
-        
+
         pkg = "pkg_copy"
-        pkg_install_dir = os.path.join(self.install_dir, pkg)
-        os.makedirs(pkg_install_dir, exist_ok=True)
+        pkg_install_dir = Path(self.install_dir) / pkg
+        pkg_install_dir.mkdir(parents=True, exist_ok=True)
 
-        config = PackageConfig(
-            PackageSectionConfig(
-                name=pkg,
-                target_directory=Path(self.system_target_dir),
-            ),
-            hooks=PackageHooks(post_install=Path(pkg_install_dir) / "on-install.sh")
+        hook_path = pkg_install_dir / "on-install.sh"
+        hook_path.write_text("# dummy", encoding="utf-8")
+
+        config = PackageConfig.from_dict(
+            {
+                "package": {
+                    "name": pkg,
+                    "target_directory": self.system_target_dir.as_posix(),
+                },
+                "hooks": {
+                    "post_install": hook_path.as_posix(),
+                },
+            },
+            package_name=pkg,
+            workspace_config=self.workspace_config,
+            tier=PackageTier.INSTALL,
         )
-        
-        # Write dummy hook script so hook_path.exists() is True
-        hook_path = os.path.join(pkg_install_dir, "on-install.sh")
-        with open(hook_path, "w", encoding="utf-8") as f:
-            f.write("# dummy")
-
-        cwd = Path(self.system_target_dir)
 
         # 1. Test CalledProcessError
         with patch("drift.hooks.lifecycle_hooks.run_command") as mock_run:
@@ -483,15 +493,10 @@ class TestInstallRepo(unittest.TestCase):
                 returncode=5,
                 cmd=["dummy.sh"],
                 output="Some normal output",
-                stderr="Some severe error output"
+                stderr="Some severe error output",
             )
             with self.assertRaises(RuntimeError) as ctx:
-                trigger_hook(
-                    pkg=pkg,
-                    hook_name="post_install",
-                    metadata=config,
-                    cwd=cwd
-                )
+                config.hooks.trigger("post_install")
             self.assertIn("failed with exit code 5", str(ctx.exception))
             self.assertIn("Some severe error output", str(ctx.exception))
 
@@ -501,87 +506,72 @@ class TestInstallRepo(unittest.TestCase):
                 cmd=["dummy.sh"],
                 timeout=120,
                 output="Standard timeout output",
-                stderr="Standard timeout stderr"
+                stderr="Standard timeout stderr",
             )
             with self.assertRaises(RuntimeError) as ctx:
-                trigger_hook(
-                    pkg=pkg,
-                    hook_name="post_install",
-                    metadata=config,
-                    cwd=cwd
-                )
+                config.hooks.trigger("post_install")
             self.assertIn("timed out after 120 seconds", str(ctx.exception))
             self.assertIn("Standard timeout stderr", str(ctx.exception))
 
         # 3. Test missing hook script raises FileNotFoundError
-        config_missing = PackageConfig(
-            PackageSectionConfig(
-                name=pkg,
-                target_directory=Path(self.system_target_dir),
-            ),
-            hooks=PackageHooks(post_install=Path(pkg_install_dir) / "non_existent_script.sh")
+        config_missing = PackageConfig.from_dict(
+            {
+                "package": {
+                    "name": pkg,
+                    "target_directory": self.system_target_dir.as_posix(),
+                },
+                "hooks": {
+                    "post_install": (pkg_install_dir / "non_existent_script.sh").as_posix(),
+                },
+            },
+            package_name=pkg,
+            workspace_config=self.workspace_config,
+            tier=PackageTier.INSTALL,
         )
         with self.assertRaises(FileNotFoundError) as ctx:
-            trigger_hook(
-                pkg=pkg,
-                hook_name="post_install",
-                metadata=config_missing,
-                cwd=cwd
-            )
+            config_missing.hooks.trigger("post_install")
         self.assertIn("not found", str(ctx.exception))
 
     def test_lifecycle_hooks_sudo_privileges(self) -> None:
-        """Verifies that only pre/post_install and pre/post_update hooks run with sudo when sudo=True."""
+        """Verifies that all lifecycle hooks execute in user space without sudo even when sudo=True."""
         from unittest.mock import patch
-        from drift.hooks.lifecycle_hooks import trigger_hook
+        from drift.core.constants import LIFECYCLE_HOOK_NAMES
 
         pkg = "pkg_hooks_sudo"
-        pkg_install_dir = os.path.join(self.install_dir, pkg)
-        os.makedirs(pkg_install_dir, exist_ok=True)
+        pkg_install_dir = Path(self.install_dir) / pkg
+        pkg_install_dir.mkdir(parents=True, exist_ok=True)
 
-        hook_abs = Path(pkg_install_dir) / "hook.sh"
-        all_hooks = PackageHooks(
-            probe=hook_abs,
-            pre_source=hook_abs,
-            pre_install=hook_abs,
-            post_install=hook_abs,
-            pre_update=hook_abs,
-            post_update=hook_abs,
-            pre_uninstall=hook_abs,
-            post_uninstall=hook_abs,
-            post_render=hook_abs,
-            health=hook_abs
-        )
-        config_sudo = PackageConfig(
-            PackageSectionConfig(
-                name=pkg,
-                target_directory=Path(self.system_target_dir),
-                sudo=True,
-            ),
-            hooks=all_hooks
-        )
-
-        hook_path = Path(pkg_install_dir) / "hook.sh"
-        with open(hook_path, "w", encoding="utf-8") as f:
-            f.write("# dummy")
+        hook_path = pkg_install_dir / "hook.sh"
+        hook_path.write_text("#!/bin/sh\n# dummy\n", encoding="utf-8")
         os.chmod(hook_path, 0o755)
 
-        cwd = Path(self.system_target_dir)
-
-        from drift.core.constants import LIFECYCLE_HOOK_NAMES
+        config_sudo = PackageConfig.from_dict(
+            {
+                "package": {
+                    "name": pkg,
+                    "target_directory": self.system_target_dir.as_posix(),
+                    "sudo": True,
+                },
+                "hooks": {h: hook_path.as_posix() for h in LIFECYCLE_HOOK_NAMES},
+            },
+            package_name=pkg,
+            workspace_config=self.workspace_config,
+            tier=PackageTier.INSTALL,
+        )
 
         # All lifecycle hooks always execute in user space without sudo (preserving all injected envs)
         for hook_name in LIFECYCLE_HOOK_NAMES:
             with patch("drift.hooks.lifecycle_hooks.run_command") as mock_run:
                 mock_run.return_value.returncode = 0
-                trigger_hook(
-                    pkg=pkg,
-                    hook_name=hook_name,
-                    metadata=config_sudo,
-                    cwd=cwd
-                )
+                mock_run.return_value.stdout = ""
+                mock_run.return_value.stderr = ""
+                config_sudo.hooks.trigger(hook_name)
                 called_cmd = mock_run.call_args[0][0]
-                self.assertNotEqual(called_cmd[0], "sudo", f"Hook '{hook_name}' should NOT run with sudo even when sudo=True")
+                self.assertNotEqual(
+                    called_cmd[0],
+                    "sudo",
+                    f"Hook '{hook_name}' should NOT run with sudo even when sudo=True",
+                )
                 if sys.platform == "win32":
                     self.assertIn("bash", called_cmd[0].lower())
                     self.assertEqual(called_cmd[-1], PureWindowsPath(hook_path).as_posix())
@@ -589,9 +579,8 @@ class TestInstallRepo(unittest.TestCase):
                     self.assertEqual(called_cmd[0], hook_path.as_posix())
 
     def test_lifecycle_hook_non_executable_runs_via_interpreter_fallback(self) -> None:
-        """Verifies that execute_hook_script falls back to interpreter without mutating disk permissions."""
+        """Verifies that non-executable hook script falls back to interpreter without mutating disk permissions."""
         from unittest.mock import patch
-        from drift.hooks.lifecycle_hooks import execute_hook_script
 
         pkg = "pkg_hook_perm"
         pkg_install_dir = Path(self.install_dir) / pkg
@@ -601,17 +590,21 @@ class TestInstallRepo(unittest.TestCase):
         hook_script.write_text("#!/bin/bash\necho ok\n", encoding="utf-8")
         hook_script.chmod(0o644)
 
-        config = PackageConfig(PackageSectionConfig(name=pkg))
+        config = PackageConfig.from_dict(
+            {
+                "package": {"name": pkg},
+                "hooks": {"pre_install": hook_script.as_posix()},
+            },
+            package_name=pkg,
+            workspace_config=self.workspace_config,
+            tier=PackageTier.INSTALL,
+        )
 
         with patch("drift.hooks.lifecycle_hooks.run_command") as mock_run:
             mock_run.return_value.returncode = 0
-            execute_hook_script(
-                hook_path=hook_script,
-                pkg=pkg,
-                hook_name="pre_install",
-                metadata=config,
-                cwd=Path(self.system_target_dir)
-            )
+            mock_run.return_value.stdout = ""
+            mock_run.return_value.stderr = ""
+            config.hooks.trigger("pre_install")
             called_cmd = mock_run.call_args[0][0]
             # On POSIX, non-executable .sh runs via /bin/bash fallback
             if sys.platform != "win32":
@@ -621,7 +614,7 @@ class TestInstallRepo(unittest.TestCase):
                 self.assertFalse(bool(hook_script.stat().st_mode & 0o111))
 
     def test_lifecycle_hooks_receive_package_envs(self) -> None:
-        """Verifies that lifecycle hooks receive drift_package_name, drift_package_target_dir, and drift_package_install_method in env."""
+        """Verifies that lifecycle hooks receive drift_package_name, drift_package_target_dir, drift_package_install_method, drift_hook_name, and drift_hook_tier in env."""
         from drift.primitives.install_repo import install_one_package
         from drift.core.state_registry import StateRegistry
 
@@ -655,6 +648,8 @@ class TestInstallRepo(unittest.TestCase):
             captured_envs["drift_package_name"] = os.environ.get("drift_package_name")
             captured_envs["drift_package_target_dir"] = os.environ.get("drift_package_target_dir")
             captured_envs["drift_package_install_method"] = os.environ.get("drift_package_install_method")
+            captured_envs["drift_hook_name"] = os.environ.get("drift_hook_name")
+            captured_envs["drift_hook_tier"] = os.environ.get("drift_hook_tier")
             from unittest.mock import MagicMock
             res = MagicMock()
             res.returncode = 0
@@ -671,15 +666,105 @@ class TestInstallRepo(unittest.TestCase):
                 options=InstallOptions(resolve_symlinks=False, force=True)
             )
 
-        # Verifies workspace_config default target directory was properly passed and not clobbered
+        # Verifies workspace_config default target directory and hook identity envs were properly passed
         self.assertEqual(captured_envs.get("drift_package_name"), pkg)
         self.assertEqual(captured_envs.get("drift_package_target_dir"), Path(self.system_target_dir).expanduser().as_posix())
         self.assertEqual(captured_envs.get("drift_package_install_method"), "copy")
+        self.assertEqual(captured_envs.get("drift_hook_name"), "post_install")
+        self.assertEqual(captured_envs.get("drift_hook_tier"), "install")
 
         # Confirm envs were unloaded cleanly
         self.assertNotIn("drift_package_name", os.environ)
         self.assertNotIn("drift_package_target_dir", os.environ)
         self.assertNotIn("drift_package_install_method", os.environ)
+        self.assertNotIn("drift_hook_name", os.environ)
+        self.assertNotIn("drift_hook_tier", os.environ)
+
+    def test_multi_command_hook_execution_steps_short_circuit_and_override_envs(self) -> None:
+        """Verifies multi-command HookResult.steps, failure short-circuiting, and override_env_keys filtering."""
+        pkg = "pkg_multi_cmd"
+        pkg_install_dir = self.install_dir / pkg
+        hooks_dir = pkg_install_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+
+        step1_script = hooks_dir / "step1.sh"
+        step1_script.write_text("#!/bin/sh\necho \"STEP1:$1:$DEBIAN_FRONTEND:$drift_hook_name:$drift_hook_tier\"\n", encoding="utf-8")
+        step1_script.chmod(0o755)
+
+        step2_script = hooks_dir / "step2.sh"
+        step2_script.write_text("#!/bin/sh\necho \"STEP2:$1\"\n", encoding="utf-8")
+        step2_script.chmod(0o755)
+
+        ws_with_override = WorkspaceConfig(
+            drift_root=self.drift_root,
+            workspace=WorkspaceSectionConfig(default_target_directory=self.system_target_dir),
+            settings=SettingsConfig(hook_inject_non_interactive_envs=True),
+        )
+
+        config = PackageConfig.from_dict(
+            {
+                "package": {
+                    "name": pkg,
+                    "target_directory": self.system_target_dir.as_posix(),
+                },
+                "env": {
+                    "override": {
+                        "DEBIAN_FRONTEND": "readline",
+                    },
+                },
+                "hooks": {
+                    "post_install": [
+                        "drift_hooks/step1.sh alpha",
+                        "drift_hooks/step2.sh beta",
+                    ],
+                    "custom": {
+                        "partial_fail": [
+                            "drift_hooks/step1.sh ok",
+                            "sh -c 'echo boom >&2; exit 7'",
+                            "drift_hooks/step2.sh should_not_run",
+                        ],
+                    },
+                    "failure_is_fatal": False,
+                },
+            },
+            package_name=pkg,
+            workspace_config=ws_with_override,
+            tier=PackageTier.INSTALL,
+        )
+
+        # 1. Multi-step success with user override_env_keys winning over DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS
+        non_streaming = HookExecFlags(streaming=False)
+        with config.package_envs():
+            res = config.hooks.trigger("post_install", flags=non_streaming)
+        self.assertEqual(res.status, "SUCCESS")
+        self.assertEqual(res.tier, PackageTier.INSTALL)
+        self.assertEqual(res.pkg_tier_dir, pkg_install_dir)
+        self.assertEqual(len(res.steps), 2)
+        self.assertTrue(res.steps[0].is_success)
+        self.assertTrue(res.steps[1].is_success)
+        self.assertIn("STEP1:alpha:readline:post_install:install", res.steps[0].stdout)
+        self.assertIn("STEP2:beta", res.steps[1].stdout)
+        self.assertEqual(res.exit_code, 0)
+
+        # 2. Multi-step short-circuit on step 2 failure (with raise_on_error=False returning FAILED HookResult)
+        res_fail = config.hooks.trigger(
+            "partial_fail",
+            flags=HookExecFlags(streaming=False, raise_on_error=False),
+        )
+        self.assertEqual(res_fail.status, "FAILED")
+        self.assertEqual(len(res_fail.steps), 2)
+        self.assertTrue(res_fail.steps[0].is_success)
+        self.assertFalse(res_fail.steps[1].is_success)
+        self.assertEqual(res_fail.steps[1].exit_code, 7)
+        self.assertEqual(res_fail.exit_code, 7)
+        self.assertIn("boom", res_fail.stderr)
+
+        # 3. With raise_on_error=True (default), raises HookExecutionError carrying is_fatal=False and exit_code=7
+        from drift.core.exceptions import HookExecutionError
+        with self.assertRaises(HookExecutionError) as cm:
+            config.hooks.trigger("partial_fail", flags=non_streaming)
+        self.assertFalse(cm.exception.is_fatal)
+        self.assertEqual(cm.exception.hook_exit_code, 7)
 
     def test_install_copy_respects_ignore(self) -> None:
         """Verifies that 'copy' installation method respects .drift_ignore patterns."""
@@ -835,6 +920,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         plan = plan_package_install(
@@ -940,7 +1026,7 @@ class TestInstallRepo(unittest.TestCase):
         # Re-run standalone deployment (without package_changes)
         res2 = run_primitive_5_install(self.workspace_config, [pkg])
         self.assertEqual(res2.status, "SUCCESS")
-        self.assertEqual([a.src_path.relative_to(self.system_target_dir).as_posix() for a in res2.packages[0].plan.prune_backups if a.src_path is not None], ["file2.txt"])
+        self.assertEqual([a.src_path.relative_to(self.system_target_dir).as_posix() for a in res2.packages[0].plan.pruned if a.src_path is not None], ["file2.txt"])
 
         # 3. Assert file2.txt is pruned from system target
         self.assertFalse(system_file2.exists())
@@ -1336,13 +1422,9 @@ class TestInstallRepo(unittest.TestCase):
 
         # 2. Test package with missing install directory (corrupted stage)
         pkg_missing = "pkg_missing_dir"
-        metadata_missing = PackageConfig(
-            PackageSectionConfig(
-                name=pkg_missing,
-                install_method=InstallMethod.COPY,
-                target_directory=self.system_target_dir,
-                enable_install=True,
-            )
+        metadata_missing = PackageConfig.default(
+            pkg_missing,
+            workspace_config=self.workspace_config,
         )
         with self.assertRaises(PackageInstallDirMissingError) as cm:
             install_one_package(
@@ -1843,6 +1925,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
         plan = plan_package_install(
             context=context,
@@ -1880,6 +1963,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         fake_drift_dest = self.drift_root / "fake_drift_dest"
@@ -1935,6 +2019,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         plan = plan_package_install(
@@ -2002,6 +2087,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         plan = plan_package_install(
@@ -2068,6 +2154,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         plan = plan_package_install(
@@ -2110,6 +2197,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         # Create valid relative symlink pointing into install_pkg_dir
@@ -2174,6 +2262,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
         plan = plan_package_install(
             context=context,
@@ -2219,6 +2308,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
         plan = plan_package_install(
             context=context,
@@ -2253,6 +2343,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
         with self.assertRaises(InstallCollisionError) as cm:
             plan_package_install(
@@ -2292,6 +2383,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=False,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         plan = plan_package_install(
@@ -2333,6 +2425,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         # 1. Target does not exist -> plan creates CREATE_SYMLINK action
@@ -2389,6 +2482,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks("pkg_test"),
         )
         action = NormalFileAction(
             action_type=FileActionType.ENSURE_DIR,
@@ -2432,6 +2526,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=False,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         action = BackupFileAction(
@@ -2474,6 +2569,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=False,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         plan = plan_package_install(
@@ -2552,6 +2648,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks("pkg_test"),
         )
 
         deployable = [Path(f"file_{i}.txt") for i in [1, 2]]
@@ -3038,12 +3135,11 @@ class TestInstallRepo(unittest.TestCase):
         plan = prepare_install(self.workspace_config, [pkg])
         self.assertIsInstance(plan, InstallPlan)
         self.assertEqual(plan.packages_install_order, [pkg])
-        self.assertIn(pkg, plan.pkg_metadata_map)
-        self.assertEqual(plan.pkg_metadata_map[pkg].name, pkg)
         self.assertIsInstance(plan.state_registry, StateRegistry)
         self.assertIsInstance(plan.options, InstallOptions)
         self.assertIn(pkg, plan.package_plans)
         self.assertIn(pkg, plan.contexts)
+        self.assertEqual(plan.contexts[pkg].pkg_name, pkg)
 
         # Host system not yet modified
         self.assertFalse((self.system_target_dir / "app.conf").exists())
@@ -3092,14 +3188,13 @@ class TestInstallRepo(unittest.TestCase):
             deployable_files=[Path("test.conf")],
         )
 
-        with context.package_envs():
-            res = execute_package_install_impl(
-                context=context,
-                plan=plan,
-                state_registry=registry,
-                hook_flags=HookExecFlags(),
-                options=InstallOptions(),
-            )
+        res = execute_package_install_impl(
+            context=context,
+            plan=plan,
+            state_registry=registry,
+            hook_flags=HookExecFlags(),
+            options=InstallOptions(),
+        )
         self.assertEqual(res.status, "SUCCESS")
         self.assertTrue((self.system_target_dir / "test.conf").is_file())
         self.assertEqual((self.system_target_dir / "test.conf").read_text(encoding="utf-8"), "test data\n")
@@ -3163,6 +3258,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=False,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         plan = plan_package_install(context=context, deployable_files=[Path("script.sh")])
@@ -3384,6 +3480,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         delivery_ctx = context.delivery_context
@@ -3392,7 +3489,12 @@ class TestInstallRepo(unittest.TestCase):
         self.assertEqual(delivery_ctx.source_dir, pkg_install_dir)
         self.assertEqual(delivery_ctx.install_method, InstallMethod.SYMLINK)
         self.assertTrue(delivery_ctx.is_first_time)
-        self.assertEqual(delivery_ctx.abs_drift_root, self.workspace_config.drift_root.resolve())
+        self.assertFalse(hasattr(delivery_ctx, "abs_drift_root"))
+        if CAN_SYMLINK:
+            internal_sym = self.system_target_dir / "internal_probe_sym"
+            internal_sym.symlink_to(pkg_install_dir / "app.conf")
+            self.assertTrue(delivery_ctx.check_is_symlink_pointing_into_drift_root(internal_sym))
+            internal_sym.unlink()
 
         # Test resolve_backup_path (encodes hidden dot to dot- prefix in backup store)
         backup_path = delivery_ctx.resolve_backup_path(Path(".app.conf"))
@@ -3413,7 +3515,7 @@ class TestInstallRepo(unittest.TestCase):
         rev_ctx = DeliveryInspectionContext(
             target_dir=pkg_install_dir,
             source_dir=self.system_target_dir,
-            drift_root=Path("/nonexistent"),
+            drift_root=Path("/nonexistent").resolve(),
             install_method=InstallMethod.COPY,
             is_first_time=False,
             backup_pkg_dir=None,
@@ -3608,6 +3710,7 @@ class TestInstallRepo(unittest.TestCase):
             sudo=False,
             is_first_time=True,
             drift_root=self.workspace_config.drift_root,
+            hooks=self._empty_hooks(pkg),
         )
 
         plan = plan_package_install(
@@ -3777,6 +3880,12 @@ class TestInstallRepo(unittest.TestCase):
         self.assertEqual([p.package for p in res_both.packages], ["pkg_b", "pkg_a"])
         self.assertEqual(res_both.packages[0].status, "SUCCESS")
         self.assertEqual(res_both.packages[1].status, "SKIPPED")
+        self.assertIsNone(res_both.packages[1].error)
+        self.assertEqual(res_both.packages[1].skip_reason, "No changes detected and reinstall is False")
+        self.assertIn("⏭️ Package 'pkg_a': SKIPPED", res_both.format_text())
+        self.assertIn("Skipped: No changes detected and reinstall is False", res_both.format_text())
+        self.assertNotIn("❌", res_both.format_text())
+        self.assertNotIn("Error:", res_both.format_text())
 
         # 4. With reinstall=True: pkg_a should NOT be skipped, and should plan real reinstall mutations
         plan_reinstall = prepare_install(
@@ -3790,6 +3899,109 @@ class TestInstallRepo(unittest.TestCase):
         self.assertTrue(plan_reinstall.package_plans["pkg_a"].has_mutations)
         self.assertEqual(len(plan_reinstall.package_plans["pkg_a"].skipped), 0)
         self.assertTrue(any(a.action_type == FileActionType.UPDATE_COPY for a in plan_reinstall.package_plans["pkg_a"].actions))
+
+    def test_staged_package_without_host_mutations_runs_update_hooks_then_skips_pass2(self) -> None:
+        """Verifies Option 1A + 2A: 'staged' state prevents premature can_skip on apply, then Pass 2 skips cleanly."""
+        import sys as _sys
+        from drift.core.constants import STATE_REGISTRY_FILE_NAME
+
+        pkg_name = "pkg_staged_hook"
+        pkg_dir = self.install_dir / pkg_name
+        hooks_dir = pkg_dir / DRIFT_INTERNAL_DIR_NAME / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        marker_file = self.system_target_dir / "post_update_count.txt"
+        hook_script = hooks_dir / "on_update.py"
+        hook_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            f"p = Path({marker_file.as_posix()!r})\n"
+            "prev = int(p.read_text(encoding='utf-8')) if p.exists() else 0\n"
+            "p.write_text(str(prev + 1), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        hook_script.chmod(0o755)
+        (pkg_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_name}"\ninstall_method = "copy"\n'
+            f'target_directory = "{self.system_target_dir.as_posix()}"\nenable_install = true\n\n'
+            f'[hooks]\npost_update = "drift_hooks/on_update.py"\n',
+            encoding="utf-8",
+        )
+        (pkg_dir / "payload.txt").write_text("v1\n", encoding="utf-8")
+        self.workspace_config.packages_enable[pkg_name] = True
+        silent_opts = InstallOptions(flags=HookExecFlags(streaming=False))
+
+        # Baseline cold deploy -> state == "installed", last_deployed populated
+        res_cold = run_primitive_5_install(self.workspace_config, [pkg_name], options=silent_opts)
+        self.assertEqual(res_cold.packages[0].status, "SUCCESS")
+        self.assertFalse(marker_file.exists())  # first-time install triggers post_install, not post_update
+
+        state_file = self.install_dir / STATE_REGISTRY_FILE_NAME
+        reg = load_state_registry(state_file)
+        self.assertEqual(reg.get_package_state(pkg_name), "installed")
+
+        # Simulate `drift stage` updating control-plane hook only (0 host file mutations, state -> "staged")
+        reg.set_package_state(pkg_name, "staged")
+        reg.save()
+
+        # Pass 1 (`drift apply`): has_pending_state=True blocks can_skip -> runs post_update & finalizes "installed"
+        res_pass1 = run_primitive_5_install(self.workspace_config, [pkg_name], options=silent_opts)
+        self.assertEqual(res_pass1.packages[0].status, "SUCCESS")
+        self.assertIsNone(res_pass1.packages[0].error)
+        self.assertIsNone(res_pass1.packages[0].skip_reason)
+        self.assertEqual(marker_file.read_text(encoding="utf-8"), "1")
+        self.assertEqual(load_state_registry(state_file).get_package_state(pkg_name), "installed")
+
+        # Pass 2 (Warm `drift apply`): state == "installed" & 0 mutations -> SKIPPED with skip_reason, error=None
+        res_pass2 = run_primitive_5_install(self.workspace_config, [pkg_name], options=silent_opts)
+        self.assertEqual(res_pass2.packages[0].status, "SKIPPED")
+        self.assertIsNone(res_pass2.packages[0].error)
+        self.assertEqual(res_pass2.packages[0].skip_reason, "No changes detected and reinstall is False")
+        self.assertEqual(marker_file.read_text(encoding="utf-8"), "1")
+        serialized = res_pass2.to_dict()["packages"][0]
+        self.assertIsNone(serialized["error"])
+        self.assertEqual(serialized["skip_reason"], "No changes detected and reinstall is False")
+
+        # Also verify HookExecFlags(load_envs=False) is respected during install & uninstall
+        env_probe_file = self.system_target_dir / "env_probe.txt"
+        hook_script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            "from pathlib import Path\n"
+            f"Path({env_probe_file.as_posix()!r}).write_text(os.environ.get('PKG_ONLY_VAR', '<missing>'), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        hook_script.chmod(0o755)
+        (pkg_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_name}"\ninstall_method = "copy"\n'
+            f'target_directory = "{self.system_target_dir.as_posix()}"\nenable_install = true\n\n'
+            '[env.default]\nPKG_ONLY_VAR = "injected_val"\n\n'
+            '[hooks]\npost_update = "drift_hooks/on_update.py"\n'
+            'pre_uninstall = "drift_hooks/on_update.py"\n',
+            encoding="utf-8",
+        )
+        # With load_envs=False -> PKG_ONLY_VAR must NOT be injected into hook subprocess
+        run_primitive_5_install(
+            self.workspace_config,
+            [pkg_name],
+            options=InstallOptions(reinstall=True, flags=HookExecFlags(load_envs=False, streaming=False)),
+        )
+        self.assertEqual(env_probe_file.read_text(encoding="utf-8"), "<missing>")
+
+        # With load_envs=True (default) -> PKG_ONLY_VAR IS injected
+        run_primitive_5_install(
+            self.workspace_config,
+            [pkg_name],
+            options=InstallOptions(reinstall=True, flags=HookExecFlags(load_envs=True, streaming=False)),
+        )
+        self.assertEqual(env_probe_file.read_text(encoding="utf-8"), "injected_val")
+
+        # Dry-run total_actions counts only mutating actions (ignoring INFO_MESSAGE & SKIP_IDENTICAL)
+        dry_res = run_primitive_5_install(
+            self.workspace_config,
+            [pkg_name],
+            options=InstallOptions(dry_run=True),
+        )
+        self.assertIn("Total planned actions: 0 (zero host mutations performed).", dry_res.format_text())
 
     def test_package_install_context_reinstall_field_and_propagation(self) -> None:
         """Verifies that PackageInstallContext encapsulates reinstall flag and propagates it to delivery_context."""
@@ -3910,8 +4122,8 @@ class TestInstallDependencies(unittest.TestCase):
 
         # 2. Valid full_universe_deps passes
         valid_deps = {
-            "pkg_a": PackageDependencies(items=[]),
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
+            "pkg_a": PackageDependencies(items=()),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
         }
         assert_packages_install_ready(
             workspace_config=self.workspace_config,
@@ -3924,8 +4136,8 @@ class TestInstallDependencies(unittest.TestCase):
 
         # 3. Cyclic dependency raises ConfigError
         cyclic_deps = {
-            "pkg_a": PackageDependencies(items=[PackageDependency(name="pkg_b")]),
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
+            "pkg_a": PackageDependencies(items=(PackageDependency(name="pkg_b"),)),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
         }
         with self.assertRaises(ConfigError) as ctx:
             assert_packages_install_ready(
@@ -4245,6 +4457,46 @@ class TestInstallDependencies(unittest.TestCase):
         execute_delivery_actions(exec_ctx, actions)
         self.assertFalse(host_orphan_dir.exists())
 
+    @unittest.skipUnless(check_can_symlink(), "Symlinks not supported")
+    def test_symlink_to_copy_mode_switch_preserves_install_payload_two_pass(self) -> None:
+        """Verifies switching install_method from symlink to copy replaces the host symlink without writing through into install/<pkg>/ and is warm-idempotent."""
+        pkg = "pkg_sym_to_copy"
+        pkg_install = self.install_dir / pkg
+        (pkg_install / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_install / "app.conf").write_text("v1", encoding="utf-8")
+        (pkg_install / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg}"\ninstall_method = "symlink"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        self.workspace_config.packages_enable[pkg] = True
+
+        # Initial symlink install
+        res1 = run_primitive_5_install(self.workspace_config, target_pkgs=[pkg])
+        self.assertEqual(res1.status, "SUCCESS")
+        host_conf = self.system_target_dir / "app.conf"
+        self.assertTrue(host_conf.is_symlink())
+
+        # Switch to copy with updated payload content
+        (pkg_install / "app.conf").write_text("v2_copy", encoding="utf-8")
+        (pkg_install / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg}"\ninstall_method = "copy"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        reg = load_state_registry(self.install_dir / "state.toml")
+        reg.set_package_state(pkg, "staged")
+        reg.save()
+
+        res2 = run_primitive_5_install(self.workspace_config, target_pkgs=[pkg])
+        self.assertEqual(res2.status, "SUCCESS")
+        self.assertFalse(host_conf.is_symlink())
+        self.assertEqual(host_conf.read_text(encoding="utf-8"), "v2_copy")
+        self.assertEqual((pkg_install / "app.conf").read_text(encoding="utf-8"), "v2_copy")
+
+        # Warm pass -> skipped cleanly
+        res3 = run_primitive_5_install(self.workspace_config, target_pkgs=[pkg])
+        self.assertEqual(res3.status, "SUCCESS")
+        self.assertEqual(res3.packages[0].status, "SKIPPED")
+
 
 class TestNativeSymlinkComputation(unittest.TestCase):
     """Tests for native symlink target computation and external directory symlink handling."""
@@ -4401,6 +4653,77 @@ class TestFolderDeliveryActionLogging(unittest.TestCase):
         summary = format_action_summary([render_act, config_act])
         self.assertIn("1 to render", summary)
         self.assertIn("1 config", summary)
+
+    def test_install_plan_rebase_install_dir_starmap_and_state_registry(self) -> None:
+        """Verifies InstallPlan.rebase_install_dir rebases contexts, short-circuits unchanged contexts, and binds state_registry."""
+        from drift.core.ignore import DriftIgnore
+        from drift.core.state_registry import StateRegistry
+        from drift.models.install_models import InstallOptions, InstallPlan, PackageInstallContext
+
+        ws_root = Path("/tmp/drift_rebase_test").resolve()
+        staged_base = ws_root / "tmp_stage_install"
+        canonical_base = ws_root / "install"
+
+        ws_rebase = WorkspaceConfig(ws_root)
+        pkg_a = PackageConfig.default("pkg_a", ws_rebase).with_install_dir(staged_base / "pkg_a")
+        pkg_b = PackageConfig.default("pkg_b", ws_rebase).with_install_dir(staged_base / "pkg_b")
+
+        ctx_a = PackageInstallContext(
+            pkg_name="pkg_a",
+            install_pkg_dir=staged_base / "pkg_a",
+            backup_pkg_dir=ws_root / "backup" / "pkg_a",
+            target_dir=ws_root / "target_a",
+            install_method=InstallMethod.COPY,
+            ignore_handler=DriftIgnore(patterns=[]),
+            sudo=False,
+            is_first_time=True,
+            drift_root=ws_root,
+            source_dir_mask=canonical_base / "pkg_a",
+            hooks=pkg_a.hooks,
+        )
+        ctx_b = PackageInstallContext(
+            pkg_name="pkg_b",
+            install_pkg_dir=staged_base / "pkg_b",
+            backup_pkg_dir=ws_root / "backup" / "pkg_b",
+            target_dir=ws_root / "target_b",
+            install_method=InstallMethod.COPY,
+            ignore_handler=DriftIgnore(patterns=[]),
+            sudo=False,
+            is_first_time=False,
+            drift_root=ws_root,
+            source_dir_mask=canonical_base / "pkg_b",
+            hooks=pkg_b.hooks,
+        )
+
+        orig_reg = StateRegistry()
+        override_reg = StateRegistry()
+
+        plan = InstallPlan(
+            state_registry=orig_reg,
+            options=InstallOptions(),
+            packages_install_order=["pkg_a", "pkg_b"],
+            contexts={"pkg_a": ctx_a, "pkg_b": ctx_b},
+        )
+
+        # 1. Without state_registry override -> preserves orig_reg while rebasing contexts
+        rebased_default = plan.rebase_install_dir(canonical_base)
+        self.assertIs(rebased_default.state_registry, orig_reg)
+        self.assertEqual(rebased_default.contexts["pkg_a"].install_pkg_dir, canonical_base / "pkg_a")
+        self.assertEqual(rebased_default.contexts["pkg_b"].install_pkg_dir, canonical_base / "pkg_b")
+        self.assertIsNone(rebased_default.contexts["pkg_a"].source_dir_mask)
+        self.assertEqual(rebased_default.contexts["pkg_a"].hooks.ctx.install_dir, canonical_base / "pkg_a")
+        # Identity short-circuit on second rebase to same canonical_base
+        self.assertIs(
+            rebased_default.contexts["pkg_a"].rebase_install_dir(canonical_base),
+            rebased_default.contexts["pkg_a"],
+        )
+        # Original plan remains unmutated
+        self.assertEqual(plan.contexts["pkg_a"].install_pkg_dir, staged_base / "pkg_a")
+
+        # 2. With explicit state_registry override -> binds override_reg
+        rebased_override = plan.rebase_install_dir(canonical_base, state_registry=override_reg)
+        self.assertIs(rebased_override.state_registry, override_reg)
+        self.assertEqual(rebased_override.contexts["pkg_b"].install_pkg_dir, canonical_base / "pkg_b")
 
 
 if __name__ == "__main__":

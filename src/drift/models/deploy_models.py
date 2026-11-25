@@ -4,18 +4,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING
 
-from ..core.constants import ExitCode, RollbackPolicy
+from ..core.constants import ExitCode, InstallMethod, RollbackPolicy
 from ..core.file_action import (
     FileAction,
     filter_display_actions,
     format_action_line,
     format_action_summary,
+    is_mutating_action,
 )
 from ..core.mixins import AlwaysTruthy
-from ..core.serialization import SerializableModel
-from ..utils.func_utils import partition
+from ..core.serialization import SerializableModel, assert_valid_drift_root
+from ..utils.func_utils import branch, choose, partition, when_none, when_not_none
 from .install_models import PackageInstallPlan, PackageInstallResult
 from .render_models import PackageRenderResult
 from .reverse_sync_models import PackageReverseSyncPlan
@@ -60,13 +62,14 @@ class DeployOptions(AlwaysTruthy):
 
     def get_hook_flags(self, settings: Optional[SettingsConfig] = None) -> HookExecFlags:
         """Derives HookExecFlags, merging DeployOptions flags with workspace settings."""
-        from ..hooks.lifecycle_hooks import HookExecFlags
-        effective_no_hooks = self.no_hooks if not self.dry_run else (not self.with_hooks)
-        return HookExecFlags.resolve(
+        from ..hooks.lifecycle_hooks import resolve_options_hook_flags
+        effective_no_hooks = choose(self.dry_run, not self.with_hooks, self.no_hooks)
+        return resolve_options_hook_flags(
             self.flags,
             settings=settings,
-            fallback=HookExecFlags(no_hooks=effective_no_hooks, no_cache=self.no_cache),
-            override=HookExecFlags(dry_run=self.dry_run),
+            dry_run=self.dry_run,
+            no_cache=self.no_cache,
+            fallback_no_hooks=effective_no_hooks,
         )
 
 
@@ -118,7 +121,8 @@ class RollbackResult(SerializableModel):
 @dataclass
 class PackageDeployPreview(SerializableModel):
     """Planned actions across all deployment stages for a single package."""
-    package_name: str = ""
+    package_name: str
+    drift_root: Path = field(repr=False, metadata={"serialize": False})
     reverse_sync_plan: Optional[PackageReverseSyncPlan] = None
     render_plan: Optional[PackageRenderResult] = None
     stage_plan: Optional[PackageStagePlan] = None
@@ -126,11 +130,21 @@ class PackageDeployPreview(SerializableModel):
     drift_warning: Optional[str] = None
     error: Optional[Exception] = None
 
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates PackageDeployPreview invariants: `drift_root` must be a strictly absolute `Path`."""
+        assert_valid_drift_root(self.drift_root, "PackageDeployPreview")
+
     @property
     def has_changes(self) -> bool:
         render_changed = self.render_plan is not None and self.render_plan.has_changes
         stage_changed = self.stage_plan is not None and self.stage_plan.has_changes
-        install_changed = self.install_plan is not None and self.install_plan.has_changes
+        install_changed = self.install_plan is not None and (
+            self.install_plan.has_changes
+            or (not self.install_plan.can_skip and bool(self.install_plan.hooks_to_trigger))
+        )
         return render_changed or stage_changed or install_changed
 
     @property
@@ -143,45 +157,54 @@ class PackageDeployPreview(SerializableModel):
 
     @property
     def error_message(self) -> Optional[str]:
-        return str(self.error) if self.error is not None else None
+        return when_not_none(self.error, str)
 
     @property
     def error_type(self) -> Optional[str]:
-        return type(self.error).__name__ if self.error is not None else None
+        return when_not_none(self.error, lambda e: type(e).__name__)
 
-    def format_text(self, verbose: bool = False, show_all: bool = False) -> str:
+    def format_text(
+        self,
+        verbose: bool = False,
+        show_all: bool = False,
+    ) -> str:
         """Formats the package deploy preview for terminal output."""
-        status_parts = []
-        if self.error:
-            status_parts.append(f"ERROR: {self.error}")
-        elif self.has_changes:
-            status_parts.append("CHANGES")
-        else:
-            status_parts.append("UNCHANGED")
-        if self.has_drift:
-            status_parts.append("DRIFT")
+        is_render_skipped = self.render_plan is not None and self.render_plan.status == "SKIPPED"
+        status_parts = [
+            branch(
+                self.error is not None, lambda: f"ERROR: {self.error}",
+                is_render_skipped, lambda: "SKIPPED",
+                self.has_changes, lambda: "CHANGES",
+                lambda: "UNCHANGED",
+            ),
+            *choose(self.has_drift, ["DRIFT"], []),
+        ]
 
         status_str = f" [{', '.join(status_parts)}]"
         lines = [f"📦 Package: {self.package_name}{status_str}"]
 
         if self.error:
             lines.append(f"  ❌ Error: {self.error}")
+        elif is_render_skipped and self.render_plan is not None and self.render_plan.skip_reason:
+            lines.append(f"  ⏭️  Skipped: {self.render_plan.skip_reason}")
 
         if self.drift_warning:
             lines.append(f"  ⚠️  Drift: {self.drift_warning}")
 
         def len_actions(actions: Optional[List[FileAction]]) -> str:
-            return (
-                f"{len(actions)} {'action' if len(actions) == 1 else 'actions'}"
-                if actions is not None
-                else "empty"
+            return branch(
+                actions is not None,
+                lambda: f"{len(actions)} {choose(len(actions) == 1, 'action', 'actions')}",  # type: ignore[arg-type]
+                lambda: "empty",
             )
 
         if self.reverse_sync_plan and (verbose or self.reverse_sync_plan.has_changes):
             display_rev_actions = filter_display_actions(self.reverse_sync_plan.actions, verbose=verbose)
             if display_rev_actions:
                 lines.append(f"  🔄 Reverse Sync Plan: ({len_actions(display_rev_actions)})")
-                lines.extend(f"  {format_action_line(a)}" for a in display_rev_actions)
+                lines.extend(
+                    map(lambda a: f"  {format_action_line(a, drift_root=self.drift_root)}", display_rev_actions)
+                )
                 lines.append(f"     Summary: {format_action_summary(self.reverse_sync_plan.actions)}")
 
         if self.render_plan:
@@ -189,7 +212,9 @@ class PackageDeployPreview(SerializableModel):
             if verbose or self.render_plan.has_changes:
                 lines.append(f"  🎨 Render Actions: ({len_actions(display_render_actions)})")
                 if display_render_actions:
-                    lines.extend(f"  {format_action_line(a)}" for a in display_render_actions)
+                    lines.extend(
+                        map(lambda a: f"  {format_action_line(a, drift_root=self.drift_root)}", display_render_actions)
+                    )
                 lines.append(f"     Summary: {format_action_summary(self.render_plan.actions)}")
 
         if self.stage_plan:
@@ -197,20 +222,57 @@ class PackageDeployPreview(SerializableModel):
             if verbose or self.stage_plan.has_changes:
                 lines.append(f"  📁 Stage Actions: ({len_actions(display_stage_actions)})")
                 if display_stage_actions:
-                    lines.extend(f"  {format_action_line(a)}" for a in display_stage_actions)
+                    lines.extend(
+                        map(lambda a: f"  {format_action_line(a, drift_root=self.drift_root)}", display_stage_actions)
+                    )
                 lines.append(f"     Summary: {format_action_summary(self.stage_plan.actions)}")
 
         if self.install_plan:
             display_install_actions = filter_display_actions(self.install_plan.actions, verbose=verbose)
-            will_deploy = self.stage_plan is not None and self.stage_plan.has_changes
+            will_deploy = (self.stage_plan is not None and self.stage_plan.has_changes) or not self.install_plan.can_skip
+            staged_mutating_dsts = branch(
+                self.stage_plan is not None,
+                lambda: set(filter(None, map(
+                            lambda a: a.dst_path,
+                            filter(is_mutating_action, self.stage_plan.actions),  # type: ignore[union-attr]
+                        ))),
+                set,
+            )
+            in_place_symlink_count = branch(
+                self.install_plan.install_method == InstallMethod.SYMLINK and bool(staged_mutating_dsts),
+                lambda: sum(map(
+                        lambda a: a.src_path in staged_mutating_dsts,
+                        self.install_plan.skipped,  # type: ignore[union-attr]
+                    )),
+                lambda: 0,
+            )
+            is_symlink_in_place = in_place_symlink_count > 0 and not self.install_plan.has_changes
             has_hooks = bool(self.install_plan.hooks_to_trigger)
-            if verbose or self.install_plan.has_changes or (will_deploy and has_hooks):
-                lines.append(f"  🚀 Install Actions: ({len_actions(display_install_actions)})")
+            if verbose or self.install_plan.has_changes or is_symlink_in_place or (will_deploy and has_hooks):
+                header_detail = branch(
+                    bool(display_install_actions),
+                    lambda: len_actions(display_install_actions),
+                    is_symlink_in_place,
+                    lambda: "in-place via existing symlinks",
+                    will_deploy,
+                    lambda: "no host file changes",
+                    lambda: len_actions(display_install_actions),
+                )
+                summary_suffix = branch(
+                    not display_install_actions and is_symlink_in_place,
+                    lambda: " (already linked)",
+                    bool(display_install_actions) and in_place_symlink_count > 0,
+                    lambda: f" ({in_place_symlink_count} updated in-place via existing symlinks)",
+                    lambda: "",
+                )
+                lines.append(f"  🚀 Install Actions: ({header_detail})")
                 if display_install_actions:
-                    lines.extend(f"  {format_action_line(a)}" for a in display_install_actions)
+                    lines.extend(
+                        map(lambda a: f"  {format_action_line(a, drift_root=self.drift_root)}", display_install_actions)
+                    )
                 if self.install_plan.hooks_to_trigger:
                     lines.append(f"     Hooks: {', '.join(self.install_plan.hooks_to_trigger)}")
-                lines.append(f"     Summary: {format_action_summary(self.install_plan.actions)}")
+                lines.append(f"     Summary: {format_action_summary(self.install_plan.actions)}{summary_suffix}")
 
         return "\n".join(lines)
 
@@ -283,7 +345,11 @@ class WorkspaceDeployPreview(SerializableModel):
         data["packages_with_errors"] = self.packages_with_errors
         return data
 
-    def format_text(self, verbose: bool = False, show_all: bool = False, use_rich: bool = True) -> str:
+    def format_text(
+        self,
+        verbose: bool = False,
+        show_all: bool = False,
+    ) -> str:
         """Formats the deployment preview for human-readable terminal output."""
         lines = [f"=== Workspace Deployment Preview: {self.command} (Status: {self.status}) ==="]
         total_count = len(self.package_previews)
@@ -308,7 +374,12 @@ class WorkspaceDeployPreview(SerializableModel):
             if pkg in self.package_previews:
                 p = self.package_previews[pkg]
                 if show_all or p.has_changes or p.error or p.has_drift or verbose:
-                    lines.append(p.format_text(verbose=verbose, show_all=show_all))
+                    lines.append(
+                        p.format_text(
+                            verbose=verbose,
+                            show_all=show_all,
+                        )
+                    )
         unchanged = self.packages_unchanged
         if unchanged and not show_all and not verbose:
             lines.append(f"✨ {len(unchanged)} package(s) unchanged: {', '.join(unchanged)}")

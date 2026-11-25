@@ -73,6 +73,7 @@ from ..schema import (
     HELP_TOPICS,
     INSTALL_METHODS,
     LIFECYCLE_HOOKS,
+    PACKAGE_TIERS,
     ROLLBACK_POLICIES,
 )
 from .workspace_markers import render_nu_marker_list
@@ -128,6 +129,8 @@ class NushellGenerator:
             "",
             self._render_static_completer(f"{cli}-lifecycle-hooks", LIFECYCLE_HOOKS),
             "",
+            self._render_static_completer(f"{cli}-tiers", PACKAGE_TIERS),
+            "",
             self._render_static_completer(f"{cli}-rollback-policies", ROLLBACK_POLICIES),
             "",
             "# =============================================================================",
@@ -141,7 +144,8 @@ class NushellGenerator:
         # Add global options to root extern
         lines.append(f'  --help(-h)                                      # Display help information')
         for opt in self.schema.global_options:
-            lines.append(f"  {self._render_option_signature(opt)}")
+            for sig in self._render_option_signatures(opt):
+                lines.append(f"  {sig}")
         lines.append("]")
         lines.append("")
 
@@ -151,7 +155,9 @@ class NushellGenerator:
         lines.append("# =============================================================================")
         lines.append("")
 
-        for cmd_name, cmd_spec in self.schema.commands.items():
+        for cmd_spec in self.schema.commands.values():
+            if cmd_spec.hidden:
+                continue
             lines.extend(self._render_command(cmd_spec))
             lines.append("")
 
@@ -166,46 +172,46 @@ class NushellGenerator:
             items.append(f'    {{ value: "{val_esc}", description: "{desc_esc}" }}')
         return f'def "nu-complete {name}" [] {{\n  [\n' + "\n".join(items) + "\n  ]\n}"
 
-    def _render_option_signature(self, opt: OptionSpec) -> str:
-        """Renders a single OptionSpec as a Nushell extern flag signature."""
-        long_flag = next((f for f in opt.flags if f.startswith("--")), None)
+    def _resolve_option_type_anno(self, opt: OptionSpec) -> str:
+        """Resolves the Nushell type/completer annotation for an OptionSpec."""
+        if not opt.takes_value:
+            return ""
+        if opt.is_directory or opt.is_file:
+            return ": path"
+        if opt.choices:
+            if opt.choices == SHELLS:
+                return f': string@"nu-complete {self.schema.cli_name}-shells"'
+            if opt.choices == INSTALL_METHODS:
+                return f': string@"nu-complete {self.schema.cli_name}-install-methods"'
+            if opt.choices == HELP_TOPICS:
+                return f': string@"nu-complete {self.schema.cli_name}-help-topics"'
+            if opt.choices == LIFECYCLE_HOOKS:
+                return f': string@"nu-complete {self.schema.cli_name}-lifecycle-hooks"'
+            if opt.choices == PACKAGE_TIERS:
+                return f': string@"nu-complete {self.schema.cli_name}-tiers"'
+            if opt.choices == ROLLBACK_POLICIES:
+                return f': string@"nu-complete {self.schema.cli_name}-rollback-policies"'
+        return ": string"
+
+    def _render_option_signatures(self, opt: OptionSpec) -> List[str]:
+        """Renders an OptionSpec (including any secondary --long aliases) as Nushell extern flag lines."""
+        long_flags = [f for f in opt.flags if f.startswith("--")]
         short_flag = next((f for f in opt.flags if f.startswith("-") and not f.startswith("--")), None)
-
-        if not long_flag:
-            flag_str = short_flag or opt.flags[0]
-        else:
-            flag_name = long_flag[2:]
-            if short_flag:
-                short_name = short_flag[1:]
-                flag_str = f"--{flag_name}(-{short_name})"
-            else:
-                flag_str = f"--{flag_name}"
-
-        # Determine type annotation if option takes value
-        if opt.takes_value:
-            if opt.is_directory or opt.is_file:
-                type_anno = ": path"
-            elif opt.choices:
-                if opt.choices == SHELLS:
-                    type_anno = f': string@"nu-complete {self.schema.cli_name}-shells"'
-                elif opt.choices == INSTALL_METHODS:
-                    type_anno = f': string@"nu-complete {self.schema.cli_name}-install-methods"'
-                elif opt.choices == HELP_TOPICS:
-                    type_anno = f': string@"nu-complete {self.schema.cli_name}-help-topics"'
-                elif opt.choices == LIFECYCLE_HOOKS:
-                    type_anno = f': string@"nu-complete {self.schema.cli_name}-lifecycle-hooks"'
-                elif opt.choices == ROLLBACK_POLICIES:
-                    type_anno = f': string@"nu-complete {self.schema.cli_name}-rollback-policies"'
-                else:
-                    type_anno = ": string"
-            else:
-                type_anno = ": string"
-        else:
-            type_anno = ""
-
-        full_decl = f"{flag_str}{type_anno}"
+        type_anno = self._resolve_option_type_anno(opt)
         desc = opt.description.replace("\n", " ").strip()
-        return f"{full_decl:<48} # {desc}"
+
+        if not long_flags:
+            flag_str = short_flag or opt.flags[0]
+            full_decl = f"{flag_str}{type_anno}"
+            return [f"{full_decl:<48} # {desc}"]
+
+        rendered: List[str] = []
+        for idx, lf in enumerate(long_flags):
+            flag_name = lf[2:]
+            flag_str = f"--{flag_name}(-{short_flag[1:]})" if (idx == 0 and short_flag) else f"--{flag_name}"
+            full_decl = f"{flag_str}{type_anno}"
+            rendered.append(f"{full_decl:<48} # {desc}")
+        return rendered
 
     def _render_positional_signature(self, pos: PositionalSpec) -> str:
         """Renders a single PositionalSpec as a Nushell extern positional signature."""
@@ -251,13 +257,16 @@ class NushellGenerator:
         ]
 
         # Options for this command
+        existing_flags = {f for o in cmd.options for f in o.flags}
         for opt in cmd.options:
-            lines.append(f"  {self._render_option_signature(opt)}")
+            for sig in self._render_option_signatures(opt):
+                lines.append(f"  {sig}")
 
         # Movable global options
         for g_opt in self.schema.global_options:
-            if is_movable_global_option(g_opt):
-                lines.append(f"  {self._render_option_signature(g_opt)}")
+            if is_movable_global_option(g_opt) and not any(f in existing_flags for f in g_opt.flags):
+                for sig in self._render_option_signatures(g_opt):
+                    lines.append(f"  {sig}")
 
         # Positional arguments
         for pos in cmd.positionals:

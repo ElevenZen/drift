@@ -31,7 +31,6 @@ Layers (ordered bottom-up by dependency):
     Layer 1: Functional Filtering & Deletion Helpers
         filter_candidate_package_dirs
         is_zombie_package_dir
-        filter_zombie_package_dirs
         check_has_package_wal_dir
         remove_purged_folders
     Layer 2: Database Purge Handlers
@@ -88,11 +87,6 @@ def is_zombie_package_dir(item: Path) -> bool:
         )
         return False
     return True
-
-
-def filter_zombie_package_dirs(items: Iterable[Path]) -> Iterator[Path]:
-    """Filters package directories that lack any valid package config file."""
-    return filter(is_zombie_package_dir, items)
 
 
 def check_has_package_wal_dir(pkg_backup_dir: Path) -> bool:

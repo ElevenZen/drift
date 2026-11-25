@@ -38,8 +38,12 @@ class TestIntegration(unittest.TestCase):
             subprocess.run(["git", "-C", repo_path.as_posix(), "config", "user.name", "Test User"], check=True, capture_output=True)
         
         # 2. Load workspace config
+        from dataclasses import replace
         self.workspace_config = WorkspaceConfig.from_workspace_dir(self.drift_root)
-        self.workspace_config.workspace.default_target_directory = self.system_target_dir
+        self.workspace_config.workspace = replace(
+            self.workspace_config.workspace,
+            default_target_directory=self.system_target_dir,
+        )
         
         self.source_dir = self.workspace_config.source_path
         self.install_dir = self.workspace_config.install_path
@@ -59,7 +63,8 @@ class TestIntegration(unittest.TestCase):
         from drift.primitives.install_repo import run_primitive_5_install
         from drift.primitives.uninstall_repo import run_primitive_7_uninstall_packages, UninstallOptions
         
-        self.workspace_config.settings.enable_symlink_on_windows = True
+        from dataclasses import replace
+        self.workspace_config.settings = replace(self.workspace_config.settings, enable_symlink_on_windows=True)
         pkg = "pkg_symlink"
         # Manually enable the package in the loaded config object
         self.workspace_config.packages_enable[pkg] = True
@@ -141,9 +146,10 @@ class TestIntegration(unittest.TestCase):
         from drift.primitives.stage_repo import run_primitive_4_stage_render_to_install
         from drift.primitives.install_repo import run_primitive_5_install
 
+        from dataclasses import replace
         pkg = "pkg_win_demote"
         self.workspace_config.packages_enable[pkg] = True
-        self.workspace_config.settings.enable_symlink_on_windows = False
+        self.workspace_config.settings = replace(self.workspace_config.settings, enable_symlink_on_windows=False)
 
         run_primitive_10_create_new_package(self.workspace_config, pkg)
         (self.source_dir / pkg / "app.txt").write_text("hello windows")
@@ -294,16 +300,22 @@ class TestIntegration(unittest.TestCase):
         self.workspace_config.packages_enable[pkg] = True
         
         # Override the mustache engine's render_command to use python so it doesn't depend on an external 'mustache' binary
+        from drift.config.render_engine_config import RenderEngineOverride
         py_bin = Path(sys.executable).as_posix()
-        for eng in self.workspace_config.render_engine_configs.values():
-            if eng.name == "mustache":
-                eng.render_command = [
-                    py_bin,
-                    "-c",
-                    "import json, sys, pathlib; data=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')); tmpl=pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'); print(tmpl.replace('{{user}}', data.get('user', '')), end='')",
-                    "%i",
-                    "%s",
-                ]
+        self.workspace_config.render_engine_configs = self.workspace_config.render_engine_configs.overlay(
+            [
+                RenderEngineOverride(
+                    name="mustache",
+                    render_command=(
+                        py_bin,
+                        "-c",
+                        "import json, sys, pathlib; data=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')); tmpl=pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'); print(tmpl.replace('{{user}}', data.get('user', '')), end='')",
+                        "%i",
+                        "%s",
+                    ),
+                )
+            ]
+        )
 
         # 1. Setup envsubst template for mustache input
         # Note: drift_root/config/ contains the source templates for engine inputs

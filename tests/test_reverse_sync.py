@@ -970,32 +970,6 @@ class TestReverseSync(unittest.TestCase):
         with self.assertRaises(ConfigError) as ctx:
             execute_reverse_sync(self.drift_root)
         self.assertIn("drift repair", str(ctx.exception))
-    def test_reverse_sync_ancestor_synced_check_helpers(self) -> None:
-        """Verifies _check_has_synced_ancestor and _collect_leaf_paths helpers."""
-        from drift.primitives.reverse_sync import _check_has_synced_ancestor, _collect_leaf_paths
-
-        synced_ancestors = {Path("dot-config"), Path("dot-local/share")}
-
-        # Direct child of synced ancestor
-        self.assertTrue(_check_has_synced_ancestor(Path("dot-config/app"), synced_ancestors))
-        self.assertTrue(_check_has_synced_ancestor(Path("dot-config/app/sub/file.txt"), synced_ancestors))
-        self.assertTrue(_check_has_synced_ancestor(Path("dot-local/share/data.txt"), synced_ancestors))
-
-        # Not a child of synced ancestor
-        self.assertFalse(_check_has_synced_ancestor(Path("dot-config"), synced_ancestors))
-        self.assertFalse(_check_has_synced_ancestor(Path("dot-local"), synced_ancestors))
-        self.assertFalse(_check_has_synced_ancestor(Path("dot-zshrc"), synced_ancestors))
-        self.assertFalse(_check_has_synced_ancestor(Path(""), synced_ancestors))
-
-        # Leaf paths collection
-        test_dir = self.system_target_dir / "leaf_test"
-        (test_dir / "sub1" / "nested").mkdir(parents=True, exist_ok=True)
-        (test_dir / "sub1" / "nested" / "file1.txt").write_text("1", encoding="utf-8")
-        (test_dir / "sub1" / "file2.txt").write_text("2", encoding="utf-8")
-
-        leaves = _collect_leaf_paths(test_dir)
-        leaf_names = [p.name for p in leaves]
-        self.assertEqual(leaf_names, ["file2.txt", "file1.txt"])
 
     def test_reverse_sync_fcd_parent_addition_syncs_tree_and_skips_descendants(self) -> None:
         """Verifies that when a directory with nested files is added in an FCD on host,

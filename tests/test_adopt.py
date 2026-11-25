@@ -121,7 +121,7 @@ class TestAdopt(unittest.TestCase):
             name="envsubst",
             input_file=config_dir / "envsubst.bash",
             suffix="envst",
-            render_command=["bash", "-c", "source %i && envsubst < %s"]
+            render_command=("bash", "-c", "source %i && envsubst < %s"),
         )
         self.workspace_config = WorkspaceConfig(
             drift_root=self.workspace_path,
@@ -129,7 +129,7 @@ class TestAdopt(unittest.TestCase):
                 default_target_directory=self.workspace_path / "system_home",
             ),
             packages_enable={},
-            render_engine_configs=RenderEngineRegistry({"envsubst": env_engine})
+            render_engine_configs=RenderEngineRegistry([env_engine])
         )
 
     def tearDown(self) -> None:
@@ -611,8 +611,8 @@ class TestAdopt(unittest.TestCase):
                 # The first character is for staged index changes. It should be empty/space or untracked '??'
                 self.assertIn(line[0], [" ", "?"])
 
-    def test_adopt_triggers_pre_source_hook_static(self) -> None:
-        """Verifies that a static pre_source hook is triggered in src/pkg before adopt processing."""
+    def test_adopt_triggers_prepare_source_hook_static(self) -> None:
+        """Verifies that a static prepare_source hook is triggered in src/pkg before adopt processing."""
         pkg = "pkg_adopt_static_hook"
         src_pkg_dir = self.src_dir / pkg
         src_pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -631,7 +631,7 @@ class TestAdopt(unittest.TestCase):
 
         pkg_toml = src_pkg_dir / "drift_package.toml"
         pkg_toml.write_text(
-            f"[package]\nname = \"{pkg}\"\n\n[hooks]\npre_source = \"drift_hooks/prepare_src.sh\"\n",
+            f"[package]\nname = \"{pkg}\"\n\n[hooks]\nprepare_source = \"drift_hooks/prepare_src.sh\"\n",
             encoding="utf-8"
         )
 
@@ -650,8 +650,8 @@ class TestAdopt(unittest.TestCase):
         self.assertTrue(rendered_hook.is_file())
         self.assertIn("STATIC_HOOK_RAN", rendered_hook.read_text(encoding="utf-8"))
 
-    def test_adopt_triggers_pre_source_hook_templated(self) -> None:
-        """Verifies that a templated pre_source hook is rendered and triggered in src/pkg before adopt processing."""
+    def test_adopt_triggers_prepare_source_hook_templated(self) -> None:
+        """Verifies that a templated prepare_source hook is rendered and triggered in src/pkg before adopt processing."""
         if not shutil.which("envsubst"):
             self.skipTest("envsubst command is not available on this system")
 
@@ -673,7 +673,7 @@ class TestAdopt(unittest.TestCase):
 
         pkg_toml = src_pkg_dir / "drift_package.toml"
         pkg_toml.write_text(
-            f"[package]\nname = \"{pkg}\"\n\n[hooks]\npre_source = \"drift_hooks/prepare_src.sh\"\n",
+            f"[package]\nname = \"{pkg}\"\n\n[hooks]\nprepare_source = \"drift_hooks/prepare_src.sh\"\n",
             encoding="utf-8"
         )
 
@@ -692,8 +692,8 @@ class TestAdopt(unittest.TestCase):
         self.assertTrue(rendered_hook.is_file())
         self.assertIn(f"HOOK_RAN_{pkg}", rendered_hook.read_text(encoding="utf-8"))
 
-    def test_adopt_pre_source_hook_failure_aborts_adopt(self) -> None:
-        """Verifies that an error in pre_source hook is not suppressed and aborts adopt."""
+    def test_adopt_prepare_source_hook_failure_aborts_adopt(self) -> None:
+        """Verifies that an error in prepare_source hook is not suppressed and aborts adopt."""
         pkg = "pkg_adopt_failing_hook"
         src_pkg_dir = self.src_dir / pkg
         src_pkg_dir.mkdir(parents=True, exist_ok=True)
@@ -713,7 +713,7 @@ class TestAdopt(unittest.TestCase):
 
         pkg_toml = src_pkg_dir / "drift_package.toml"
         pkg_toml.write_text(
-            f"[package]\nname = \"{pkg}\"\n\n[hooks]\npre_source = \"drift_hooks/failing.sh\"\n",
+            f"[package]\nname = \"{pkg}\"\n\n[hooks]\nprepare_source = \"drift_hooks/failing.sh\"\n",
             encoding="utf-8"
         )
 
@@ -2137,7 +2137,7 @@ render_command = "bash -c 'cat %i %s'"
 
         self.assertEqual(get_drifted_packages(self.workspace_config), [pkg_rename, pkg_space])
 
-    def test_generate_retargeted_patch_preserves_dash_and_plus_body_lines(self) -> None:
+    def test_generate_install_git_patch_preserves_dash_and_plus_body_lines(self) -> None:
         """Verifies generate_install_git_patch and parse_unified_patch_hunks preserve '--- '/'+++ ' body lines inside hunks."""
         pkg = "pkg_patch_body"
         pkg_install_dir = self.install_dir / pkg
@@ -2222,9 +2222,11 @@ render_command = "bash -c 'cat %i %s'"
             name="jinja2",
             input_file=None,
             suffix="j2",
-            render_command=["cat", "%s"],
+            render_command=("cat", "%s"),
         )
-        self.workspace_config.render_engine_configs["jinja2"] = j2_engine
+        self.workspace_config.render_engine_configs = RenderEngineRegistry(
+            [*self.workspace_config.render_engine_configs.values(), j2_engine]
+        )
 
         # Template in src/ has a Jinja2 expression on line 1 and static context on lines 2-5
         src_j2 = src_pkg / "config.toml.j2"
@@ -2616,8 +2618,8 @@ render_command = "bash -c 'cat %i %s'"
         self.assertEqual(pkg_plan_default.converged_files, [Path("msg.txt")])
         self.assertEqual(pkg_plan_default.modifications, [])
 
-    def test_adopt_pre_source_hook_deduplication_with_and_without_no_render(self) -> None:
-        """Verifies pre_source hook executes exactly once per package whether pre-adoption rendering is enabled or disabled via no_render."""
+    def test_adopt_prepare_source_hook_deduplication_with_and_without_no_render(self) -> None:
+        """Verifies prepare_source hook executes exactly once per package whether pre-adoption rendering is enabled or disabled via no_render."""
         from drift.hooks.lifecycle_hooks import HookExecFlags
         from drift.primitives.deploy_repo import run_primitive_deploy_pipeline
         from drift.primitives.workspace_repair import repair_drift_workspace
@@ -2629,12 +2631,12 @@ render_command = "bash -c 'cat %i %s'"
 
         pkg = "pkg_hook_dedup"
         target_dir = Path(self.temp_dir.name) / "target_hook_dedup"
-        marker_file = Path(self.temp_dir.name) / "pre_source_count.log"
+        marker_file = Path(self.temp_dir.name) / "prepare_source_count.log"
         src_pkg = self.src_dir / pkg
         hooks_dir = src_pkg / "drift_hooks"
         hooks_dir.mkdir(parents=True, exist_ok=True)
 
-        hook_script = hooks_dir / "pre_source.sh"
+        hook_script = hooks_dir / "prepare_source.sh"
         hook_script.write_text(
             f"#!/bin/sh\necho 'fired' >> \"{marker_file.as_posix()}\"\n",
             encoding="utf-8",
@@ -2646,7 +2648,7 @@ render_command = "bash -c 'cat %i %s'"
             f'target_directory = "{target_dir.as_posix()}"\n'
             'install_method = "copy"\n'
             '[hooks]\n'
-            'pre_source = "drift_hooks/pre_source.sh"\n',
+            'prepare_source = "drift_hooks/prepare_source.sh"\n',
             encoding="utf-8",
         )
         (src_pkg / "data.txt").write_text("v1\n", encoding="utf-8")
@@ -2654,13 +2656,13 @@ render_command = "bash -c 'cat %i %s'"
         subprocess.run(["git", "add", "."], cwd=self.workspace_path, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "init hook dedup pkg"], cwd=self.workspace_path, check=True, capture_output=True)
 
-        # Deploy initial state (this fires pre_source once during deploy's render step; clear marker afterwards)
+        # Deploy initial state (this fires prepare_source once during deploy's render step; clear marker afterwards)
         self.workspace_config.packages_enable[pkg] = True
         run_primitive_deploy_pipeline(self.workspace_config, [pkg])
         if marker_file.exists():
             marker_file.unlink()
 
-        # Case 1: Default adopt (no_render=False) -> pre_source runs during pre-adoption render and is NOT duplicated during execute_package_adopt
+        # Case 1: Default adopt (no_render=False) -> prepare_source runs during pre-adoption render and is NOT duplicated during execute_package_adopt
         (target_dir / "data.txt").write_text("v2\n", encoding="utf-8")
         res1 = run_primitive_adopt_drifts(self.workspace_config, [pkg], AdoptOptions(no_render=False))
         self.assertEqual(res1.status, "SUCCESS")
@@ -2672,7 +2674,7 @@ render_command = "bash -c 'cat %i %s'"
         subprocess.run(["git", "commit", "-m", "commit v2 src"], cwd=self.workspace_path, check=True, capture_output=True)
         marker_file.unlink()
 
-        # Case 2: Adopt with no_render=True -> pre_source was not triggered in prepare_adopt, so execute_package_adopt triggers it once
+        # Case 2: Adopt with no_render=True -> prepare_source was not triggered in prepare_adopt, so execute_package_adopt triggers it once
         (target_dir / "data.txt").write_text("v3\n", encoding="utf-8")
         res2 = run_primitive_adopt_drifts(self.workspace_config, [pkg], AdoptOptions(no_render=True))
         self.assertEqual(res2.status, "SUCCESS")
@@ -2684,7 +2686,7 @@ render_command = "bash -c 'cat %i %s'"
         subprocess.run(["git", "commit", "-m", "commit v3 src"], cwd=self.workspace_path, check=True, capture_output=True)
         marker_file.unlink()
 
-        # Case 3: Adopt with no_hooks=True -> pre_source is suppressed in both prepare_adopt and execute_package_adopt
+        # Case 3: Adopt with no_hooks=True -> prepare_source is suppressed in both prepare_adopt and execute_package_adopt
         (target_dir / "data.txt").write_text("v4\n", encoding="utf-8")
         res3 = run_primitive_adopt_drifts(
             self.workspace_config, [pkg], AdoptOptions(flags=HookExecFlags(no_hooks=True))
@@ -2860,7 +2862,7 @@ render_command = "bash -c 'cat %i %s'"
             (install_models, ("InstallOptions", "PackageInstallContext", "PackageInstallPlan", "InstallPlan", "PackageInstallResult", "InstallResult")),
             (uninstall_models, ("UninstallOptions", "PackageUninstallContext", "PackageUninstallPlan", "UninstallPlan", "RestoredBackup", "PackageUninstallResult", "UninstallResult")),
             (deploy_models, ("NextActionType", "DeployOptions", "CompletedStep", "DeployFailure", "DeployResult", "RollbackResult", "PackageDeployPreview", "WorkspaceDeployPreview", "DeployPreview")),
-            (workspace_models, ("WorkspaceDiffType", "GcResult", "NewPackageResult", "AddResourcePlan", "AddResourceResult", "PackageStatus", "StatusResult", "FileDiffDetail", "PackageDiffDetail", "DiffResult", "RepairCheckDetail", "RepairResult", "ComponentStatus", "CheckResult", "WorkspaceHealthReport", "PackageHealthStatus", "PackageHealthResult", "HealthResult", "CloneResult", "HookResult")),
+            (workspace_models, ("WorkspaceDiffType", "GcResult", "NewPackageResult", "AddResourcePlan", "AddResourceResult", "PackageStatus", "StatusResult", "FileDiffDetail", "PackageDiffDetail", "DiffResult", "RepairCheckDetail", "RepairResult", "ComponentStatus", "CheckResult", "WorkspaceHealthReport", "PackageHealthStatus", "PackageHealthResult", "HealthResult", "CloneResult", "HookResult", "InstalledCompletionEntry", "CompletionScriptResult", "CompletionInstallResult")),
         )
         for mod, names in submodule_checks:
             for name in names:
@@ -2875,10 +2877,10 @@ render_command = "bash -c 'cat %i %s'"
         self.assertIs(getattr(drift, "run_primitive_3_commit_render_repo"), render_repo.run_primitive_3_commit_render_repo)
 
         # Verify PackageAdoptResult.plan is non-Optional and syncs package name bidirectionally
-        res_from_pkg = adopt_models.PackageAdoptResult(package="pkg_alpha")
+        res_from_pkg = adopt_models.PackageAdoptResult(package="pkg_alpha", dry_run=True)
         self.assertIsInstance(res_from_pkg.plan, adopt_models.PackageAdoptPlan)
         self.assertEqual(res_from_pkg.plan.package, "pkg_alpha")
-        self.assertIn("📦 Package 'pkg_alpha':", res_from_pkg.format_text(dry_run=True))
+        self.assertIn("📦 Package 'pkg_alpha':", res_from_pkg.format_text())
 
         res_from_plan = adopt_models.PackageAdoptResult(plan=adopt_models.PackageAdoptPlan(package="pkg_beta"))
         self.assertEqual(res_from_plan.package, "pkg_beta")
@@ -3235,7 +3237,7 @@ render_command = "bash -c 'cat %i %s'"
         self.assertTrue((src_pkg / "old_auth.envst.json").is_file())
         self.assertFalse((src_pkg / "new_auth.envst.json").exists())
 
-    def test_parse_unified_patch_hunks_and_git_merge_file_comprehensive(self) -> None:
+    def test_parse_unified_patch_hunks_and_step1_clean_hunks_comprehensive(self) -> None:
         """Exhaustively tests parse_unified_patch_hunks, _apply_hunk_to_lines, and
         _apply_step1_clean_hunks across boundary edge cases, multi-hunk patches,
         omitted line counts, '\\ No newline at end of file' comments, and zero-side-effect
@@ -4144,7 +4146,7 @@ render_command = "bash -c 'cat %i %s'"
         from drift.config.render_engine_config import RenderEngineConfig, RenderSourceMatch
         from drift.models.adopt_models import PackageDriftFiles
 
-        dummy_engine = RenderEngineConfig(name="envsubst", suffix="envst", render_command=["__drift_internal_envsubst__"])
+        dummy_engine = RenderEngineConfig(name="envsubst", suffix="envst", render_command=("__drift_internal_envsubst__",))
         synthetic_plan = PackageAdoptPlan(
             package="pkg_posix_format",
             src_dir_to_render=src_pkg,

@@ -126,14 +126,14 @@ def check_workspace_config(drift_root: Path, quiet: bool = False) -> CheckResult
     config_dir = drift_root / CONFIG_DIR_NAME
 
     # 1. Check for legacy configuration files in config/
-    legacy_name_found = next((legacy_name
-                             for legacy_name in LEGACY_WORKSPACE_CONFIG_FILE_NAMES
-                             if (config_dir / legacy_name).is_file()), None)
-    if legacy_name_found is not None:
+    legacy_names_found = tuple(
+        filter(lambda legacy_name: (config_dir / legacy_name).is_file(), LEGACY_WORKSPACE_CONFIG_FILE_NAMES)
+    )
+    if legacy_names_found:
         return CheckResult(
             name="Workspace Configuration",
             status=ComponentStatus.BROKEN,
-            details=f"Legacy configuration file '{CONFIG_DIR_NAME}/{legacy_name_found}' detected in workspace.",
+            details=f"Legacy configuration file '{CONFIG_DIR_NAME}/{legacy_names_found[0]}' detected in workspace.",
             fix_hint="Run 'drift repair' to migrate legacy configuration files"
         )
 
@@ -520,9 +520,18 @@ def check_engine_inputs(
         if engine.input_file is not None:
             total += 1
             input_path = engine.input_file
-            if not input_path.anchor:
-                input_path = config_dir / input_path
-            if not input_path.exists():
+            from ..utils.func_utils import branch
+            from ..utils.path_utils import check_is_absolute_path, check_is_partially_anchored_path
+
+            if check_is_partially_anchored_path(input_path):
+                missing.append(engine.input_file.as_posix())
+                continue
+            resolved_input = branch(
+                check_is_absolute_path(input_path),
+                lambda: input_path,
+                lambda: config_dir / input_path,
+            )
+            if not resolved_input.exists():
                 missing.append(engine.input_file.as_posix())
 
     if total == 0:

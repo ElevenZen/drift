@@ -66,14 +66,16 @@ from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from ..config.package_config import PackageConfig, PackageSectionConfig
+from ..config.package_config import PackageConfig
+from ..config.package_loader import check_has_source_package_config
 from ..config.workspace_config import WorkspaceConfig
 from ..core.constants import (
     UNINSTALL_HOOK_NAMES,
     BackupSubfolder,
     InstallMethod,
+    PackageTier,
 )
-from ..core.exceptions import PackageEnabledError
+from ..core.exceptions import ConfigError, PackageEnabledError, RenderError
 from ..core.file_action import (
     FileActionExecutionContext,
     FileActionType,
@@ -114,6 +116,36 @@ logger = logging.getLogger(__name__)
 # Layer 1: Pre-flight & Metadata / Cleanup Helpers
 # =====================================================================
 
+def _check_source_package_disables_install(workspace_config: WorkspaceConfig, src_pkg_dir: Path) -> bool:
+    """Returns True if `src/<pkg>` compiles cleanly and explicitly sets `enable_install = false`."""
+    try:
+        src_cfg = PackageConfig.from_source_dir(
+            src_pkg_dir,
+            workspace_config=workspace_config,
+            dry_run=True,
+            silent=True,
+        )
+        return not src_cfg.package.enable_install
+    except (ConfigError, RenderError, OSError):
+        return False
+
+
+def _check_is_orphan_installed_package(
+    workspace_config: WorkspaceConfig,
+    pkg: str,
+    pkg_state: PackageState,
+) -> bool:
+    """Returns True if an installed package is orphaned (disabled in workspace, deleted from src/, or enable_install=false)."""
+    if not workspace_config.is_package_enabled(pkg):
+        return True
+    if pkg_state.state != "installed" or not (workspace_config.install_path / pkg).is_dir():
+        return False
+    src_pkg_dir = workspace_config.source_path / pkg
+    if not check_has_source_package_config(workspace_config, src_pkg_dir):
+        return True
+    return _check_source_package_disables_install(workspace_config, src_pkg_dir)
+
+
 def filter_uninstallable_packages(
     workspace_config: WorkspaceConfig,
     registry: StateRegistry,
@@ -122,23 +154,29 @@ def filter_uninstallable_packages(
 ) -> Tuple[Dict[str, PackageState], List[str]]:
     """Filters which packages are safe to uninstall according to the workspace configuration and registry.
 
+    When package_names is empty, targets all orphaned installed packages (disabled in workspace config,
+    removed from src/, or configured with enable_install = false).
     Returns (packages_to_uninstall, active_but_rejected_names).
     Force will allow uninstalling even if the package is still enabled in workspace config.
     """
     installed_packages = registry.packages
+    is_orphan_sweep = not bool(package_names)
 
-    if package_names:
+    if not is_orphan_sweep:
         target_names = list(package_names)
     else:
-        # If no packages specified, target all installed packages that are NOT enabled in config (orphans)
-        target_names = [pkg for pkg in installed_packages if not workspace_config.is_package_enabled(pkg)]
+        target_names = [
+            pkg
+            for pkg, state in installed_packages.items()
+            if _check_is_orphan_installed_package(workspace_config, pkg, state)
+        ]
 
     packages_to_uninstall = {}
     rejected = []
 
     for pkg in target_names:
-        # Check active status FIRST for safeguard
-        if workspace_config.is_package_enabled(pkg) and not force:
+        # Check active status FIRST for safeguard (skipped during automatic orphan sweep)
+        if not is_orphan_sweep and workspace_config.is_package_enabled(pkg) and not force:
             rejected.append(pkg)
             continue
 
@@ -160,7 +198,7 @@ def load_package_config_for_uninstall(
         return PackageConfig.from_install_dir(workspace_config.install_path / pkg, workspace_config)
     except Exception as e:
         logger.warning(f"   Failed to load package config for '{pkg}': {e}. Using defaults.")
-        return PackageConfig(PackageSectionConfig(name=pkg))
+        return PackageConfig.default(pkg, workspace_config=workspace_config, tier=PackageTier.INSTALL)
 
 
 def clean_up_package_directories(context: PackageUninstallContext) -> None:
@@ -190,6 +228,7 @@ def plan_package_uninstall(
     if context.is_missing_install_dir:
         return PackageUninstallPlan(
             package=context.pkg_name,
+            drift_root=context.drift_root,
             target_directory=context.target_dir.as_posix(),
             install_method=context.install_method,
             detach_mode=context.detach,
@@ -221,11 +260,10 @@ def plan_package_uninstall(
         # If COPY, no filesystem mutations needed
     else:
         # Standard uninstall: hooks + file removals + backup restoration
-        if context.hooks and (context.hooks.pre_uninstall or context.hooks.post_uninstall):
-            if context.hooks.pre_uninstall:
-                hooks_to_trigger.append("pre_uninstall")
-            if context.hooks.post_uninstall:
-                hooks_to_trigger.append("post_uninstall")
+        if context.hooks.pre_uninstall is not None:
+            hooks_to_trigger.append("pre_uninstall")
+        if context.hooks.post_uninstall is not None:
+            hooks_to_trigger.append("post_uninstall")
 
         actions.extend(
             plan_file_removals(
@@ -244,6 +282,7 @@ def plan_package_uninstall(
 
     return PackageUninstallPlan(
         package=context.pkg_name,
+        drift_root=context.drift_root,
         target_directory=context.target_dir.as_posix(),
         install_method=context.install_method,
         detach_mode=context.detach,
@@ -321,25 +360,24 @@ def uninstall_one_package(
     ]
     if not dry_run:
         logger.info(f"🗑️  Uninstalling package: {context.pkg_name}")
-        with context.package_envs():
-            # 1. Pre-uninstall hook
-            if context.hooks and context.hooks.pre_uninstall:
-                context.hooks.trigger_pre_uninstall(flags=hook_flags)
+        # 1. Pre-uninstall hook (load_envs-gated via PackageHooks.trigger)
+        if context.hooks.pre_uninstall is not None:
+            context.hooks.trigger_pre_uninstall(flags=hook_flags)
 
-            # 2. Execute plan actions (removes deployed files + recreates directories + copies restored backups)
-            execute_delivery_actions(context.file_action_context, plan.actions)
+        # 2. Execute plan actions (removes deployed files + recreates directories + copies restored backups)
+        execute_delivery_actions(context.file_action_context, plan.actions)
 
-            # 3. Clean up restored backup files from backup store
-            backup_overwritten = context.backup_pkg_dir / BackupSubfolder.OVERWRITTEN.value
-            if backup_overwritten.is_dir():
-                for a in plan.restored:
-                    if a.src_path and a.src_path.exists():
-                        remove_tree(a.src_path, context.sudo)
-                prune_empty_parents(backup_overwritten, context.backup_pkg_dir)
+        # 3. Clean up restored backup files from backup store
+        backup_overwritten = context.backup_pkg_dir / BackupSubfolder.OVERWRITTEN.value
+        if backup_overwritten.is_dir():
+            for a in plan.restored:
+                if a.src_path and a.src_path.exists():
+                    remove_tree(a.src_path, context.sudo)
+            prune_empty_parents(backup_overwritten, context.backup_pkg_dir)
 
-            # 4. Post-uninstall hook
-            if context.hooks and context.hooks.post_uninstall:
-                context.hooks.trigger_post_uninstall(flags=hook_flags)
+        # 4. Post-uninstall hook (load_envs-gated via PackageHooks.trigger)
+        if context.hooks.post_uninstall is not None:
+            context.hooks.trigger_post_uninstall(flags=hook_flags)
 
         clean_up_package_directories(context)
 
@@ -390,22 +428,18 @@ def assert_packages_uninstall_ready(
 
     # 1. Dependency integrity check on remaining installed packages
     if not (options.force or options.no_deps):
-        all_installed = [pkg for pkg, _ in state_registry.filter_by_states(["installed"])]
+        all_installed = list(map(lambda pair: pair[0], state_registry.filter_by_states(["installed"])))
         _, remaining_pkgs = partition(lambda pkg: pkg in packages_to_uninstall, all_installed)
-        remaining_metadata = {
-            pkg: (
-                PackageConfig.from_install_dir(workspace_config.install_path / pkg, workspace_config)
-                if (workspace_config.install_path / pkg).is_dir()
-                else PackageConfig(PackageSectionConfig(name=pkg))
-            )
-            for pkg in remaining_pkgs
-        }
+        remaining_metadata = dict(map(
+                lambda pkg: (pkg, load_package_config_for_uninstall(workspace_config, pkg)),
+                remaining_pkgs,
+            ))
         assert_no_broken_dependencies_on_uninstall(
             packages_to_uninstall=packages_to_uninstall.keys(),
             remaining_metadata=remaining_metadata,
         )
 
-    # 2. Host and hook pre-checks (skipped in dry-run)
+    # 2. Host privilege escalation check (skipped in dry-run) and hook existence pre-check
     if not options.dry_run:
         needs_sudo = any(
             (state.sudo or (pkg_config_map[pkg].package.sudo if pkg in pkg_config_map else False))
@@ -414,13 +448,11 @@ def assert_packages_uninstall_ready(
         if needs_sudo:
             assert_can_escalate()
 
-        if not options.detach and not hook_flags.no_hooks:
-            assert_packages_hooks_exist(
-                pkg_config_map,
-                workspace_config.install_path,
-                is_source=False,
-                hook_names=UNINSTALL_HOOK_NAMES,
-            )
+    if not options.detach and not hook_flags.no_hooks:
+        assert_packages_hooks_exist(
+            pkg_config_map,
+            hook_names=UNINSTALL_HOOK_NAMES,
+        )
 
 
 def prepare_uninstall_packages(
@@ -430,6 +462,7 @@ def prepare_uninstall_packages(
 ) -> UninstallPlan:
     """Discovers, validates, and prepares packages for uninstallation or detachment.
 
+    When package_names is empty, targets all orphaned installed packages (disabled in workspace config).
     Runs pre-flight assertion guards (safeguards, dependency integrity, sudo escalation, hook existence),
     computes topologically sorted uninstallation order (reverse of installation order), compiles autonomous
     PackageUninstallContext objects, and generates declarative PackageUninstallPlan structures.
@@ -490,7 +523,7 @@ def prepare_uninstall_packages(
             workspace_config=workspace_config,
             pkg=pkg,
             pkg_state=packages_to_uninstall[pkg],
-            pkg_config=pkg_config_map.get(pkg),
+            pkg_config=pkg_config_map[pkg],
             detach=opts.detach,
         )
         for pkg in ordered_packages
@@ -504,7 +537,7 @@ def prepare_uninstall_packages(
         if pkg_name in contexts:
             return contexts[pkg_name].target_dir
         pkg_cfg = load_package_config_for_uninstall(workspace_config, pkg_name)
-        return pkg_cfg.get_target_directory(workspace_config)
+        return pkg_cfg.get_target_directory()
 
     host_ref_counts: Counter[Path] = Counter(
         _resolve_pkg_target_dir(pkg_name, pkg_state) / encode_dot_prefix(rel_file)
@@ -598,7 +631,7 @@ def run_primitive_7_uninstall_packages(
     package_names: Sequence[str] = (),
     options: Optional[UninstallOptions] = None,
 ) -> UninstallResult:
-    """Uninstalls or detaches one or more packages from the system (Primitive 7)."""
+    """Uninstalls or detaches specific packages (or all orphaned disabled packages when package_names is empty) from the system (Primitive 7)."""
     plan = prepare_uninstall_packages(
         workspace_config=workspace_config,
         package_names=package_names,

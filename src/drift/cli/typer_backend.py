@@ -266,33 +266,19 @@ def _create_typer_command_wrapper(
     # Step 5: Wrapper execution & runtime dispatch
     # -------------------------------------------------------------------------
     def wrapper(*args, **kwargs):
-        # Extract CLI context from kwargs or args
+        # Extract CLI context from kwargs or args and rebind immutable movable subcommand flags
         ctx = kwargs.get("ctx") or (args[0] if args and isinstance(args[0], typer.Context) else None)
-        cli_ctx = getattr(ctx, "obj", None) if ctx else None
+        if ctx is not None and isinstance(getattr(ctx, "obj", None), DriftCLIContext):
+            ctx.obj = ctx.obj.with_subcommand_flags(
+                json_mode=bool(kwargs.get("json")),
+                raw_errors=bool(kwargs.get("raw_errors")),
+                verbose=bool(kwargs.get("verbose")),
+                trace=bool(kwargs.get("trace")),
+            )
 
-        # If --json was specified on the subcommand, update DriftCLIContext state
-        if kwargs.get("json") and cli_ctx:
-            cli_ctx.json_mode = True
-
-        # If --raw-errors was specified on the subcommand, update DriftCLIContext state
-        if kwargs.get("raw_errors") and cli_ctx:
-            cli_ctx.raw_errors = True
-
-        # If --trace was specified on the subcommand, enable debug logging and raw_errors
-        if kwargs.get("trace"):
-            if cli_ctx:
-                cli_ctx.raw_errors = True
-                cli_ctx.verbose = True
-            from . import setup_logging
+        if kwargs.get("trace") or kwargs.get("verbose"):
             import logging
-            setup_logging(level=logging.DEBUG)
-
-        # If -v/--verbose was specified on the subcommand, enable debug logging
-        if kwargs.get("verbose"):
-            if cli_ctx:
-                cli_ctx.verbose = True
             from . import setup_logging
-            import logging
             setup_logging(level=logging.DEBUG)
 
         # Filter kwargs to match the handler's signature (e.g. excluding --json if handled via context)

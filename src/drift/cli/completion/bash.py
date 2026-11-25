@@ -121,7 +121,7 @@ class BashGenerator:
             "    local cur prev words cword",
             "    _init_completion || return",
             "",
-            f'    local subcommands="{" ".join(self.schema.commands.keys())}"',
+            f'    local subcommands="{" ".join(k for k, v in self.schema.commands.items() if not v.hidden)}"',
             f'    local global_options="{" ".join(self._get_global_flags())}"',
             "",
             "    # 1. Determine active subcommand and count positional arguments",
@@ -153,7 +153,8 @@ class BashGenerator:
         ]
 
         # Add cases for options taking values across commands
-        for cmd_name, cmd in self.schema.commands.items():
+        visible_commands = {k: v for k, v in self.schema.commands.items() if not v.hidden}
+        for cmd_name, cmd in visible_commands.items():
             for opt in cmd.options:
                 if opt.takes_value:
                     for flag in opt.flags:
@@ -182,7 +183,7 @@ class BashGenerator:
         ])
 
         # Generate option-specific value completions
-        for cmd_name, cmd in self.schema.commands.items():
+        for cmd_name, cmd in visible_commands.items():
             for opt in cmd.options:
                 if not opt.takes_value:
                     continue
@@ -214,7 +215,7 @@ class BashGenerator:
             '        case "$cmd" in',
         ])
 
-        for cmd_name, cmd in self.schema.commands.items():
+        for cmd_name, cmd in visible_commands.items():
             cmd_flags = self._get_command_flags(cmd)
             lines.append(f'            "{cmd_name}")')
             lines.append(f'                COMPREPLY=( $(compgen -W "{" ".join(cmd_flags)}" -- "$cur") )')
@@ -229,7 +230,7 @@ class BashGenerator:
             '    case "$cmd" in',
         ])
 
-        for cmd_name, cmd in self.schema.commands.items():
+        for cmd_name, cmd in visible_commands.items():
             lines.append(f'        "{cmd_name}")')
             lines.append(self._generate_command_positionals(cmd))
             lines.append("            ;;")

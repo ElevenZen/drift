@@ -13,6 +13,7 @@ from drift.config.package_config import (
     PackageDependency,
     PackageSectionConfig,
 )
+from drift.config.package_context import PackageContext
 from drift.config.workspace_config import WorkspaceConfig
 from drift.core.constants import ExitCode
 from drift.core.state_registry import StateRegistry
@@ -69,16 +70,18 @@ class TestPackageAssertions(unittest.TestCase):
 
     def test_assert_packages_hooks_exist_success(self) -> None:
         """Verifies assert_packages_hooks_exist passes when all hook files are present."""
+        from drift.core.constants import PackageTier
+
         meta_a = PackageConfig.from_dict(
             {"package": {"name": "pkg_a"}, "hooks": {"post_install": "drift_hooks/post_install.sh"}},
             "pkg_a",
-            self.source_dir / "pkg_a",
+            tier=PackageTier.RENDER,
             workspace_config=self.workspace_config,
         )
         meta_b = PackageConfig.from_dict(
             {"package": {"name": "pkg_b"}, "hooks": {"post_install": "drift_hooks/post_install.sh"}},
             "pkg_b",
-            self.source_dir / "pkg_b",
+            tier=PackageTier.RENDER,
             workspace_config=self.workspace_config,
         )
 
@@ -97,30 +100,28 @@ class TestPackageAssertions(unittest.TestCase):
         # Both packages have existing hooks -> succeeds without raising
         assert_packages_hooks_exist(
             {"pkg_a": meta_a, "pkg_b": meta_b},
-            self.render_dir,
-            is_source=False,
         )
 
     def test_assert_packages_hooks_exist_collects_all_failures(self) -> None:
         """Verifies assert_packages_hooks_exist aggregates missing hooks across all packages."""
+        from drift.core.constants import PackageTier
+
         meta_a = PackageConfig.from_dict(
             {"package": {"name": "pkg_a"}, "hooks": {"post_install": "drift_hooks/missing_a.sh"}},
             "pkg_a",
-            self.source_dir / "pkg_a",
+            tier=PackageTier.RENDER,
             workspace_config=self.workspace_config,
         )
         meta_b = PackageConfig.from_dict(
             {"package": {"name": "pkg_b"}, "hooks": {"post_install": "drift_hooks/missing_b.sh"}},
             "pkg_b",
-            self.source_dir / "pkg_b",
+            tier=PackageTier.RENDER,
             workspace_config=self.workspace_config,
         )
 
         with self.assertRaises(HookMissingError) as ctx:
             assert_packages_hooks_exist(
                 {"pkg_a": meta_a, "pkg_b": meta_b},
-                self.render_dir,
-                is_source=False,
             )
 
         self.assertEqual(sorted(ctx.exception.packages), ["pkg_a", "pkg_b"])
@@ -130,6 +131,8 @@ class TestPackageAssertions(unittest.TestCase):
 
     def test_assert_packages_hooks_exist_filter_by_hook_names(self) -> None:
         """Verifies hook_names parameter restricts the validated lifecycle hooks."""
+        from drift.core.constants import PackageTier
+
         meta = PackageConfig.from_dict(
             {
                 "package": {"name": "pkg_a"},
@@ -139,7 +142,7 @@ class TestPackageAssertions(unittest.TestCase):
                 },
             },
             "pkg_a",
-            self.source_dir / "pkg_a",
+            tier=PackageTier.INSTALL,
             workspace_config=self.workspace_config,
         )
 
@@ -150,8 +153,6 @@ class TestPackageAssertions(unittest.TestCase):
         # Checking only pre_uninstall succeeds because uninstall.sh exists, even though post_install is missing
         assert_packages_hooks_exist(
             {"pkg_a": meta},
-            self.install_dir,
-            is_source=False,
             hook_names=["pre_uninstall"],
         )
 
@@ -159,11 +160,46 @@ class TestPackageAssertions(unittest.TestCase):
         with self.assertRaises(HookMissingError) as ctx:
             assert_packages_hooks_exist(
                 {"pkg_a": meta},
-                self.install_dir,
-                is_source=False,
                 hook_names=["post_install"],
             )
         self.assertEqual(ctx.exception.packages, ["pkg_a"])
+
+    def test_assert_packages_hooks_exist_will_install_payload_gates_on_enable_install_and_timeline(self) -> None:
+        """Verifies will_install_payload allows payload-delivered post_install only when enable_install=True, rejecting pre_install and post_uninstall."""
+        from drift.core.constants import PackageTier
+
+        target_dir = self.drift_root.parent / "host_target_pay"
+        ext_script = target_dir / ".local" / "bin" / "tool.sh"
+        pkg_render = self.render_dir / "pkg_pay"
+        (pkg_render / "dot-local" / "bin").mkdir(parents=True, exist_ok=True)
+        (pkg_render / "dot-local" / "bin" / "tool.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        meta_ok = PackageConfig.from_dict(
+            {
+                "package": {"name": "pkg_pay", "enable_install": True, "target_directory": target_dir.as_posix()},
+                "hooks": {"post_install": ext_script.as_posix()},
+            },
+            "pkg_pay",
+            tier=PackageTier.RENDER,
+            workspace_config=self.workspace_config,
+        )
+        assert_packages_hooks_exist({"pkg_pay": meta_ok}, will_install_payload=True)
+
+        # Rejected when will_install_payload=False or enable_install=False
+        with self.assertRaises(HookMissingError):
+            assert_packages_hooks_exist({"pkg_pay": meta_ok}, will_install_payload=False)
+
+        meta_disabled_install = PackageConfig.from_dict(
+            {
+                "package": {"name": "pkg_pay", "enable_install": False, "target_directory": target_dir.as_posix()},
+                "hooks": {"post_install": ext_script.as_posix()},
+            },
+            "pkg_pay",
+            tier=PackageTier.RENDER,
+            workspace_config=self.workspace_config,
+        )
+        with self.assertRaises(HookMissingError):
+            assert_packages_hooks_exist({"pkg_pay": meta_disabled_install}, will_install_payload=True)
 
     def test_assert_install_pkg_dirs_clean_passes_when_clean_or_nonexistent(self) -> None:
         """Verifies assert_install_pkg_dirs_clean passes when directories are clean or do not exist."""
@@ -265,7 +301,6 @@ class TestPackageAssertions(unittest.TestCase):
         meta_valid = PackageConfig.from_dict(
             {"package": {"name": "pkg_valid", "target_directory": system_target}},
             "pkg_valid",
-            self.source_dir / "pkg_valid",
             workspace_config=self.workspace_config,
         )
         assert_packages_target_dirs_valid({"pkg_valid": meta_valid}, self.workspace_config)
@@ -274,7 +309,6 @@ class TestPackageAssertions(unittest.TestCase):
         meta_relative = PackageConfig.from_dict(
             {"package": {"name": "pkg_rel", "target_directory": "relative/path"}},
             "pkg_rel",
-            self.source_dir / "pkg_rel",
             workspace_config=self.workspace_config,
         )
         with self.assertRaises(ValueError) as ctx_val:
@@ -289,7 +323,6 @@ class TestPackageAssertions(unittest.TestCase):
         meta_inside = PackageConfig.from_dict(
             {"package": {"name": "pkg_inside", "target_directory": self.drift_root / "nested"}},
             "pkg_inside",
-            self.source_dir / "pkg_inside",
             workspace_config=self.workspace_config,
         )
         with self.assertRaises(InstallCollisionError) as ctx_col:
@@ -302,7 +335,6 @@ class TestPackageAssertions(unittest.TestCase):
         meta_exact = PackageConfig.from_dict(
             {"package": {"name": "pkg_exact", "target_directory": self.drift_root}},
             "pkg_exact",
-            self.source_dir / "pkg_exact",
             workspace_config=self.workspace_config,
         )
         with self.assertRaises(InstallCollisionError) as ctx_exact:
@@ -316,7 +348,6 @@ class TestPackageAssertions(unittest.TestCase):
             meta_symlink = PackageConfig.from_dict(
                 {"package": {"name": "pkg_symlink", "target_directory": symlink_to_drift}},
                 "pkg_symlink",
-                self.source_dir / "pkg_symlink",
                 workspace_config=self.workspace_config,
             )
             with self.assertRaises(InstallCollisionError) as ctx_symlink:
@@ -331,10 +362,9 @@ class TestPackageAssertions(unittest.TestCase):
         meta = PackageConfig.from_dict(
             {"package": {"name": "pkg_write", "target_directory": writable_target}},
             "pkg_write",
-            self.source_dir / "pkg_write",
             workspace_config=self.workspace_config,
         )
-        assert_packages_target_dirs_writable({"pkg_write": meta}, self.workspace_config)
+        assert_packages_target_dirs_writable({"pkg_write": meta})
 
     def test_assert_packages_target_dirs_writable_collects_all_failures(self) -> None:
         """Verifies assert_packages_target_dirs_writable catches lower-level errors and aggregates all unwritable packages."""
@@ -343,19 +373,16 @@ class TestPackageAssertions(unittest.TestCase):
         meta_ok = PackageConfig.from_dict(
             {"package": {"name": "pkg_ok", "target_directory": "/dummy/ok"}},
             "pkg_ok",
-            self.source_dir / "pkg_ok",
             workspace_config=self.workspace_config,
         )
         meta_bad1 = PackageConfig.from_dict(
             {"package": {"name": "pkg_bad1", "target_directory": "/dummy/bad1"}},
             "pkg_bad1",
-            self.source_dir / "pkg_bad1",
             workspace_config=self.workspace_config,
         )
         meta_bad2 = PackageConfig.from_dict(
             {"package": {"name": "pkg_bad2", "target_directory": "/dummy/bad2"}},
             "pkg_bad2",
-            self.source_dir / "pkg_bad2",
             workspace_config=self.workspace_config,
         )
 
@@ -367,7 +394,6 @@ class TestPackageAssertions(unittest.TestCase):
             with self.assertRaises(PermissionError) as ctx:
                 assert_packages_target_dirs_writable(
                     {"pkg_ok": meta_ok, "pkg_bad1": meta_bad1, "pkg_bad2": meta_bad2},
-                    self.workspace_config,
                 )
             self.assertIsInstance(ctx.exception, TargetPermissionError)
             assert isinstance(ctx.exception, TargetPermissionError)
@@ -385,13 +411,11 @@ class TestPackageAssertions(unittest.TestCase):
         meta_a = PackageConfig.from_dict(
             {"package": {"name": "pkg_a", "target_directory": system_target}},
             "pkg_a",
-            self.source_dir / "pkg_a",
             workspace_config=self.workspace_config,
         )
         meta_b = PackageConfig.from_dict(
             {"package": {"name": "pkg_b", "target_directory": system_target}},
             "pkg_b",
-            self.source_dir / "pkg_b",
             workspace_config=self.workspace_config,
         )
 
@@ -440,13 +464,11 @@ class TestPackageAssertions(unittest.TestCase):
         meta_a = PackageConfig.from_dict(
             {"package": {"name": "pkg_a", "target_directory": system_target}},
             "pkg_a",
-            self.source_dir / "pkg_a",
             workspace_config=self.workspace_config,
         )
         meta_b = PackageConfig.from_dict(
             {"package": {"name": "pkg_b", "target_directory": system_target}},
             "pkg_b",
-            self.source_dir / "pkg_b",
             workspace_config=self.workspace_config,
         )
 
@@ -472,9 +494,9 @@ class TestPackageAssertions(unittest.TestCase):
 
     def test_resolve_package_install_order_dag(self) -> None:
         deps_map = {
-            "pkg_c": PackageDependencies(items=[PackageDependency(name="pkg_b")]),
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
-            "pkg_a": PackageDependencies(items=[]),
+            "pkg_c": PackageDependencies(items=(PackageDependency(name="pkg_b"),)),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
+            "pkg_a": PackageDependencies(items=()),
         }
         order = resolve_package_install_order(deps_map)
         self.assertEqual(order, ["pkg_a", "pkg_b", "pkg_c"])
@@ -483,9 +505,9 @@ class TestPackageAssertions(unittest.TestCase):
         """Verifies that topological sorting resolves ties deterministically using lexical order."""
         # 1. Independent packages passed in reverse alphabetical order
         deps_map_independent = {
-            "pkg_z": PackageDependencies(items=[]),
-            "pkg_m": PackageDependencies(items=[]),
-            "pkg_a": PackageDependencies(items=[]),
+            "pkg_z": PackageDependencies(items=()),
+            "pkg_m": PackageDependencies(items=()),
+            "pkg_a": PackageDependencies(items=()),
         }
         order = resolve_package_install_order(deps_map_independent)
         self.assertEqual(order, ["pkg_a", "pkg_m", "pkg_z"])
@@ -493,9 +515,9 @@ class TestPackageAssertions(unittest.TestCase):
         # 2. Dependency constraints combined with lexical tie-breaking:
         # pkg_z depends on pkg_b; pkg_a and pkg_b have in-degree 0
         deps_map_branching = {
-            "pkg_z": PackageDependencies(items=[PackageDependency(name="pkg_b")]),
-            "pkg_a": PackageDependencies(items=[]),
-            "pkg_b": PackageDependencies(items=[]),
+            "pkg_z": PackageDependencies(items=(PackageDependency(name="pkg_b"),)),
+            "pkg_a": PackageDependencies(items=()),
+            "pkg_b": PackageDependencies(items=()),
         }
         order_branching = resolve_package_install_order(deps_map_branching)
         # pkg_a and pkg_b both have in-degree 0 -> pkg_a is chosen first, then pkg_b unlocks pkg_z
@@ -505,16 +527,16 @@ class TestPackageAssertions(unittest.TestCase):
 
     def test_assert_required_package_dependencies_exist_success(self) -> None:
         deps_map = {
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
-            "pkg_a": PackageDependencies(items=[]),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
+            "pkg_a": PackageDependencies(items=()),
         }
         # Should not raise
         assert_required_package_dependencies_exist(deps_map)
 
     def test_assert_required_package_dependencies_exist_missing(self) -> None:
         deps_map = {
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="missing_pkg")]),
-            "pkg_c": PackageDependencies(items=[PackageDependency(name="missing_pkg2")]),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="missing_pkg"),)),
+            "pkg_c": PackageDependencies(items=(PackageDependency(name="missing_pkg2"),)),
         }
         with self.assertRaises(ConfigError) as ctx:
             assert_required_package_dependencies_exist(deps_map)
@@ -524,22 +546,22 @@ class TestPackageAssertions(unittest.TestCase):
     def test_resolve_package_install_order_prunes_absent_deps(self) -> None:
         # resolve_package_install_order is a pure sorter and prunes absent dependencies
         deps_map = {
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="absent_dep")]),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="absent_dep"),)),
         }
         order = resolve_package_install_order(deps_map)
         self.assertEqual(order, ["pkg_b"])
 
     def test_resolve_package_install_order_prune_optional(self) -> None:
         deps_map = {
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="missing", optional=True)]),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="missing", optional=True),)),
         }
         order = resolve_package_install_order(deps_map)
         self.assertEqual(order, ["pkg_b"])
 
     def test_resolve_package_install_order_cycle(self) -> None:
         deps_map = {
-            "pkg_a": PackageDependencies(items=[PackageDependency(name="pkg_b")]),
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
+            "pkg_a": PackageDependencies(items=(PackageDependency(name="pkg_b"),)),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
         }
         with self.assertRaises(CyclicDependencyError) as ctx:
             resolve_package_install_order(deps_map)
@@ -552,25 +574,25 @@ class TestPackageAssertions(unittest.TestCase):
         # Forward install order is: pkg_a -> pkg_b -> pkg_c
         # Reverse uninstall order must be: pkg_c -> pkg_b -> pkg_a
         deps_map = {
-            "pkg_c": PackageDependencies(items=[PackageDependency(name="pkg_b")]),
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
-            "pkg_a": PackageDependencies(items=[]),
+            "pkg_c": PackageDependencies(items=(PackageDependency(name="pkg_b"),)),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
+            "pkg_a": PackageDependencies(items=()),
         }
         uninstall_order = resolve_package_uninstall_order(deps_map)
         self.assertEqual(uninstall_order, ["pkg_c", "pkg_b", "pkg_a"])
 
     def test_assert_no_cyclic_package_dependencies(self) -> None:
         valid_deps = {
-            "pkg_a": PackageDependencies(items=[]),
-            "pkg_b": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
+            "pkg_a": PackageDependencies(items=()),
+            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
             # Missing dependency should NOT cause cycle assertion to fail
-            "pkg_c": PackageDependencies(items=[PackageDependency(name="missing_external")]),
+            "pkg_c": PackageDependencies(items=(PackageDependency(name="missing_external"),)),
         }
         # Should not raise on valid DAG or missing dependencies
         assert_no_cyclic_package_dependencies(valid_deps)
 
         cyclic_deps = {
-            "pkg_a": PackageDependencies(items=[PackageDependency(name="pkg_a")]),
+            "pkg_a": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
         }
         with self.assertRaises(CyclicDependencyError) as ctx:
             assert_no_cyclic_package_dependencies(cyclic_deps)
@@ -578,11 +600,12 @@ class TestPackageAssertions(unittest.TestCase):
         self.assertIsInstance(ctx.exception, ValueError)
 
     def test_assert_no_broken_dependencies_on_uninstall(self) -> None:
-        meta_b = PackageConfig(
+        meta_b = PackageConfig.create(
             PackageSectionConfig(
                 name="pkg_b",
-                dependencies=PackageDependencies(items=[PackageDependency(name="pkg_a")]),
-            )
+                dependencies=PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
+            ),
+            ctx=PackageContext.create(package_name="pkg_b", workspace_config=self.workspace_config),
         )
         remaining = {"pkg_b": meta_b}
 
@@ -607,9 +630,8 @@ class TestPackageAssertions(unittest.TestCase):
 
     def test_resolve_target_package_order_with_installed_and_pruning(self) -> None:
         # Create an installed package recorded in state registry
-        meta_installed = PackageConfig(
-            PackageSectionConfig(name="pkg_base")
-        )
+        meta_installed = PackageConfig.default("pkg_base", self.workspace_config)
+        self.assertEqual(meta_installed.name, "pkg_base")
         pkg_base_dir = self.install_dir / "pkg_base"
         dot_drift = pkg_base_dir / ".drift"
         dot_drift.mkdir(parents=True, exist_ok=True)
@@ -619,14 +641,15 @@ class TestPackageAssertions(unittest.TestCase):
         registry.set_package_state("pkg_base", "installed")
 
         # Target package depends on pkg_base and an optional missing package
-        meta_target = PackageConfig(
+        meta_target = PackageConfig.create(
             PackageSectionConfig(
                 name="pkg_app",
-                dependencies=PackageDependencies(items=[
+                dependencies=PackageDependencies(items=(
                     PackageDependency(name="pkg_base"),
                     PackageDependency(name="opt_missing", optional=True),
-                ]),
-            )
+                )),
+            ),
+            ctx=PackageContext.create(package_name="pkg_app", workspace_config=self.workspace_config),
         )
 
         res = resolve_target_package_order(
@@ -638,13 +661,14 @@ class TestPackageAssertions(unittest.TestCase):
 
     def test_resolve_target_package_order_missing_deps_guard_and_bypass(self) -> None:
         registry = StateRegistry()
-        meta_target = PackageConfig(
+        meta_target = PackageConfig.create(
             PackageSectionConfig(
                 name="pkg_app",
-                dependencies=PackageDependencies(items=[
+                dependencies=PackageDependencies(items=(
                     PackageDependency(name="non_existent_dep"),
-                ]),
-            )
+                )),
+            ),
+            ctx=PackageContext.create(package_name="pkg_app", workspace_config=self.workspace_config),
         )
 
         # By default (no_deps=False), raises ConfigError
@@ -688,12 +712,13 @@ class TestPackageAssertions(unittest.TestCase):
         registry.set_package_state("pkg_bridge", "installed")
 
         # 3. Target batch: pkg_c -> pkg_bridge (installed) -> pkg_a (target)
-        meta_a = PackageConfig(PackageSectionConfig(name="pkg_a"))
-        meta_c = PackageConfig(
+        meta_a = PackageConfig.default("pkg_a", self.workspace_config)
+        meta_c = PackageConfig.create(
             PackageSectionConfig(
                 name="pkg_c",
-                dependencies=PackageDependencies(items=[PackageDependency(name="pkg_bridge")]),
-            )
+                dependencies=PackageDependencies(items=(PackageDependency(name="pkg_bridge"),)),
+            ),
+            ctx=PackageContext.create(package_name="pkg_c", workspace_config=self.workspace_config),
         )
 
         # Should expand pkg_c -> pkg_bridge -> pkg_a, order pkg_a before pkg_c, and completely skip 'mise'
@@ -717,11 +742,12 @@ class TestPackageAssertions(unittest.TestCase):
         registry.set_package_state("mise", "installed")
 
         # Target package explicitly depends on 'mise'
-        meta_app = PackageConfig(
+        meta_app = PackageConfig.create(
             PackageSectionConfig(
                 name="pkg_app",
-                dependencies=PackageDependencies(items=[PackageDependency(name="mise")]),
-            )
+                dependencies=PackageDependencies(items=(PackageDependency(name="mise"),)),
+            ),
+            ctx=PackageContext.create(package_name="pkg_app", workspace_config=self.workspace_config),
         )
 
         # Case 1: src/mise does not exist on disk -> falls back to "the source directory"
@@ -754,9 +780,13 @@ class TestPackageAssertions(unittest.TestCase):
         )
 
         # Case 3: Custom workspace source_directory (e.g. 'packages') when 'packages/mise' exists
+        from dataclasses import replace
         custom_src_dir = self.drift_root / "packages" / "mise"
         custom_src_dir.mkdir(parents=True, exist_ok=True)
-        self.workspace_config.workspace.source_directory = Path("packages")
+        self.workspace_config.workspace = replace(
+            self.workspace_config.workspace,
+            source_directory=Path("packages"),
+        )
         with self.assertRaises(RuntimeError) as ctx_custom_src:
             resolve_target_package_order(
                 target_metadata={"pkg_app": meta_app},

@@ -14,7 +14,7 @@ paths in the `install/` repository index and deriving the 5-state `AdoptStatus`:
    - `stage_converged_package_drifts`: Stages `plan.converged_files` in `install/<pkg>/`.
    - `_dry_run_package_adopt`: Produces a simulated `PackageAdoptResult` without mutations.
 3. Single-Package Execution:
-   - `execute_package_adopt`: Triggers `pre_source` hook (if not already run during pre-render),
+   - `execute_package_adopt`: Triggers `prepare_source` hook (if not already run during pre-render),
      dispatches additions, deletions, renames, and modifications through Layer 3 handlers,
      and stages resolved paths in `install/`.
    - `adopt_one_package_drifts`: Plans and executes (or dry-runs) adoption for a single package.
@@ -27,9 +27,10 @@ from pathlib import Path
 import subprocess
 from typing import List, Optional, Sequence
 
+from ..config.package_config import PackageConfig
+from ..config.package_loader import check_has_source_package_config
 from ..config.workspace_config import WorkspaceConfig
 from ..core.exceptions import SafeguardError
-from ..hooks.lifecycle_hooks import trigger_pre_source_hook
 from ..models.adopt_models import (
     AdoptOptions,
     AdoptStatus,
@@ -114,6 +115,7 @@ def _dry_run_package_adopt(pkg_plan: PackageAdoptPlan) -> PackageAdoptResult:
         return PackageAdoptResult(
             package=pkg_plan.package,
             status=AdoptStatus.UP_TO_DATE,
+            dry_run=True,
             plan=pkg_plan,
         )
     return PackageAdoptResult(
@@ -124,6 +126,7 @@ def _dry_run_package_adopt(pkg_plan: PackageAdoptPlan) -> PackageAdoptResult:
         adopted_renames=[f"{old.as_posix()} -> {new.as_posix()}" for old, new in pkg_plan.renames],
         adopted_converged=[p.as_posix() for p in pkg_plan.converged_files],
         status=AdoptStatus.SUCCESS,
+        dry_run=True,
         plan=pkg_plan,
     )
 
@@ -152,12 +155,17 @@ def execute_package_adopt(
             plan=plan,
         )
 
-    if plan.has_divergent_drifts and not plan.pre_source_already_triggered:
-        trigger_pre_source_hook(
-            workspace_config,
-            plan.package,
-            flags=opts.get_hook_flags(settings=workspace_config.settings),
+    if plan.has_divergent_drifts and not plan.prepare_source_already_triggered:
+        pkg_config = branch(
+            check_has_source_package_config(workspace_config, plan.src_pkg_dir),
+            lambda: PackageConfig.from_source_dir(plan.src_pkg_dir, workspace_config),
+            lambda: None,
         )
+        if pkg_config is not None:
+            pkg_config.hooks.trigger_prepare_source(
+                render_cache=workspace_config.render_cache,
+                flags=opts.get_hook_flags(settings=workspace_config.settings),
+            )
 
     adopted_converged: List[str] = [p.as_posix() for p in plan.converged_files]
     adopted_additions: List[str] = []

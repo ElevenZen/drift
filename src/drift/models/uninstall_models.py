@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ..core.constants import InstallMethod
 from ..core.file_action import (
@@ -19,7 +18,7 @@ from ..core.file_action import (
     is_mutating_action,
 )
 from ..core.mixins import AlwaysTruthy
-from ..core.serialization import SerializableModel
+from ..core.serialization import SerializableModel, assert_valid_drift_root
 
 if TYPE_CHECKING:
     from ..config.package_config import PackageConfig
@@ -40,12 +39,12 @@ class UninstallOptions(AlwaysTruthy):
     flags: Optional[HookExecFlags] = None
 
     def get_hook_flags(self, settings: Optional[SettingsConfig] = None) -> HookExecFlags:
-        """Derives HookExecFlags, assigning dry_run from UninstallOptions to HookExecFlags."""
-        from ..hooks.lifecycle_hooks import HookExecFlags
-        return HookExecFlags.resolve(
+        """Derives HookExecFlags, propagating dry_run=True without clobbering explicit flags when False."""
+        from ..hooks.lifecycle_hooks import resolve_options_hook_flags
+        return resolve_options_hook_flags(
             self.flags,
             settings=settings,
-            override=HookExecFlags(dry_run=self.dry_run),
+            dry_run=self.dry_run,
         )
 
 
@@ -60,7 +59,7 @@ class PackageUninstallContext:
     install_pkg_dir: Path
     backup_pkg_dir: Path
     drift_root: Path
-    hooks: Optional[PackageHooks] = None
+    hooks: PackageHooks
     detach: bool = False
     is_missing_install_dir: bool = False
 
@@ -70,37 +69,49 @@ class PackageUninstallContext:
             sudo=self.sudo,
         )
 
-    @contextmanager
-    def package_envs(self) -> Iterator[None]:
-        """Context manager to activate package-specific environment variables for hooks."""
-        if self.hooks and getattr(self.hooks, "_package_config", None):
-            assert self.hooks._package_config is not None, "PackageHooks missing _package_config for envs"
-            with self.hooks._package_config.package_envs():
-                yield
-        else:
-            from ..utils.env_utils import env_scope
-            with env_scope({"drift_package_name": self.pkg_name}):
-                yield
-
     @classmethod
     def from_package_state(
         cls,
         workspace_config: WorkspaceConfig,
         pkg: str,
         pkg_state: PackageState,
-        pkg_config: Optional[PackageConfig] = None,
+        pkg_config: PackageConfig,
         detach: bool = False,
     ) -> PackageUninstallContext:
+        from ..config.package_context import PackageContext
+        from ..config.package_hooks import PackageHooks
+        from ..core.constants import PackageTier
+        from ..utils.func_utils import branch, when_none
+
         install_pkg_dir = workspace_config.install_path / pkg
         is_missing = not install_pkg_dir.is_dir()
-        target_dir = (
-            pkg_state.target_directory
-            if pkg_state.target_directory is not None
-            else (pkg_config.get_target_directory(workspace_config) if pkg_config else Path("/"))
+        has_live_config = not is_missing
+        target_dir: Path = when_none(
+            pkg_state.target_directory,
+            lambda: branch(
+                has_live_config,
+                lambda: pkg_config.get_target_directory(),
+                lambda: Path("/"),
+            ),
         )
-        sudo = pkg_state.sudo if pkg_state.sudo else (pkg_config.package.sudo if pkg_config else False)
-        install_method = pkg_state.install_method or InstallMethod.DEFAULT
-        hooks = pkg_config.hooks if pkg_config and not is_missing else None
+        sudo = branch(
+            pkg_state.sudo, lambda: True,
+            has_live_config, lambda: pkg_config.package.sudo,
+            lambda: False,
+        )
+        install_method = when_none(pkg_state.install_method, InstallMethod.DEFAULT)
+        hooks = branch(
+            has_live_config,
+            lambda: branch(
+                pkg_config.hooks.tier == PackageTier.INSTALL,
+                lambda: pkg_config.hooks,
+                lambda: pkg_config.hooks.with_context(pkg_config.ctx, tier=PackageTier.INSTALL),
+            ),
+            lambda: PackageHooks(
+                tier=PackageTier.INSTALL,
+                ctx=PackageContext.create(package_name=pkg, workspace_config=workspace_config),
+            ),
+        )
 
         return cls(
             pkg_name=pkg,
@@ -120,12 +131,20 @@ class PackageUninstallContext:
 @dataclass
 class PackageUninstallPlan(SerializableModel):
     """Structured uninstallation plan detailing all planned filesystem operations and lifecycle hooks."""
-    package: str = ""
+    package: str
+    drift_root: Path = field(repr=False, metadata={"serialize": False})
     target_directory: str = ""
     install_method: InstallMethod = InstallMethod.DEFAULT
     detach_mode: bool = False
     actions: List[FileAction] = field(default_factory=list)
     hooks_to_trigger: List[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates PackageUninstallPlan invariants: `drift_root` must be a strictly absolute `Path`."""
+        assert_valid_drift_root(self.drift_root, "PackageUninstallPlan")
 
     @property
     def deleted(self) -> List[FileAction]:
@@ -170,7 +189,7 @@ class PackageUninstallPlan(SerializableModel):
             lines.append("  Planned Actions: (None - directory missing or no deployed files)")
         else:
             lines.append("  Planned Actions:")
-            lines.extend(format_action_line(action) for action in display_actions)
+            lines.extend(format_action_line(action, drift_root=self.drift_root) for action in display_actions)
 
         if self.hooks_to_trigger:
             hooks_str = ", ".join(self.hooks_to_trigger)
@@ -209,7 +228,7 @@ class RestoredBackup(SerializableModel):
 
 @dataclass
 class PackageUninstallResult(SerializableModel):
-    plan: PackageUninstallPlan = field(default_factory=PackageUninstallPlan)
+    plan: PackageUninstallPlan
     removed_files: List[str] = field(default_factory=list)
     converted_symlinks: List[str] = field(default_factory=list)
     restored_backups: List[RestoredBackup] = field(default_factory=list)

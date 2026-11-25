@@ -72,7 +72,6 @@ pkg_a = true
 
         # Build workspace config
         self.workspace_config = WorkspaceConfig.from_workspace_dir(self.drift_root)
-        self.workspace_config.workspace.default_target_directory = self.system_target_dir
 
         # Set up a clean source package
         self.pkg_dir = self.source_dir / "pkg_a"
@@ -959,15 +958,9 @@ target_directory = "{self.system_target_dir.as_posix()}"
 
         # Note: stage_plan.pkg_metadata only ever contains packages with enable_install=True
         mock_metadata = {
-            "pkg_staged": PackageConfig(
-                package=PackageSectionConfig(name="pkg_staged", enable_install=True)
-            ),
-            "pkg_installed": PackageConfig(
-                package=PackageSectionConfig(name="pkg_installed", enable_install=True)
-            ),
-            "pkg_changed": PackageConfig(
-                package=PackageSectionConfig(name="pkg_changed", enable_install=True)
-            ),
+            "pkg_staged": PackageConfig.default("pkg_staged", self.workspace_config),
+            "pkg_installed": PackageConfig.default("pkg_installed", self.workspace_config),
+            "pkg_changed": PackageConfig.default("pkg_changed", self.workspace_config),
         }
 
         stage_plan = StagePlan(
@@ -1697,7 +1690,10 @@ target_directory = "{self.system_target_dir.as_posix()}"
         from drift.primitives.deploy_repo import format_deploy_summary, format_disabled_installed_packages_hint
         from drift.models import PackageInstallPlan, PackageInstallResult, GcResult
 
-        pkg_res = PackageInstallResult(plan=PackageInstallPlan(package="shell"), status="SUCCESS")
+        pkg_res = PackageInstallResult(
+            plan=PackageInstallPlan(package="shell", drift_root=self.drift_root),
+            status="SUCCESS",
+        )
         gc_empty = GcResult(uninstalled_orphans=[])
         gc_with_orphan = GcResult(uninstalled_orphans=["vim"])
 
@@ -1724,6 +1720,51 @@ target_directory = "{self.system_target_dir.as_posix()}"
         self.assertIn("[vim, tmux]", hint)
         self.assertIn("drift deploy --gc", hint)
         self.assertIn("drift uninstall vim tmux", hint)
+
+    def test_delivery_inspection_context_check_is_symlink_pointing_into_drift_root(self) -> None:
+        """Verifies DeliveryInspectionContext.check_is_symlink_pointing_into_drift_root without stored abs_drift_root."""
+        from drift.core.constants import BackupSubfolder
+        from drift.core.folder_delivery import DeliveryInspectionContext
+        from drift.utils.file_inspect import check_can_symlink
+
+        if not check_can_symlink():
+            self.skipTest("Symlinks are not supported in this environment.")
+
+        inside_target = self.install_dir / "pkg_a" / "inside.txt"
+        inside_target.parent.mkdir(parents=True, exist_ok=True)
+        inside_target.write_text("in", encoding="utf-8")
+
+        outside_target = self.system_target_dir / "outside.txt"
+        outside_target.write_text("out", encoding="utf-8")
+
+        link_inside = self.system_target_dir / "link_in"
+        link_outside = self.system_target_dir / "link_out"
+        link_inside.symlink_to(inside_target)
+        link_outside.symlink_to(outside_target)
+
+        ctx = DeliveryInspectionContext(
+            target_dir=self.system_target_dir,
+            source_dir=self.install_dir / "pkg_a",
+            drift_root=self.drift_root,
+            install_method=InstallMethod.SYMLINK,
+            is_first_time=True,
+            backup_pkg_dir=self.drift_root / "backup" / "pkg_a",
+            backup_subfolder=BackupSubfolder.OVERWRITTEN,
+        )
+        self.assertFalse(hasattr(ctx, "abs_drift_root"))
+        self.assertTrue(ctx.check_is_symlink_pointing_into_drift_root(link_inside))
+        self.assertFalse(ctx.check_is_symlink_pointing_into_drift_root(link_outside))
+        self.assertFalse(ctx.check_is_symlink_pointing_into_drift_root(outside_target))
+
+    def test_failed_global_deploy_sets_is_global_deploy_true(self) -> None:
+        """Regression test (P0-4): failed global deploy with packages_to_deploy=() must report is_global_deploy=True."""
+        with patch(
+            "drift.primitives.deploy_repo.prepare_install",
+            side_effect=TargetPermissionError("Target directory not writable", packages=["pkg_a"]),
+        ), patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            res = run_primitive_deploy_pipeline(self.workspace_config, packages_to_deploy=())
+        self.assertEqual(res.status, "FAILED")
+        self.assertTrue(res.is_global_deploy)
 
 
 if __name__ == "__main__":

@@ -5,8 +5,8 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Pre-flight Assertion Guards:
-    - assert_packages_hooks_exist(pkg_metadata, base_dir, is_source, hook_names)
-        * Inspects lifecycle hook files across all target packages via check_missing_hooks.
+    - assert_packages_hooks_exist(pkg_metadata, hook_names=(), will_install_payload=False)
+        * Inspects lifecycle & custom hook files across all target packages via check_missing_hooks.
         * Aggregates all missing or non-file hooks across the batch.
         * Raises HookMissingError(packages=[...]) if any failures are detected.
 
@@ -30,7 +30,7 @@ Pre-flight Assertion Guards:
         * Aggregates all non-absolute or collision violations across the batch.
         * Raises ConfigError(packages=[...]) if non-absolute, or InstallCollisionError(packages=[...]) if inside drift_root.
 
-    - assert_packages_target_dirs_writable(pkg_metadata, workspace_config)
+    - assert_packages_target_dirs_writable(pkg_metadata)
         * Validates that host destination target directories are writable before applying changes.
         * Aggregates all permission failures across the batch via try-except.
         * Raises TargetPermissionError(packages=[...]) if any target directory is not writable.
@@ -95,6 +95,7 @@ from pathlib import Path
 from typing import (
     Dict,
     Iterable,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -125,7 +126,7 @@ from ..core.exceptions import (
     PackageInstallDirMissingError,
     TargetPermissionError,
 )
-from ..utils.func_utils import branch, when_none
+from ..utils.func_utils import branch, star_filter, when_none
 from ..utils.git_utils import has_uncommitted_modifications
 from ..utils.path_utils import is_relative_to, encode_dot_prefix
 from ..utils.file_ops import assert_writable
@@ -134,35 +135,44 @@ from ..utils.env_utils import topological_sort
 
 def assert_packages_hooks_exist(
     pkg_metadata: Mapping[str, PackageConfig],
-    base_dir: Path,
-    is_source: bool = False,
     hook_names: Sequence[str] = (),
+    will_install_payload: bool = False,
 ) -> None:
     """Validates that configured lifecycle hook files exist and are regular files for all packages.
 
     Collects all hook assertion failures across all packages before raising.
 
     Args:
-        pkg_metadata: Mapping from package name to PackageConfig.
-        base_dir: Base directory containing package folders (e.g. render/, install/, or src/).
-        is_source: True if validating source directory (src/), False if rendered/staged (render/ or install/).
-        hook_names: Specific hook names to check, or empty sequence for all lifecycle hooks.
+        pkg_metadata: Mapping from package name to PackageConfig (tier and pkg_tier_dir bound on PackageHooks).
+        hook_names: Specific hook names to check, or empty sequence for all configured hooks.
+        will_install_payload: When True, allows external script paths inside a package's target_directory
+            to be satisfied by the package's own payload when metadata.package.enable_install is True.
 
     Raises:
         HookMissingError: If one or more hook files are missing or invalid across the packages.
     """
-    hook_failures: Dict[str, List[Tuple[str, Path, str]]] = {
-        pkg: missing
-        for pkg, metadata in pkg_metadata.items()
-        if (missing := metadata.hooks.check_missing_hooks(base_dir / pkg, is_source=is_source, hook_names=hook_names))
-    }
+    hook_failures: Dict[str, List[Tuple[str, Path, str]]] = dict(star_filter(
+            lambda _pkg, missing: bool(missing),
+            itertools.starmap(
+                lambda pkg, metadata: (
+                    pkg,
+                    metadata.hooks.check_missing_hooks(
+                        hook_names=hook_names,
+                        will_install_payload=will_install_payload and metadata.package.enable_install,
+                    ),
+                ),
+                pkg_metadata.items(),
+            ),
+        ))
     if hook_failures:
+        reason_lines: Iterator[str] = itertools.chain.from_iterable(itertools.starmap(
+                lambda _pkg, failures: map(lambda item: f"  • {item[2]}", failures),
+                sorted(hook_failures.items()),
+            ))
         lines = [
-            f"❌ Lifecycle hook file validation failed for {len(hook_failures)} package(s):"
+            f"❌ Lifecycle hook file validation failed for {len(hook_failures)} package(s):",
+            *reason_lines,
         ]
-        for pkg, failures in sorted(hook_failures.items()):
-            for _, _, reason in failures:
-                lines.append(f"  • {reason}")
         raise HookMissingError(
             "\n".join(lines),
             packages=sorted(hook_failures.keys()),
@@ -263,12 +273,14 @@ def _inspect_package_target_dir_validity(
     """Validates target directory path for a single package, returning (package, error_kind, message) on violation."""
     if not metadata.package.enable_install:
         return None
-    target_dir = metadata.get_target_directory(workspace_config)
-    if not target_dir.is_absolute():
+    target_dir = metadata.get_target_directory()
+    from ..utils.path_utils import check_is_absolute_path
+
+    if not check_is_absolute_path(target_dir):
         return (
             package_name,
             "non_absolute",
-            f"Package '{package_name}': Target directory '{target_dir}' must be absolute.",
+            f"Package '{package_name}': Target directory '{target_dir.as_posix()}' must be absolute.",
         )
     abs_drift_root = workspace_config.drift_root
     resolved_target = target_dir.resolve()
@@ -326,12 +338,11 @@ def assert_packages_target_dirs_valid(
 def _check_package_target_writable(
     package_name: str,
     metadata: PackageConfig,
-    workspace_config: WorkspaceConfig,
 ) -> Optional[Tuple[str, Path, str]]:
     """Inspects writability for a single package target directory, returning failure details if any."""
     if not metadata.package.enable_install:
         return None
-    target_dir = metadata.get_target_directory(workspace_config)
+    target_dir = metadata.get_target_directory()
     try:
         assert_writable(target_dir, metadata.package.sudo)
         return None
@@ -341,7 +352,6 @@ def _check_package_target_writable(
 
 def assert_packages_target_dirs_writable(
     pkg_metadata: Mapping[str, PackageConfig],
-    workspace_config: WorkspaceConfig,
 ) -> None:
     """Validates that destination target directories for all enabled packages are writable on the host system.
 
@@ -349,7 +359,6 @@ def assert_packages_target_dirs_writable(
 
     Args:
         pkg_metadata: Mapping from package name to PackageConfig.
-        workspace_config: The workspace configuration instance.
 
     Raises:
         TargetPermissionError: If any target directory cannot be written to.
@@ -357,7 +366,7 @@ def assert_packages_target_dirs_writable(
     failures = [
         failure
         for pkg, metadata in sorted(pkg_metadata.items())
-        if (failure := _check_package_target_writable(pkg, metadata, workspace_config)) is not None
+        if (failure := _check_package_target_writable(pkg, metadata)) is not None
     ]
     if failures:
         lines = [
@@ -382,7 +391,7 @@ def _gather_package_destination_targets(
     install_pkg_dir = workspace_config.install_path / pkg
     ignore_handler = DriftIgnore.load_from_dir(install_pkg_dir, is_source=False)
     deployable_files = ignore_handler.filter_deployable_files(install_pkg_dir, include_empty_dirs=False)
-    target_dir = metadata.get_target_directory(workspace_config)
+    target_dir = metadata.get_target_directory()
 
     return [
         (rel_file, target_dir / encode_dot_prefix(rel_file))
@@ -411,21 +420,29 @@ def assert_no_cross_package_conflicts(
     discovered_set = set(discovered_packages)
 
     # 1. Gather destination claims from current batch packages
-    batch_claims: List[Tuple[Path, Tuple[str, str]]] = [
-        (dst_path, (pkg, "batch"))
-        for pkg in discovered_set
-        if (metadata := pkg_metadata_map.get(pkg)) and metadata.package.enable_install
-        for _, dst_path in _gather_package_destination_targets(workspace_config, pkg, metadata)
-    ]
+    def _batch_pkg_claims(pkg: str) -> Iterable[Tuple[Path, Tuple[str, str]]]:
+        metadata = pkg_metadata_map.get(pkg)
+        if metadata is None or not metadata.package.enable_install:
+            return ()
+        return map(
+            lambda pair: (pair[1], (pkg, "batch")),
+            _gather_package_destination_targets(workspace_config, pkg, metadata),
+        )
+
+    batch_claims: Tuple[Tuple[Path, Tuple[str, str]], ...] = tuple(
+        itertools.chain.from_iterable(map(_batch_pkg_claims, discovered_set))
+    )
 
     # 2. Gather destination claims from installed packages outside the current batch
     external_installed_ownership = state_registry.build_destination_ownership_map(
         exclude_packages=discovered_set
     )
-    installed_claims: List[Tuple[Path, Tuple[str, str]]] = [
-        (dst_path, (owner, "installed"))
-        for dst_path, owner in external_installed_ownership.items()
-    ]
+    installed_claims: Tuple[Tuple[Path, Tuple[str, str]], ...] = tuple(
+        itertools.starmap(
+            lambda dst_path, owner: (dst_path, (owner, "installed")),
+            external_installed_ownership.items(),
+        )
+    )
 
     # 3. Group and aggregate claims by destination path
     claims_by_path: Dict[Path, List[Tuple[str, str]]] = collections.defaultdict(list)
@@ -460,9 +477,10 @@ def assert_no_cross_package_conflicts(
                 f"  • '{dst.as_posix()}': Package '{batch_claimants[0]}' (current batch) collides with '{installed_owners[0]}' (already installed)"
             )
 
-    conflicting_packages = sorted(set(
-        pkg for claims in conflicts.values() for pkg, _ in claims
-    ))
+    conflicting_packages: List[str] = sorted(set(map(
+                lambda claim: claim[0],
+                itertools.chain.from_iterable(conflicts.values()),
+            )))
 
     raise CrossPackageCollisionError(
         "\n".join(conflict_lines),
@@ -671,7 +689,7 @@ def resolve_target_package_order(
             full_universe[dep_name] = branch(
                 install_pkg_dir.is_dir(),
                 lambda d=install_pkg_dir: PackageConfig.from_install_dir(d, workspace_config),
-                lambda n=dep_name: PackageConfig(PackageSectionConfig(name=n)),
+                lambda n=dep_name: PackageConfig.default(n, workspace_config=workspace_config),
             )
             queue.append(dep_name)
 

@@ -9,7 +9,7 @@ This module is the shared action layer invoked by both the Typer CLI backend
 is a thin orchestration wrapper that:
   1. Optionally validates the workspace via assert_workspace_healthy().
   2. Loads WorkspaceConfig via load_workspace_config_default().
-  3. Delegates to the corresponding primitive entry point (P1–P16).
+  3. Delegates to the corresponding primitive entry point (P1–P17).
   4. Handles JSON output and exit codes.
 
 -------------------------------------------------------------------------------
@@ -29,19 +29,20 @@ Requires a healthy workspace (calls assert_workspace_healthy):
   execute_add             -> P11 run_primitive_11_add_resources
   execute_packages_enable ->     run_primitive_packages_enable (drift enable / disable)
   execute_deploy          ->     run_primitive_deploy_pipeline
+  execute_plan            -> P17 preview_deploy
   execute_adopt           ->     run_primitive_adopt_drifts
   execute_diff            -> P15 run_primitive_15_workspace_diff
   execute_status          -> P16 run_primitive_status
   execute_reverse_sync    -> P1  run_primitive_1_reverse_sync
+  execute_hook            ->     run_primitive_trigger_hook  (dispatches across source/render/install)
 
 Does NOT require a healthy workspace (bypasses assert_workspace_healthy):
   execute_init            ->     init_drift_workspace       (creates the workspace)
-  execute_repair          ->     repair_drift_workspace     (fixes a broken workspace)
+  execute_repair          -> P14 run_primitive_14_repair_workspace (fixes a broken workspace)
   execute_clone           ->     run_primitive_clone        (no local workspace yet)
-  execute_health          ->     run_primitive_health_checks (reads install/ directly)
-  execute_hook            ->     run_primitive_trigger_hook  (operates on install/)
+  execute_health          -> P12 run_primitive_health_checks (reports runtime & package health problems)
   execute_help            ->     print_help_document        (static docs, no workspace)
-  execute_complete        ->     generate_completion_script (static output, no workspace)
+  execute_complete        ->     render_completion_script / install_completion_scripts (no workspace)
   execute_install_stub    ->     didactic 404 guidance stub (no workspace)
 
 -------------------------------------------------------------------------------
@@ -61,8 +62,9 @@ import logging
 from pathlib import Path
 from typing import Optional, List, Union, Any, Sequence
 
-from ..core.constants import CONFIG_DIR_NAME, WORKSPACE_CONFIG_FILE_NAME, ExitCode, InstallMethod, PackageStage, RollbackPolicy
+from ..core.constants import CONFIG_DIR_NAME, WORKSPACE_CONFIG_FILE_NAME, ExitCode, InstallMethod, PackageTier, RollbackPolicy
 from ..core.exceptions import DriftError, ConfigError, DriftDetectedError, RenderError, InstallCollisionError
+from ..utils.func_utils import branch
 from ..utils.host_facts import init_system_facts
 from ..config.workspace_config import WorkspaceConfig
 from ..primitives.workspace_init import init_drift_workspace
@@ -200,7 +202,7 @@ def assert_workspace_healthy(
     report = check_existing_workspace_status(drift_root, quiet=True)
     if report.is_uninitialized():
         raise ConfigError(
-            f"No Drift workspace found at '{drift_root}'.\n\n"
+            f"No Drift workspace found at '{drift_root.as_posix()}'.\n\n"
             f"To create a new workspace here, run:  drift init\n"
             f"To clone an existing workspace, run:  drift clone <url>"
         )
@@ -216,10 +218,12 @@ def assert_workspace_healthy(
 
 def execute_init(drift_root: Path, force: bool = False, json_mode: bool = False) -> WorkspaceConfig:
     """Core function to initialize a drift workspace, shared by both CLI backends."""
+    from ..models import InitResult
+
     prepare_cli_environment(drift_root)
     ws_cfg = init_drift_workspace(drift_root, force=force)
     if json_mode:
-        print(SerializableModel().to_json())
+        print(InitResult(drift_root=ws_cfg.drift_root).to_json())
     return ws_cfg
 
 
@@ -233,7 +237,7 @@ def execute_render(
     with_hooks: bool = False,
     verbose: bool = False,
 ) -> None:
-    """Core function to execute template rendering, shared by both CLI backends."""
+    """Core function to execute template rendering (for specific packages, or all enabled packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.render_repo import run_primitive_2_render_packages, RenderOptions
     from ..hooks.lifecycle_hooks import HookExecFlags
 
@@ -249,7 +253,7 @@ def execute_render(
     if json_mode:
         print(res.to_json())
     elif dry_run:
-        text = res.format_text(drift_root=drift_root, verbose=verbose)
+        text = res.format_text(verbose=verbose)
         if text:
             print(text)
     if res.status != "SUCCESS":
@@ -263,14 +267,17 @@ def execute_stage(
     json_mode: bool = False,
     no_deps: bool = False,
     dry_run: bool = False,
+    no_hooks: bool = False,
     verbose: bool = False,
 ) -> None:
-    """Core function to execute staging from render to install, shared by both CLI backends."""
+    """Core function to execute staging from render to install (for specific packages, or all active packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.stage_repo import run_primitive_4_stage_render_to_install, StageOptions
+    from ..hooks.lifecycle_hooks import HookExecFlags
 
     prepare_cli_environment(drift_root)
     assert_workspace_healthy(drift_root, command_name="stage")
     workspace_config = load_workspace_config_default(drift_root)
+    flags = HookExecFlags(no_hooks=no_hooks, streaming=not json_mode)
     res = run_primitive_4_stage_render_to_install(
         workspace_config,
         target_pkgs=package_names,
@@ -278,6 +285,7 @@ def execute_stage(
             force=force,
             no_deps=no_deps,
             dry_run=dry_run,
+            flags=flags,
         ),
     )
     if json_mode:
@@ -309,7 +317,7 @@ def execute_apply(
     verbose: bool = False,
     rollback: Optional[RollbackPolicy] = None,
 ) -> None:
-    """Core function to execute state application (apply), shared by both CLI backends."""
+    """Core function to execute state application (for specific packages, or all active staged packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.install_repo import run_primitive_5_install, InstallOptions
     from ..hooks.lifecycle_hooks import HookExecFlags
 
@@ -336,32 +344,58 @@ def execute_apply(
         text = res.format_text(verbose=verbose)
         if text:
             print(text)
-    if res.status != "SUCCESS":
-        raise RuntimeError(res.error_message or "Deployment installation failed.")
 
 
 def execute_render_commit(drift_root: Path, message: str, package_names: Sequence[str] = (), json_mode: bool = False) -> None:
-    """Core function to execute committing render repository changes, shared by both CLI backends."""
+    """Core function to execute committing render repository changes (for specific packages, or all render/ changes when package_names is empty), shared by both CLI backends."""
+    from ..models import CommitResult
     from ..primitives.render_repo import run_primitive_3_commit_render_repo
 
     prepare_cli_environment(drift_root)
     assert_workspace_healthy(drift_root, command_name="render-commit")
     workspace_config = load_workspace_config_default(drift_root)
-    run_primitive_3_commit_render_repo(workspace_config, commit_message=message, target_pkgs=package_names)
+    committed = run_primitive_3_commit_render_repo(
+        workspace_config,
+        commit_message=message,
+        target_pkgs=package_names,
+    )
+    if json_mode:
+        print(
+            CommitResult(
+                command="render-commit",
+                committed=committed,
+                message=message,
+                packages=tuple(package_names),
+            ).to_json()
+        )
 
 
 def execute_install_commit(drift_root: Path, message: str, package_names: Sequence[str] = (), json_mode: bool = False) -> None:
-    """Core function to execute committing install repository changes, shared by both CLI backends."""
+    """Core function to execute committing install repository changes (for specific packages, or all install/ changes when package_names is empty), shared by both CLI backends."""
+    from ..models import CommitResult
     from ..primitives.install_repo import run_primitive_6_commit_install_repo
 
     prepare_cli_environment(drift_root)
     assert_workspace_healthy(drift_root, command_name="install-commit")
     workspace_config = load_workspace_config_default(drift_root)
-    run_primitive_6_commit_install_repo(workspace_config, commit_message=message, target_pkgs=package_names)
+    committed = run_primitive_6_commit_install_repo(
+        workspace_config,
+        commit_message=message,
+        target_pkgs=package_names,
+    )
+    if json_mode:
+        print(
+            CommitResult(
+                command="install-commit",
+                committed=committed,
+                message=message,
+                packages=tuple(package_names),
+            ).to_json()
+        )
 
 
 def execute_reverse_sync(drift_root: Path, package_names: Sequence[str] = (), json_mode: bool = False) -> None:
-    """Core function to execute reverse sync (System -> install/), shared by both CLI backends."""
+    """Core function to execute reverse sync from host to install/ (for specific packages, or all installed packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.reverse_sync import run_primitive_1_reverse_sync
 
     prepare_cli_environment(drift_root)
@@ -476,7 +510,7 @@ def execute_uninstall(
     no_deps: bool = False,
     verbose: bool = False,
 ) -> None:
-    """Core function to uninstall or detach packages, shared by both CLI backends."""
+    """Core function to uninstall or detach packages (targeting all orphaned disabled packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.uninstall_repo import run_primitive_7_uninstall_packages, UninstallOptions
     from ..hooks.lifecycle_hooks import HookExecFlags
 
@@ -503,8 +537,6 @@ def execute_uninstall(
         text = res.format_text(verbose=verbose)
         if text:
             print(text)
-    if res.status != "SUCCESS":
-        raise RuntimeError(res.error_message or "Package uninstallation failed.")
 
 
 def execute_status(
@@ -513,7 +545,7 @@ def execute_status(
     list_only: bool = False,
     json_mode: bool = False
 ) -> None:
-    """Core function to audit workspace status, shared by both CLI backends."""
+    """Core function to audit workspace status (across all active/installed packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.workspace_status import run_primitive_status
     
     prepare_cli_environment(drift_root)
@@ -548,8 +580,6 @@ def execute_gc(drift_root: Path, dry_run: bool = False, json_mode: bool = False,
     )
     if json_mode:
         print(res.to_json())
-    if res.status != "SUCCESS":
-        raise RuntimeError(res.error_message or "Garbage collection failed.")
 
 
 def execute_adopt(
@@ -566,7 +596,7 @@ def execute_adopt(
     no_reverse_sync: bool = False,
     verbose: bool = False,
 ) -> None:
-    """Core function to adopt system drifts back to source templates, shared by both CLI backends."""
+    """Core function to adopt system drifts back to source templates (discovering all drifted packages when package_names is empty), shared by both CLI backends."""
     from ..models import AdoptStatus
     from ..primitives.adopt_repo import run_primitive_adopt_drifts, AdoptOptions
     from ..hooks.lifecycle_hooks import HookExecFlags
@@ -608,7 +638,7 @@ def execute_diff(
     stat: bool = False,
     json_mode: bool = False
 ) -> None:
-    """Core function to visualize changes, shared by both CLI backends."""
+    """Core function to visualize changes (across all discovered packages when package_names is empty), shared by both CLI backends."""
     prepare_cli_environment(drift_root)
     assert_workspace_healthy(drift_root, command_name="diff")
     workspace_config = load_workspace_config_default(drift_root)
@@ -660,7 +690,7 @@ def execute_rollback(
     json_mode: bool = False,
     no_hooks: bool = False
 ) -> None:
-    """Core function to rollback failed deployments, shared by both CLI backends."""
+    """Core function to rollback failed deployments (targeting all eligible packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.rollback_repo import run_primitive_8_rollback_recovery
     from ..hooks.lifecycle_hooks import HookExecFlags
     
@@ -699,7 +729,7 @@ def execute_deploy(
     no_cache: bool = False,
     rollback: Optional[RollbackPolicy] = None,
 ) -> None:
-    """Core function to execute transactional deploy workflow, shared by both CLI backends."""
+    """Core function to execute transactional deploy workflow (targeting all active packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.deploy_repo import run_primitive_deploy_pipeline, DeployOptions
     from ..hooks.lifecycle_hooks import HookExecFlags
 
@@ -739,7 +769,9 @@ def execute_plan(
     verbose: bool = False,
     command_name: str = "plan",
 ) -> None:
-    """Core function to execute deployment planning and preview workflow, shared by both CLI backends."""
+    """Core function to execute deployment planning and preview workflow (targeting all active packages when packages is empty), shared by both CLI backends."""
+    from dataclasses import replace
+    from ..hooks.lifecycle_hooks import HookExecFlags
     from ..primitives.plan_repo import preview_deploy
     from ..primitives.deploy_repo import DeployOptions
 
@@ -747,7 +779,15 @@ def execute_plan(
     assert_workspace_healthy(drift_root, command_name=command_name)
     workspace_config = load_workspace_config_default(drift_root)
 
-    opts = options or DeployOptions(verbose=verbose)
+    base_opts = options or DeployOptions(verbose=verbose)
+    opts = branch(
+        json_mode,
+        lambda: replace(
+            base_opts,
+            flags=HookExecFlags.resolve(base_opts.flags, override=HookExecFlags(streaming=False)),
+        ),
+        lambda: base_opts,
+    )
 
     preview = preview_deploy(
         workspace_config=workspace_config,
@@ -759,7 +799,10 @@ def execute_plan(
     if json_mode:
         print(preview.to_json())
     else:
-        text = preview.format_text(verbose=opts.verbose, show_all=opts.show_all)
+        text = preview.format_text(
+            verbose=opts.verbose,
+            show_all=opts.show_all,
+        )
         if text:
             print(text)
 
@@ -773,33 +816,10 @@ def execute_plan(
 def execute_repair(drift_root: Path, dry_run: bool = False, json_mode: bool = False) -> None:
     """Core function to repair a damaged or partially-initialized drift workspace."""
     prepare_cli_environment(drift_root)
-    from ..primitives.workspace_repair import repair_drift_workspace, build_repair_result
-    from ..primitives.workspace_check import check_existing_workspace_status
+    from ..primitives.workspace_repair import run_primitive_14_repair_workspace
 
-    report = check_existing_workspace_status(drift_root, quiet=True)
-
-    if report.is_healthy():
-        if json_mode:
-            print(build_repair_result(report, actions=[], dry_run=dry_run).to_json())
-        else:
-            logger.info(f"✨ Workspace at '{drift_root}' is already complete and healthy. No repairs needed.")
-        return
-
-    if not json_mode:
-        logger.info(f"🔧 Repairing workspace at '{drift_root}'...")
-    actions = repair_drift_workspace(drift_root, dry_run=dry_run)
-    if json_mode:
-        print(build_repair_result(report, actions=actions, dry_run=dry_run).to_json())
-    else:
-        if actions:
-            for action in actions:
-                logger.info(f"  ✨ {action}")
-            if not dry_run:
-                logger.info("✨ Workspace repair complete!")
-            else:
-                logger.info("✨ [Dry-Run] Workspace repair simulation complete.")
-        else:
-            logger.info("No repair actions were required.")
+    res = run_primitive_14_repair_workspace(drift_root, dry_run=dry_run)
+    print(branch(json_mode, res.to_json, res.format_text))
 
 
 def execute_health(
@@ -807,10 +827,10 @@ def execute_health(
     package_names: Sequence[str] = (),
     json_mode: bool = False,
     verbose: bool = False,
-    timeout: Optional[int] = None,
-    from_stage: PackageStage = PackageStage.INSTALL,
+    timeout: Optional[float] = None,
+    from_tier: PackageTier = PackageTier.INSTALL,
 ) -> None:
-    """Core function to run package health check probes, shared by both CLI backends."""
+    """Core function to run package health check probes (across all packages in from_tier when package_names is empty), shared by both CLI backends."""
     prepare_cli_environment(drift_root)
     from ..primitives.package_health import run_primitive_health_checks
 
@@ -819,7 +839,7 @@ def execute_health(
         workspace_config=workspace_config,
         package_names=package_names,
         timeout_override=timeout,
-        from_stage=from_stage
+        from_tier=from_tier
     )
 
     if json_mode:
@@ -877,10 +897,11 @@ def execute_hook(
     package_name: str,
     hook_name: str,
     json_mode: bool = False,
-    from_stage: Optional[PackageStage] = None,
+    from_tier: Optional[PackageTier] = None,
 ) -> None:
-    """Core function to trigger a single package lifecycle hook, shared by both CLI backends."""
+    """Core function to trigger a single package lifecycle or custom hook, shared by both CLI backends."""
     prepare_cli_environment(drift_root)
+    assert_workspace_healthy(drift_root, command_name="hook")
     from ..hooks.trigger_hook import run_primitive_trigger_hook
     from ..hooks.lifecycle_hooks import HookExecFlags
 
@@ -890,7 +911,7 @@ def execute_hook(
         workspace_config=workspace_config,
         package_name=package_name,
         hook_name=hook_name,
-        from_stage=from_stage,
+        from_tier=from_tier,
         flags=flags,
     )
 
@@ -907,89 +928,20 @@ def execute_hook(
         sys.exit(ExitCode.GENERAL_ERROR)
 
 
-def get_default_completion_path(shell: str) -> Path:
-    """Returns the standard user-level completion file path for the given shell."""
-    home = Path.home()
-    if shell == "bash":
-        return home / ".local" / "share" / "bash-completion" / "completions" / "drift"
-    elif shell == "zsh":
-        return home / ".local" / "share" / "zsh" / "site-functions" / "_drift"
-    elif shell == "fish":
-        return home / ".config" / "fish" / "completions" / "drift.fish"
-    elif shell in ("nu", "nushell"):
-        return home / ".config" / "nushell" / "completions" / "drift.nu"
-    else:
-        raise ValueError(f"Unknown shell '{shell}'")
-
-
 def execute_complete(
     shell: Optional[str] = None,
     install: bool = False,
-    json_mode: bool = False
+    json_mode: bool = False,
 ) -> None:
     """Core function to generate or install interactive shell tab-completion scripts."""
-    import os
-    import json
-    import shutil
-    from .completion import generate_completion_script, SHELLS
+    from .completion import install_completion_scripts, render_completion_script
 
-    valid_shells = {c.value for c in SHELLS}
-
-    if install and shell is None:
-        # Install completion scripts for all supported shells (bash, zsh, fish)
-        target_shells = [c.value for c in SHELLS]
-    else:
-        target_shell = shell
-        if not target_shell:
-            shell_env = os.environ.get("SHELL", "")
-            if shell_env:
-                shell_name = Path(shell_env).name.lower()
-                if shell_name in valid_shells:
-                    target_shell = shell_name
-                else:
-                    target_shell = "bash"
-            else:
-                target_shell = "bash"
-        target_shells = [target_shell]
-
-    if install:
-        installed_list = []
-        for s in target_shells:
-            script_content = generate_completion_script(s)
-            dest_path = get_default_completion_path(s)
-            dest_path.parent.mkdir(parents=True, exist_ok=True)
-            dest_path.write_text(script_content, encoding="utf-8")
-            installed_list.append({"shell": s, "path": dest_path.as_posix()})
-
-        if json_mode:
-            data = {
-                "command": "complete",
-                "status": "SUCCESS",
-                "installed": installed_list
-            }
-            print(json.dumps(data, indent=2))
-        else:
-            for item in installed_list:
-                print(f"✨ Installed {item['shell']} completion script to:")
-                print(f"   {item['path']}")
-            if any(item["shell"] == "zsh" for item in installed_list):
-                print()
-                print("💡 [NOTE for Zsh]: Ensure your ~/.zshrc contains the following before compinit:")
-                print("   fpath=(~/.local/share/zsh/site-functions $fpath)")
-                print("   autoload -Uz compinit && compinit")
-    else:
-        target_shell = target_shells[0]
-        script = generate_completion_script(target_shell)
-        if json_mode:
-            data = {
-                "command": "complete",
-                "status": "SUCCESS",
-                "shell": target_shell,
-                "script": script
-            }
-            print(json.dumps(data, indent=2))
-        else:
-            print(script)
+    res = branch(
+        install,
+        lambda: install_completion_scripts(shell),
+        lambda: render_completion_script(shell),
+    )
+    print(branch(json_mode, res.to_json, res.format_text))
 
 
 def execute_install_stub(packages: Sequence[str] = (), json_mode: bool = False) -> None:

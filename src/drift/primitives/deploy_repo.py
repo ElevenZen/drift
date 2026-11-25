@@ -1,8 +1,9 @@
 from dataclasses import replace
+from itertools import starmap
 import shlex
 import sys
 import logging
-from typing import List, Optional, Tuple, Sequence
+from typing import FrozenSet, List, Optional, Tuple, Sequence
 
 from ..config.workspace_config import WorkspaceConfig
 from ..utils.git_utils import get_git_status_porcelain, assert_repo_can_commit
@@ -43,9 +44,9 @@ from ..core.exceptions import (
     is_logged,
     mark_logged,
 )
-from ..core.constants import STATE_REGISTRY_FILE_NAME, ExitCode, InstallMethod, RollbackPolicy
+from ..core.constants import STATE_REGISTRY_FILE_NAME, ExitCode, RollbackPolicy
 from ..core.state_registry import load_state_registry
-from ..utils.func_utils import branch, choose, when_none, when_not_none
+from ..utils.func_utils import branch, choose, star_filter, when_none, when_not_none
 from ..models import (
     NextActionType,
     DeployOptions,
@@ -182,8 +183,11 @@ def execute_render_step(
     workspace_config: WorkspaceConfig,
     target_pkgs: Sequence[str],
     hook_flags: HookExecFlags,
-) -> CompletedStep:
-    """Executes Step 1: Compiles declarative source templates into the render/ sandbox."""
+) -> Tuple[CompletedStep, FrozenSet[str]]:
+    """Executes Step 1: Compiles declarative source templates into the render/ sandbox.
+
+    Returns `(CompletedStep, skipped_pkgs)` where `skipped_pkgs` holds packages skipped due to unmet requirements.
+    """
     failed_step = "Step 1 (Template Rendering)"
     try:
         logger.info("   [1/5] Compiling source templates to sandbox render/ ...")
@@ -194,7 +198,13 @@ def execute_render_step(
         )
         if render_res.status == "FAILED":
             raise mark_logged(RuntimeError(render_res.error_message or f"{failed_step} failed."))
-        return CompletedStep(1, "template_rendering")
+        skipped_pkgs: FrozenSet[str] = frozenset(
+            map(
+                lambda r_res: r_res.package,
+                filter(lambda r_res: r_res.status == "SKIPPED", render_res.packages),
+            )
+        )
+        return CompletedStep(1, "template_rendering"), skipped_pkgs
     except Exception as e:
         if is_logged(e):
             logger.error(f"❌ [CRITICAL] {failed_step} failed.")
@@ -235,6 +245,7 @@ def prepare_staging_step(
     target_pkgs: Sequence[str],
     force: bool = False,
     no_deps: bool = False,
+    flags: Optional[HookExecFlags] = None,
 ) -> Optional[StagePlan]:
     """Executes Step 3a: Read-only pre-flight validation and delta resolution for sandbox staging.
 
@@ -245,7 +256,7 @@ def prepare_staging_step(
         stage_plan = prepare_stage_packages(
             workspace_config,
             target_pkgs=list(target_pkgs),
-            options=StageOptions(force=force, no_deps=no_deps),
+            options=StageOptions(force=force, no_deps=no_deps, flags=flags),
         )
     except Exception as e:
         if is_logged(e):
@@ -329,14 +340,7 @@ def prepare_physical_install_step(
     or state.toml occurs, then rebases the resulting InstallPlan to canonical install/.
     """
     failed_step = "Step 4 (Deployment Pre-flight)"
-    patched_ws = replace(
-        workspace_config,
-        workspace=replace(
-            workspace_config.workspace,
-            install_directory=workspace_config.render_path,
-        ),
-        install_path_mask=workspace_config.install_path,
-    )
+    patched_ws = workspace_config.with_install_sandbox(workspace_config.render_path)
     try:
         raw_plan = prepare_install(
             patched_ws,
@@ -449,21 +453,29 @@ def execute_sequential_compile_and_apply(
     hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
 
     # 1. Render raw templates to sandbox
-    completed_steps.append(
-        execute_render_step(workspace_config, target_pkgs, hook_flags)
-    )
+    render_step, skipped_pkgs = execute_render_step(workspace_config, target_pkgs, hook_flags)
+    completed_steps.append(render_step)
+
+    active_target_pkgs: List[str] = list(filter(lambda p: p not in skipped_pkgs, target_pkgs))
+    if not active_target_pkgs:
+        logger.info("✨ All targeted packages were skipped due to unmet host requirements. Skipping physical deployment.")
+        return [], completed_steps
 
     # 2. Commit sandbox changes
     completed_steps.append(
-        execute_render_commit_step(workspace_config, target_pkgs)
+        execute_render_commit_step(workspace_config, active_target_pkgs)
     )
 
     # Sentinel Drift Auditing (after render so convergent host changes can be auto-resolved against render/)
-    check_and_prevent_system_drifts(workspace_config, target_pkgs, force=opts.force)
+    check_and_prevent_system_drifts(workspace_config, active_target_pkgs, force=opts.force)
 
     # 3a. Sandbox staging pre-flight validation and delta resolution (Read-Only)
     stage_plan = prepare_staging_step(
-        workspace_config, target_pkgs, force=opts.force, no_deps=opts.no_deps
+        workspace_config,
+        active_target_pkgs,
+        force=opts.force,
+        no_deps=opts.no_deps,
+        flags=hook_flags,
     )
     if stage_plan is None:
         logger.info("✨ No active packages are enabled for staging/deployment. Skipping physical deployment.")
@@ -472,7 +484,7 @@ def execute_sequential_compile_and_apply(
     # Resolve packages requiring physical deployment (staging modifications or 'staged' registry status)
     pkgs_to_install = resolve_packages_to_install(
         stage_plan=stage_plan,
-        target_pkgs=target_pkgs,
+        target_pkgs=active_target_pkgs,
         reinstall=opts.reinstall,
     )
 
@@ -510,7 +522,7 @@ def execute_sequential_compile_and_apply(
     _, stage_step = execute_staging_step(
         workspace_config,
         stage_plan=stage_plan,
-        target_pkgs=target_pkgs,
+        target_pkgs=active_target_pkgs,
     )
     completed_steps.append(stage_step)
 
@@ -523,7 +535,7 @@ def execute_sequential_compile_and_apply(
         workspace_config,
         install_plan=install_plan,
         pkgs_to_install=pkgs_to_install,
-        target_pkgs=target_pkgs,
+        target_pkgs=active_target_pkgs,
     )
     completed_steps.append(install_step)
 
@@ -690,7 +702,7 @@ def run_primitive_deploy_pipeline(
 
     Args:
         workspace_config: The workspace configuration instance.
-        packages_to_deploy: Specific package name(s) to deploy, or None for all active packages.
+        packages_to_deploy: Specific package name(s) to deploy, or empty sequence for all active packages.
         options: Optional DeployOptions controlling force, adhoc, gc, reinstall, no_deps, rollback, and hook flags.
 
     Returns:
@@ -749,7 +761,7 @@ def run_primitive_deploy_pipeline(
         return DeployResult(
             command="deploy",
             status="ABORTED_DRIFT" if is_drift else "FAILED",
-            is_global_deploy=(packages_to_deploy is None),
+            is_global_deploy=(not packages_to_deploy),
             target_packages=list(packages_to_deploy or ()),
             failure=fail
         )

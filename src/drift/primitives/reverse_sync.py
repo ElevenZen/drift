@@ -12,8 +12,6 @@ and records drifted and synced path manifests.
 
 Layer 1: Path Inspection & File Gathering
     - is_under_any_fcd(rel, fully_controlled_dirs)
-    - _check_has_synced_ancestor(rel, synced_ancestors)
-    - _collect_leaf_paths(root)
     - record_sync_result(drifted_str, synced_str, drifted_files, synced_files)
     - _record_actions_in_results(actions, install_pkg_dir, drifted_files, synced_files)
     - _gather_single_tracked_candidate(rel, target_dir_path, ignore_handler)
@@ -80,19 +78,6 @@ def is_under_any_fcd(rel: Path, fully_controlled_dirs: Sequence[Path]) -> bool:
     decoded_rel = decode_dot_prefix(rel)
     decoded_fcds = [decode_dot_prefix(f) for f in fully_controlled_dirs]
     return any(is_relative_to(decoded_rel, fcd) for fcd in decoded_fcds)
-
-
-def _check_has_synced_ancestor(rel: Path, synced_ancestors: Set[Path]) -> bool:
-    """Read-only check returning True if any parent directory of rel has already been synced."""
-    return any(parent in synced_ancestors for parent in rel.parents if parent != Path("."))
-
-
-def _collect_leaf_paths(root: Path) -> List[Path]:
-    """Returns all leaf files and symlinks under root, or [root] if root is not a directory or empty."""
-    if not root.is_dir() or root.is_symlink():
-        return [root]
-    leaves = [p for p in root.rglob("*") if not p.is_dir() or p.is_symlink()]
-    return sorted(leaves) if leaves else [root]
 
 
 def record_sync_result(
@@ -285,25 +270,32 @@ def plan_package_reverse_sync(
         logger.warning(f"Skipping package '{pkg}' during reverse sync: {e}")
         return PackageReverseSyncPlan(
             package=pkg,
+            drift_root=workspace_config.drift_root,
             target_directory="",
             status="FAILED",
             error=str(e),
         )
 
-    target_dir_path = metadata.get_target_directory(workspace_config)
+    target_dir_path = metadata.get_target_directory()
     if not metadata.package.enable_install:
         logger.info(f"Reverse sync is disabled for package '{pkg}' (enable_install = false). Skipping.")
         return PackageReverseSyncPlan(
             package=pkg,
+            drift_root=workspace_config.drift_root,
             target_directory=target_dir_path.as_posix(),
             status="SKIPPED",
         )
 
-    assert target_dir_path.is_absolute(), f"Target directory '{target_dir_path}' for package '{pkg}' must be an absolute path."
+    from ..utils.path_utils import check_is_absolute_path
+
+    assert check_is_absolute_path(target_dir_path), (
+        f"Target directory '{target_dir_path.as_posix()}' for package '{pkg}' must be an absolute path."
+    )
     if not target_dir_path.exists():
         logger.warning(f"Target directory '{target_dir_path}' for package '{pkg}' does not exist. Skipping reverse sync.")
         return PackageReverseSyncPlan(
             package=pkg,
+            drift_root=workspace_config.drift_root,
             target_directory=target_dir_path.as_posix(),
             status="SKIPPED",
         )
@@ -353,6 +345,7 @@ def plan_package_reverse_sync(
 
     return PackageReverseSyncPlan(
         package=pkg,
+        drift_root=workspace_config.drift_root,
         target_directory=target_dir_path.as_posix(),
         actions=actions,
         status="PENDING",
@@ -420,7 +413,7 @@ def prepare_reverse_sync(
     package_names: Sequence[str] = (),
     missing_ok: bool = False,
 ) -> ReverseSyncPlan:
-    """Discovers and compiles reverse-sync plans for all targeted packages without executing changes."""
+    """Discovers and compiles reverse-sync plans for specific packages (or all installed packages when package_names is empty) without executing changes."""
     install_base = workspace_config.install_path
     if not install_base.exists():
         logger.warning(f"Install state database directory '{install_base}' does not exist.")
@@ -459,7 +452,7 @@ def run_primitive_1_reverse_sync(
     package_names: Sequence[str] = (),
     missing_ok: bool = False,
 ) -> ReverseSyncResult:
-    """Unconditionally pulls configuration state from host system back to the install/ repository (Primitive 1)."""
+    """Unconditionally pulls configuration state from host system back to install/ for specific packages, or all installed packages when package_names is empty (Primitive 1)."""
     install_base = workspace_config.install_path
     if not install_base.exists():
         logger.warning(f"Install state database directory '{install_base}' does not exist. Skipping reverse sync.")

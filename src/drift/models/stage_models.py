@@ -17,11 +17,13 @@ from ..core.file_action import (
     rebase_file_action,
 )
 from ..core.mixins import AlwaysTruthy
-from ..core.serialization import SerializableModel
+from ..core.serialization import SerializableModel, assert_valid_drift_root
 
 if TYPE_CHECKING:
     from ..config.package_config import PackageConfig
+    from ..config.workspace_config import SettingsConfig
     from ..core.state_registry import StateRegistry
+    from ..hooks.lifecycle_hooks import HookExecFlags
 
 
 @dataclass
@@ -30,13 +32,31 @@ class StageOptions(AlwaysTruthy):
     force: bool = False
     no_deps: bool = False
     dry_run: bool = False
+    flags: Optional[HookExecFlags] = None
+
+    def get_hook_flags(self, settings: Optional[SettingsConfig] = None) -> HookExecFlags:
+        """Derives HookExecFlags, propagating dry_run=True without clobbering explicit flags when False."""
+        from ..hooks.lifecycle_hooks import resolve_options_hook_flags
+        return resolve_options_hook_flags(
+            self.flags,
+            settings=settings,
+            dry_run=self.dry_run,
+        )
 
 
 @dataclass
 class PackageStagePlan(SerializableModel):
     """Structured staging plan detailing operations to sync render/ to install/ for a package."""
-    package: str = ""
+    package: str
+    drift_root: Path = field(repr=False, metadata={"serialize": False})
     actions: List[FileAction] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates PackageStagePlan invariants: `drift_root` must be a strictly absolute `Path`."""
+        assert_valid_drift_root(self.drift_root, "PackageStagePlan")
 
     @property
     def created(self) -> List[FileAction]:
@@ -90,7 +110,7 @@ class PackageStagePlan(SerializableModel):
             lines.append("  Stage Actions: (None)")
         else:
             lines.append("  Stage Actions:")
-            lines.extend(format_action_line(action) for action in display_actions)
+            lines.extend(format_action_line(action, drift_root=self.drift_root) for action in display_actions)
         lines.append(f" Summary: {format_action_summary(self.actions)}")
         return "\n".join(lines)
 

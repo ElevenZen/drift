@@ -39,7 +39,7 @@ def run_primitive_2_render_packages(
     target_pkgs: Sequence[str] = (),
     options: Optional[RenderOptions] = None,
 ) -> RenderResult:
-    """Renders specific packages (if provided) or all enabled packages in the workspace."""
+    """Renders specific packages (when target_pkgs is non-empty) or all enabled packages when target_pkgs is empty."""
     opts = RenderOptions.resolve(options)
 
     results: List[PackageRenderResult] = []
@@ -76,6 +76,7 @@ def run_primitive_2_render_packages(
             errors.append((package_name, err_msg, e))
             results.append(PackageRenderResult(
                 package=package_name,
+                drift_root=workspace_config.drift_root,
                 status="FAILED",
                 error=err_msg,
             ))
@@ -101,11 +102,12 @@ def run_primitive_3_commit_render_repo(
     workspace_config: WorkspaceConfig,
     commit_message: str,
     target_pkgs: Sequence[str] = ()
-) -> None:
+) -> bool:
     """Stages and commits changes inside the render sandbox Git repository (Primitive 3).
 
-    If target_pkgs is specified, only those packages' subdirectories are staged and committed.
-    If there are no changes to commit, it returns gracefully without raising an error.
+    If target_pkgs is non-empty, only those packages' subdirectories are staged and committed;
+    an empty sequence stages and commits all changes across render/.
+    If there are no changes to commit, it returns False gracefully without raising an error.
     """
     from ..utils.git_utils import commit_repo_changes
 
@@ -122,3 +124,4 @@ def run_primitive_3_commit_render_repo(
         logger.info(f"✨ Committed render repo changes with message: '{commit_message}'")
     else:
         logger.info("Nothing to commit, render repository is clean.")
+    return committed

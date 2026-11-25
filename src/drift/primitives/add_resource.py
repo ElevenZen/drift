@@ -5,16 +5,16 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Pipeline Architecture:
-    1. Pre-flight Preparation & Planning (Read-Only except pre_source hook):
+    1. Pre-flight Preparation & Planning (Read-Only except prepare_source hook):
         prepare_add_resources(workspace_config, package_name, import_paths, dry_run=False, flags=None) [Layer 4]
             - Package Source Validation (assert_package_source_exists [Layer 1])
-            - Pre-Source Lifecycle Hook (trigger_pre_source_hook)
+            - Prepare-Source Lifecycle Hook (PackageHooks.trigger_prepare_source)
             - Package Import Context Resolution (resolve_package_import_context [Layer 1])
             - Ignore Rules Resolution (DriftIgnore.load_from_dir)
             - Worklist Resolution (generate_import_worklist [Layer 2])
             - Global Conflict Assertion (assert_no_import_conflicts [Layer 2])
             - Plan Compilation (plan_add_resources [Layer 3])
-            -> Returns AddResourcePlan(package, src_dir_to_render, target_base, actions, dry_run)
+            -> Returns AddResourcePlan(package, drift_root, src_dir_to_render, target_base, actions, dry_run)
 
     2. Resource Import Execution (State-Mutating / Simulated):
         execute_add_resources(workspace_config, plan: AddResourcePlan) [Layer 4]
@@ -48,6 +48,7 @@ Layers (ordered bottom-up by dependency):
 ===============================================================================
 """
 
+from itertools import chain, starmap
 import logging
 from pathlib import Path
 from typing import List, Optional, Tuple, Sequence
@@ -66,15 +67,17 @@ from ..models import (
     AddResourceResult,
     AddResourcePlan,
 )
+from ..utils.func_utils import branch, choose, when_not_none
 from ..utils.path_utils import (
     decode_dot_prefix,
     is_relative_to,
-    to_relative_path,
+    to_relative_posix,
 )
 from ..core.ignore import DriftIgnore, IgnoreHandler
 from ..core.constants import DirMode
 from ..core.folder_diff import list_folder_paths
-from ..hooks.lifecycle_hooks import HookExecFlags, trigger_pre_source_hook
+from ..hooks.lifecycle_hooks import HookExecFlags
+from ..config.package_loader import check_has_source_package_config
 
 logger = logging.getLogger(__name__)
 
@@ -87,30 +90,44 @@ def assert_package_source_exists(workspace_config: WorkspaceConfig, package_name
     """Validates that the source directory for a package exists, raising FileNotFoundError otherwise."""
     src_pkg_dir = workspace_config.source_path / package_name
     if not src_pkg_dir.exists():
-        raise FileNotFoundError(f"Package '{package_name}' source directory not found: {src_pkg_dir}")
+        raise FileNotFoundError(f"Package '{package_name}' source directory not found: {src_pkg_dir.as_posix()}")
     return src_pkg_dir
 
 
 def resolve_package_import_context(
     workspace_config: WorkspaceConfig,
     src_pkg_dir: Path,
+    flags: Optional[HookExecFlags] = None,
+    dry_run: bool = False,
 ) -> Tuple[Path, Path, RenderEngineRegistry]:
     """Resolves source directory to render, host target directory, and effective render engines for a package."""
-    try:
+    resolved_flags = HookExecFlags.resolve(
+        flags,
+        settings=workspace_config.settings,
+        override=branch(dry_run, lambda: HookExecFlags(dry_run=True), lambda: None),
+    )
+    pkg_config: Optional[PackageConfig] = None
+    src_dir_to_render = src_pkg_dir
+    target_base = workspace_config.default_target_path
+    render_engines = workspace_config.render_engine_configs
+
+    if check_has_source_package_config(workspace_config, src_pkg_dir):
         pkg_config = PackageConfig.from_source_dir(
             package_dir=src_pkg_dir,
-            workspace_config=workspace_config
+            workspace_config=workspace_config,
+            dry_run=resolved_flags.dry_run,
         )
-        src_dir_to_render = pkg_config.get_source_directory_to_render(src_pkg_dir)
-        target_base = pkg_config.get_target_directory(workspace_config)
-        render_engines = pkg_config.package_render_engines(workspace_config)
-    except Exception as e:
-        logger.warning(f"Failed to load package configuration in {src_pkg_dir}: {e}. Using defaults.")
-        src_dir_to_render = src_pkg_dir
-        target_base = workspace_config.default_target_path
-        render_engines = workspace_config.render_engine_configs
+        src_dir_to_render = pkg_config.get_source_directory_to_render()
+        target_base = pkg_config.get_target_directory()
+        render_engines = pkg_config.get_render_engines()
 
-    return src_dir_to_render.resolve(), target_base.resolve(), render_engines
+    if pkg_config is not None:
+        pkg_config.hooks.trigger_prepare_source(
+            render_cache=workspace_config.render_cache,
+            flags=resolved_flags,
+        )
+
+    return src_dir_to_render, target_base.resolve(), render_engines
 
 
 # =============================================================================
@@ -136,10 +153,12 @@ def resolve_single_import_worklist(
     """Resolves a single import path (file or folder) into concrete (system_abs, rel_target) pairs."""
     abs_import = import_path.resolve()
     if not abs_import.exists():
-        raise FileNotFoundError(f"Import path does not exist: {import_path}")
+        raise FileNotFoundError(f"Import path does not exist: {import_path.as_posix()}")
 
     if not is_relative_to(abs_import, target_base):
-        raise ValueError(f"Import path '{abs_import}' is not inside package target directory '{target_base}'")
+        raise ValueError(
+            f"Import path '{abs_import.as_posix()}' is not inside package target directory '{target_base.as_posix()}'"
+        )
 
     rel_root_target = abs_import.relative_to(target_base)
     repo_prefix = decode_dot_prefix(rel_root_target)
@@ -153,13 +172,13 @@ def resolve_single_import_worklist(
         dir_mode=DirMode.NO_DIR,
     )
 
-    return [
-        (
-            abs_import / rel_path,
-            rel_root_target / rel_path if rel_path != Path("") else rel_root_target,
-        )
-        for rel_path in file_paths
-    ]
+    return list(map(
+            lambda rel_path: (
+                abs_import / rel_path,
+                rel_root_target / rel_path,
+            ),
+            file_paths,
+        ))
 
 
 def generate_import_worklist(
@@ -168,11 +187,10 @@ def generate_import_worklist(
     ignore_handler: IgnoreHandler,
 ) -> List[Tuple[Path, Path]]:
     """Generates a combined list of (absolute_source_path, target_relative_path) across all import paths."""
-    return [
-        item
-        for path in import_paths
-        for item in resolve_single_import_worklist(target_base, path, ignore_handler)
-    ]
+    return list(chain.from_iterable(
+            map(lambda path: resolve_single_import_worklist(target_base, path, ignore_handler),
+                import_paths)
+        ))
 
 
 def check_import_conflict(
@@ -186,7 +204,7 @@ def check_import_conflict(
     returns Tuple[absolute_source_path, conflicting_template_path] if conflict exists, else None.
     """
     match = render_engines.find_conflict_in_source_dir(src_dir_to_render, rel_target)
-    return (src_on_system, match.path) if match else None
+    return when_not_none(match, lambda m: (src_on_system, m.path))
 
 
 def assert_no_import_conflicts(
@@ -196,19 +214,19 @@ def assert_no_import_conflicts(
     worklist: Sequence[Tuple[Path, Path]],
 ) -> None:
     """Validates that no imported resource conflicts with an existing template or blocking file."""
-    conflicts = list(
-        filter(
-            None,
-            (
-                check_import_conflict(render_engines, src_dir_to_render, src, rel_tgt)
-                for src, rel_tgt in worklist
-            ),
-        )
-    )
+    conflicts: List[Tuple[Path, Path]] = list(filter(None, starmap(
+                lambda src, rel_tgt: check_import_conflict(render_engines, src_dir_to_render, src, rel_tgt),
+                worklist,
+            )))
     if conflicts:
-        src_on_system, conflict_path = conflicts[0]
-        rel_conflict = to_relative_path(conflict_path, drift_root)
-        raise RuntimeError(f"Conflict detected: '{src_on_system}' would overwrite existing source '{rel_conflict}'")
+        conflict_msgs: Tuple[str, ...] = tuple(starmap(
+                lambda src_on_system, conflict_path: (
+                    f"Conflict detected: '{src_on_system.as_posix()}' would overwrite existing source "
+                    f"'{to_relative_posix(conflict_path, drift_root)}'"
+                ),
+                conflicts,
+            ))
+        raise RuntimeError("\n".join(conflict_msgs))
 
 
 # =============================================================================
@@ -233,18 +251,22 @@ def plan_resource_import(
 
 def plan_add_resources(
     package_name: str,
+    drift_root: Path,
     src_dir_to_render: Path,
     target_base: Path,
     worklist: Sequence[Tuple[Path, Path]],
     dry_run: bool = False,
 ) -> AddResourcePlan:
     """Compiles the declarative import plan containing all planned resource import actions."""
-    planned_actions: List[FileAction] = [
-        plan_resource_import(src_dir_to_render, src, rel_tgt)
-        for src, rel_tgt in worklist
-    ]
+    planned_actions: List[FileAction] = list(
+        starmap(
+            lambda src, rel_tgt: plan_resource_import(src_dir_to_render, src, rel_tgt),
+            worklist,
+        )
+    )
     return AddResourcePlan(
         package=package_name,
+        drift_root=drift_root,
         src_dir_to_render=src_dir_to_render,
         target_base=target_base,
         actions=planned_actions,
@@ -267,20 +289,17 @@ def prepare_add_resources(
     Pre-flight preparation and planning sub-stage for resource imports (Read-Only).
 
     1. Validates that the package source directory exists.
-    2. Triggers pre_source lifecycle hook.
+    2. Triggers prepare_source lifecycle hook.
     3. Resolves source render directory, target directory, render engines, and ignore rules.
     4. Compiles the global worklist of files to import.
     5. Asserts that no imported file conflicts with existing templates or blocking paths.
     6. Returns an AddResourcePlan.
     """
+    effective_dry_run = dry_run or bool(when_not_none(flags, lambda f: f.dry_run))
     src_pkg_dir = assert_package_source_exists(workspace_config, package_name)
 
-    trigger_pre_source_hook(
-        workspace_config, package_name, flags=flags
-    )
-
     src_dir_to_render, target_base, render_engines = resolve_package_import_context(
-        workspace_config, src_pkg_dir
+        workspace_config, src_pkg_dir, flags=flags, dry_run=effective_dry_run
     )
     ignore_handler = DriftIgnore.load_from_dir(src_pkg_dir, is_source=True)
 
@@ -295,10 +314,11 @@ def prepare_add_resources(
 
     return plan_add_resources(
         package_name=package_name,
+        drift_root=workspace_config.drift_root,
         src_dir_to_render=src_dir_to_render,
         target_base=target_base,
         worklist=worklist,
-        dry_run=dry_run,
+        dry_run=effective_dry_run,
     )
 
 
@@ -323,12 +343,19 @@ def execute_add_resources(
             plan=plan,
         )
 
-    imported_files = [action.src_path.as_posix() for action in plan.actions if action.src_path]
+    imported_files: List[str] = list(map(
+            lambda action: action.src_path.as_posix(),  # type: ignore[union-attr]
+            filter(lambda action: action.src_path is not None, plan.actions),
+        ))
 
     if plan.dry_run:
-        for action in plan.actions:
-            rel_dest = to_relative_path(action.dst_path, workspace_config.drift_root) if action.dst_path else None
-            logger.info(f"🔍 [DRY RUN] Would import '{action.src_path}' to '{rel_dest}'")
+        tuple(map(
+                lambda action: logger.info(
+                    f"🔍 [DRY RUN] Would import '{when_not_none(action.src_path, lambda p: p.as_posix())}' "
+                    f"to '{when_not_none(action.dst_path, lambda p: to_relative_posix(p, workspace_config.drift_root))}'"
+                ),
+                plan.actions,
+            ))
         return AddResourceResult(
             command="add",
             status="SUCCESS",
@@ -338,10 +365,12 @@ def execute_add_resources(
             plan=plan,
         )
 
-    for action in plan.actions:
-        rel_dest = to_relative_path(action.dst_path, workspace_config.drift_root) if action.dst_path else None
-        logger.info(f"📥 Importing: {action.src_path}")
+    def _log_live_import(action: FileAction) -> None:
+        rel_dest = when_not_none(action.dst_path, lambda p: to_relative_posix(p, workspace_config.drift_root))
+        logger.info(f"📥 Importing: {when_not_none(action.src_path, lambda p: p.as_posix())}")
         logger.debug(f"   -> {rel_dest}")
+
+    tuple(map(_log_live_import, plan.actions))
 
     context = FileActionExecutionContext(
         sudo=False,

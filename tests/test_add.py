@@ -48,14 +48,14 @@ class TestAddResource(unittest.TestCase):
                 default_target_directory=self.system_target_dir,
             ),
             packages_enable={},
-            render_engine_configs=RenderEngineRegistry({
-                "envsubst": RenderEngineConfig(
+            render_engine_configs=RenderEngineRegistry([
+                RenderEngineConfig(
                     name="envsubst",
                     input_file=config_dir / "env.sh",
                     suffix="envst",
-                    render_command=["bash", "-c", "source %i && envsubst < %s"]
+                    render_command=("bash", "-c", "source %i && envsubst < %s"),
                 )
-            })
+            ])
         )
 
     def tearDown(self):
@@ -131,6 +131,26 @@ class TestAddResource(unittest.TestCase):
             run_primitive_11_add_resources(self.workspace_config, pkg, [target_file])
         self.assertIn("Conflict detected", str(ctx.exception))
         self.assertIn("dot-bashrc.envst", str(ctx.exception))
+
+    def test_add_multiple_conflicts_collected_in_single_error(self):
+        """Verifies that importing multiple conflicting files reports every conflict in a single RuntimeError."""
+        pkg = "pkg_multi_conflict"
+        pkg_src_dir = self.source_dir / pkg
+        pkg_src_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_src_dir / PACKAGE_CONFIG_FILE_NAME).write_text(f'[package]\nname="{pkg}"\n', encoding="utf-8")
+        (pkg_src_dir / "dot-bashrc.envst").write_text("template bashrc", encoding="utf-8")
+        (pkg_src_dir / "dot-zshrc").mkdir(parents=True, exist_ok=True)
+
+        t1 = self.system_target_dir / ".bashrc"
+        t2 = self.system_target_dir / ".zshrc"
+        t1.write_text("system bashrc", encoding="utf-8")
+        t2.write_text("system zshrc", encoding="utf-8")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            run_primitive_11_add_resources(self.workspace_config, pkg, [t1, t2])
+        err_msg = str(ctx.exception)
+        self.assertIn("dot-bashrc.envst", err_msg)
+        self.assertIn("dot-zshrc", err_msg)
 
     def test_add_outside_target_dir(self):
         """Verifies that add fails for paths outside the target directory."""
@@ -230,8 +250,8 @@ class TestAddResource(unittest.TestCase):
         self.assertIn("Conflict detected", str(ctx.exception))
         self.assertIn("dot-bashrc", str(ctx.exception))
 
-    def test_add_triggers_pre_source_hook_static(self):
-        """Verifies that a static pre_source hook is triggered in src/pkg before importing resources."""
+    def test_add_triggers_prepare_source_hook_static(self):
+        """Verifies that a static prepare_source hook is triggered in src/pkg before importing resources."""
         pkg = "pkg_add_static_hook"
         pkg_src_dir = self.source_dir / pkg
         pkg_src_dir.mkdir(parents=True, exist_ok=True)
@@ -246,7 +266,7 @@ class TestAddResource(unittest.TestCase):
         hook_script.chmod(0o755)
 
         (pkg_src_dir / PACKAGE_CONFIG_FILE_NAME).write_text(
-            f'[package]\nname="{pkg}"\n\n[hooks]\npre_source="drift_hooks/pre_add.sh"\n'
+            f'[package]\nname="{pkg}"\n\n[hooks]\nprepare_source="drift_hooks/pre_add.sh"\n'
         )
 
         target_file = self.system_target_dir / "imported_file.txt"
@@ -264,8 +284,8 @@ class TestAddResource(unittest.TestCase):
         self.assertTrue(rendered_hook.is_file())
         self.assertIn("STATIC_HOOK_RAN", rendered_hook.read_text(encoding="utf-8"))
 
-    def test_add_triggers_pre_source_hook_templated(self):
-        """Verifies that a templated pre_source hook is rendered and triggered in src/pkg before importing resources."""
+    def test_add_triggers_prepare_source_hook_templated(self):
+        """Verifies that a templated prepare_source hook is rendered and triggered in src/pkg before importing resources."""
         if not shutil.which("envsubst"):
             self.skipTest("envsubst command is not available on this system")
 
@@ -284,7 +304,7 @@ class TestAddResource(unittest.TestCase):
         hook_script.chmod(0o755)
 
         (pkg_src_dir / PACKAGE_CONFIG_FILE_NAME).write_text(
-            f'[package]\nname="{pkg}"\n\n[hooks]\npre_source="drift_hooks/pre_add.sh"\n',
+            f'[package]\nname="{pkg}"\n\n[hooks]\nprepare_source="drift_hooks/pre_add.sh"\n',
             encoding="utf-8"
         )
 
@@ -303,8 +323,8 @@ class TestAddResource(unittest.TestCase):
         self.assertTrue(rendered_hook.is_file())
         self.assertIn(f"ADD_HOOK_RAN_{pkg}", rendered_hook.read_text(encoding="utf-8"))
 
-    def test_add_pre_source_hook_failure_aborts_add(self):
-        """Verifies that an error in pre_source hook is not suppressed and aborts add."""
+    def test_add_prepare_source_hook_failure_aborts_add(self):
+        """Verifies that an error in prepare_source hook is not suppressed and aborts add."""
         pkg = "pkg_add_failing_hook"
         pkg_src_dir = self.source_dir / pkg
         pkg_src_dir.mkdir(parents=True, exist_ok=True)
@@ -320,7 +340,7 @@ class TestAddResource(unittest.TestCase):
         hook_script.chmod(0o755)
 
         (pkg_src_dir / PACKAGE_CONFIG_FILE_NAME).write_text(
-            f'[package]\nname="{pkg}"\n\n[hooks]\npre_source="drift_hooks/failing.sh"\n'
+            f'[package]\nname="{pkg}"\n\n[hooks]\nprepare_source="drift_hooks/failing.sh"\n'
         )
 
         target_file = self.system_target_dir / "imported_file.txt"
@@ -540,6 +560,55 @@ render_command = "bash -c 'cat %i %s'"
         self.assertIn("CREATE_COPY", output)
         self.assertIn("dot-gitconfig", output)
         self.assertFalse((pkg_src_dir / "dot-gitconfig").exists())
+
+    def test_add_dry_run_templated_config_and_prepare_source_hook_zero_render_side_effects(self):
+        """Verifies dry-run import with templated drift_package.envst.toml and prepare_source hook leaves render/ clean."""
+        from drift.hooks.lifecycle_hooks import HookExecFlags
+
+        pkg = "pkg_templated_add"
+        pkg_src_dir = self.source_dir / pkg
+        (pkg_src_dir / "drift_hooks").mkdir(parents=True, exist_ok=True)
+        marker_in_src = pkg_src_dir / "prepare_source_ran.txt"
+
+        (pkg_src_dir / "drift_hooks" / "prepare_source.py").write_text(
+            f"import pathlib\npathlib.Path({marker_in_src.as_posix()!r}).write_text('ran', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (pkg_src_dir / "drift_package.envst.toml").write_text(
+            f'[package]\nname = "{pkg}"\nsource_directory = "payload"\n\n'
+            f'[hooks]\nprepare_source = "drift_hooks/prepare_source.py"\n',
+            encoding="utf-8",
+        )
+        (pkg_src_dir / "payload").mkdir(parents=True, exist_ok=True)
+
+        target_file = self.system_target_dir / ".zshrc"
+        target_file.write_text("export EDITOR=vim\n", encoding="utf-8")
+
+        # 1. Dry-run pass: resolves templated config + DRY_RUN_ENABLED prepare_source hook in ephemeral sandbox,
+        #    leaving BOTH render/<pkg> and src/<pkg>/payload completely untouched
+        dry_res = run_primitive_11_add_resources(
+            self.workspace_config,
+            pkg,
+            [target_file],
+            flags=HookExecFlags(dry_run=True, streaming=False),
+        )
+        self.assertEqual(dry_res.status, "SUCCESS")
+        self.assertTrue(dry_res.dry_run)
+        self.assertFalse((self.render_dir / pkg).exists())
+        self.assertTrue(marker_in_src.is_file())
+        self.assertFalse((pkg_src_dir / "payload" / "dot-zshrc").exists())
+        marker_in_src.unlink()
+
+        # 2. Live pass: executes prepare_source hook and imports dot-zshrc into configured source_directory
+        live_res = run_primitive_11_add_resources(
+            self.workspace_config,
+            pkg,
+            [target_file],
+            flags=HookExecFlags(dry_run=False, streaming=False),
+        )
+        self.assertEqual(live_res.status, "SUCCESS")
+        self.assertTrue(marker_in_src.is_file())
+        self.assertTrue((pkg_src_dir / "payload" / "dot-zshrc").is_file())
 
 
 if __name__ == "__main__":

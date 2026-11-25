@@ -24,8 +24,9 @@ Repair Pipeline Flow:
             ├── repair_engine_inputs(drift_root, workspace_config, dry_run)
             └── repair_package_metadata_structure(drift_root, workspace_config, dry_run)
 
-Result Formatting:
-    build_repair_result(report, actions, dry_run) [Layer 3: Pipeline Orchestration]
+Result Formatting & CLI Primitive Entry Point:
+    build_repair_result(report, actions, dry_run, drift_root) [Layer 3: Pipeline Orchestration]
+    run_primitive_14_repair_workspace(drift_root, dry_run) [Layer 3: Pipeline Orchestration]
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -44,14 +45,17 @@ Layers (ordered bottom-up by dependency):
     Layer 3: Pipeline Orchestration & Reporting
         repair_drift_workspace
         build_repair_result
+        run_primitive_14_repair_workspace
 ===============================================================================
 """
 
 import logging
 from pathlib import Path
-from typing import List, Iterable, Tuple
+from typing import List, Iterable, Optional, Tuple
 
 from ..core.exceptions import ConfigError
+from ..models import RepairResult
+from ..utils.func_utils import branch
 from ..core.constants import (
     add_envst_path,
     add_envst_filename,
@@ -76,6 +80,7 @@ from ..core.constants import (
 from .workspace_check import (
     ComponentStatus,
     WorkspaceHealthReport,
+    check_existing_workspace_status,
     check_root_gitignore,
     check_render_repo,
     check_install_repo,
@@ -592,7 +597,37 @@ def repair_drift_workspace(
 def build_repair_result(
     report: "WorkspaceHealthReport",
     actions: Iterable[str] = (),
-    dry_run: bool = False
-):
+    dry_run: bool = False,
+    drift_root: Optional[Path] = None,
+) -> RepairResult:
     """Converts a WorkspaceHealthReport and performed actions into a RepairResult object."""
-    return report.to_repair_result(actions=actions, dry_run=dry_run)
+    return report.to_repair_result(actions=actions, dry_run=dry_run, drift_root=drift_root)
+
+
+def run_primitive_14_repair_workspace(
+    drift_root: Path,
+    dry_run: bool = False,
+) -> RepairResult:
+    """Primitive 14 entry point: inspects workspace health, repairs broken components if needed, and returns RepairResult."""
+    resolved_root = Path(drift_root).resolve()
+    initial_report = check_existing_workspace_status(resolved_root, quiet=True)
+    if initial_report.is_healthy():
+        return build_repair_result(
+            initial_report,
+            actions=(),
+            dry_run=dry_run,
+            drift_root=resolved_root,
+        )
+
+    actions = repair_drift_workspace(resolved_root, dry_run=dry_run)
+    final_report = branch(
+        dry_run,
+        lambda: initial_report,
+        lambda: check_existing_workspace_status(resolved_root, quiet=True),
+    )
+    return build_repair_result(
+        final_report,
+        actions=actions,
+        dry_run=dry_run,
+        drift_root=resolved_root,
+    )

@@ -100,6 +100,44 @@ class TestNewPackage(unittest.TestCase):
             content = (pkg_dir / "drift_package.toml").read_text(encoding="utf-8")
             self.assertIn(f'# src/{pkg_name}/drift_package.toml', content)
 
+            # Should also detect drift_package.local.toml via _candidate_config_paths_for_target
+            local_only_pkg = "local_only_pkg"
+            local_only_dir = src_dir / local_only_pkg
+            local_only_dir.mkdir()
+            (local_only_dir / "drift_package.local.toml").touch()
+            with self.assertRaises(FileExistsError):
+                run_primitive_10_create_new_package(config, local_only_pkg)
+
+            # Reports ALL existing candidate paths (templated + local) and does not create dir on invalid install_method
+            from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
+            config.render_engine_configs = RenderEngineRegistry([
+                RenderEngineConfig(name="envst", suffix="envst", render_command=("internal",)),
+            ])
+
+            with self.assertRaises(ValueError):
+                run_primitive_10_create_new_package(config, "bad_method_pkg", install_method="invalid_mode")
+            self.assertFalse((src_dir / "bad_method_pkg").exists())
+
+            multi_dir = src_dir / "multi_cfg_pkg"
+            multi_dir.mkdir()
+            envst_base = multi_dir / "drift_package.envst.toml"
+            local_cfg = multi_dir / "drift_package.local.toml"
+            envst_base.write_text("[package]\n", encoding="utf-8")
+            local_cfg.write_text("[package]\n", encoding="utf-8")
+
+            with self.assertRaises(FileExistsError) as cm_multi:
+                run_primitive_10_create_new_package(config, "multi_cfg_pkg")
+            self.assertIn("Configuration files already exist:", str(cm_multi.exception))
+            self.assertIn(envst_base.as_posix(), str(cm_multi.exception))
+            self.assertIn(local_cfg.as_posix(), str(cm_multi.exception))
+
+            # --force writes drift_package.toml, removes colliding drift_package.envst.toml, and preserves drift_package.local.toml
+            res_force = run_primitive_10_create_new_package(config, "multi_cfg_pkg", force=True)
+            self.assertEqual(res_force.status, "SUCCESS")
+            self.assertTrue((multi_dir / "drift_package.toml").is_file())
+            self.assertFalse(envst_base.exists())
+            self.assertTrue(local_cfg.is_file())
+
     def test_run_primitive_10_create_new_package_custom_target(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             drift_root = Path(temp_dir).resolve()
@@ -226,6 +264,50 @@ class TestNewPackage(unittest.TestCase):
                 res_warm = run_primitive_2_render_packages(ws_config, ["envst_pkg"], RenderOptions())
                 self.assertEqual(res_warm.status, "SUCCESS")
                 self.assertEqual(res_warm.packages[0].status, "UP_TO_DATE")
+
+    def test_create_new_package_rejects_invalid_and_reserved_names_before_creating_dirs(self) -> None:
+        """Verifies drift new rejects reserved, hidden, path-traversal, and empty package names upfront across API and CLI."""
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.cli import main, run_argparse_cli
+        from drift.core.exceptions import ConfigError
+        from drift.primitives.workspace_init import init_drift_workspace
+
+        with tempfile.TemporaryDirectory() as td:
+            drift_root = Path(td).resolve()
+            ws_cfg = init_drift_workspace(drift_root)
+
+            invalid_names = (
+                "",
+                "   ",
+                " leading",
+                ".",
+                "..",
+                ".hidden_pkg",
+                ".drift",
+                "config",
+                "render",
+                "install",
+                "backup",
+                "drift_hooks",
+                "nested/pkg",
+                "nested\\pkg",
+                "../escape",
+            )
+            for bad_name in invalid_names:
+                with self.assertRaises(ConfigError, msg=f"Expected ConfigError for {bad_name!r}"):
+                    run_primitive_10_create_new_package(ws_cfg, bad_name, force=True)
+
+            # Verify zero stray directories were created inside or above src/
+            self.assertEqual(list(ws_cfg.source_path.iterdir()), [])
+            self.assertFalse((drift_root / "escape").exists())
+
+            # CLI backends exit with ExitCode.CONFIG_ERROR (2)
+            for runner in (main, run_argparse_cli):
+                with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                    with self.assertRaises(SystemExit) as cm:
+                        runner(["-C", drift_root.as_posix(), "new", "config"])
+                    self.assertEqual(cm.exception.code, 2)
 
 
 if __name__ == "__main__":

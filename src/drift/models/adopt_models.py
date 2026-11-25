@@ -17,7 +17,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple, TYPE_CHECKING
 from ..core.constants import DRIFT_KEEP_FILE_NAME
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel
-from ..utils.func_utils import choose, when_not_none
+from ..utils.func_utils import branch, choose, when_not_none
 
 if TYPE_CHECKING:
     from ..config.render_engine_config import RenderEngineRegistry, RenderSourceMatch
@@ -110,11 +110,6 @@ class DiffUnit(SerializableModel):
     @property
     def dst_len(self) -> int:
         return self.dst_end - self.dst_start
-
-    @property
-    def is_positive_length(self) -> bool:
-        """True when both source and destination spans have at least 1 line."""
-        return self.src_len >= 1 and self.dst_len >= 1
 
 
 @dataclass
@@ -254,12 +249,17 @@ class AdoptOptions(SerializableModel, AlwaysTruthy):
     flags: Optional[HookExecFlags] = None
 
     def get_hook_flags(self, settings: Optional[SettingsConfig] = None) -> HookExecFlags:
-        """Derives HookExecFlags, assigning dry_run from AdoptOptions unless with_render is True."""
-        from ..hooks.lifecycle_hooks import HookExecFlags
-        return HookExecFlags.resolve(
+        """Derives HookExecFlags, propagating dry_run unless with_render forces live rendering."""
+        from ..hooks.lifecycle_hooks import HookExecFlags, resolve_options_hook_flags
+        base_flags = resolve_options_hook_flags(
             self.flags,
             settings=settings,
-            override=HookExecFlags(dry_run=self.dry_run and not self.with_render),
+            dry_run=self.dry_run and not self.with_render,
+        )
+        return branch(
+            self.with_render,
+            lambda: HookExecFlags.resolve(base_flags, override=HookExecFlags(dry_run=False)),
+            lambda: base_flags,
         )
 
 
@@ -302,7 +302,7 @@ class PackageAdoptPlan(SerializableModel):
     render_engines: RenderEngineRegistry = field(default_factory=_default_render_engines)
     drifts: PackageDriftFiles = field(default_factory=PackageDriftFiles)
     mod_patches: Dict[str, AdoptPatch] = field(default_factory=dict)
-    pre_source_already_triggered: bool = False
+    prepare_source_already_triggered: bool = False
     error: Optional[str] = None
 
     @property
@@ -449,7 +449,13 @@ class PackageAdoptResult(SerializableModel):
     conflicted_files: List[str] = field(default_factory=list)
     status: AdoptStatus = AdoptStatus.SUCCESS
     error: Optional[str] = None
-    plan: PackageAdoptPlan = field(default_factory=PackageAdoptPlan, repr=False, compare=False)
+    dry_run: bool = field(default=False, repr=False, metadata={"serialize": False})
+    plan: PackageAdoptPlan = field(
+        default_factory=PackageAdoptPlan,
+        repr=False,
+        compare=False,
+        metadata={"serialize": False},
+    )
 
     def __post_init__(self) -> None:
         if not self.package and self.plan.package:
@@ -475,14 +481,9 @@ class PackageAdoptResult(SerializableModel):
     def has_unresolved_files(self) -> bool:
         return bool(self.skipped_files or self.conflicted_files)
 
-    def to_dict(self) -> Dict[str, Any]:
-        data = super().to_dict()
-        data.pop("plan", None)
-        return data
-
-    def format_text(self, dry_run: bool = False, verbose: bool = False) -> str:
+    def format_text(self, verbose: bool = False) -> str:
         """Formats the package adoption result or dry-run plan for human-readable terminal output."""
-        if dry_run:
+        if self.dry_run:
             return self.plan.format_text(verbose=verbose)
 
         status_icons = {
@@ -542,6 +543,11 @@ class AdoptResult(SerializableModel):
     error_message: Optional[str] = None
     dry_run: bool = False
 
+    def __post_init__(self) -> None:
+        if self.dry_run:
+            for pkg_res in self.packages:
+                pkg_res.dry_run = True
+
     def __iter__(self):
         return iter([p.package for p in self.packages if p.status == AdoptStatus.SUCCESS])
 
@@ -560,7 +566,7 @@ class AdoptResult(SerializableModel):
             lines.append("🔍 [DRY-RUN] Planned Drift Adoption Operations (install/ -> src/):")
             lines.append("=" * 60)
             for pkg_res in self.packages:
-                lines.append(pkg_res.format_text(dry_run=True, verbose=verbose))
+                lines.append(pkg_res.format_text(verbose=verbose))
                 lines.append("")
             lines.append("=" * 60)
             lines.append(
@@ -571,7 +577,7 @@ class AdoptResult(SerializableModel):
 
         lines.append(f"✨ Adoption Summary (status: {self.status}):")
         for pkg_res in self.packages:
-            lines.append(pkg_res.format_text(dry_run=False, verbose=verbose))
+            lines.append(pkg_res.format_text(verbose=verbose))
         if self.error_message:
             lines.append(f"❌ Error: {self.error_message}")
         return "\n".join(lines)

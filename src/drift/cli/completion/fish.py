@@ -133,8 +133,10 @@ class FishGenerator:
             "# -----------------------------------------------------------------------------",
         ])
 
+        visible_commands = {k: v for k, v in self.schema.commands.items() if not v.hidden}
+
         # 2. Subcommand declarations
-        for cmd in self.schema.commands.values():
+        for cmd in visible_commands.values():
             desc = self._escape_fish_desc(cmd.description)
             lines.append(
                 f'complete -c {cli} -n "__fish_use_subcommand" '
@@ -149,7 +151,7 @@ class FishGenerator:
         ])
 
         # 3. Subcommand options and positionals
-        for cmd_name, cmd in self.schema.commands.items():
+        for cmd_name, cmd in visible_commands.items():
             cond = f"__fish_seen_subcommand_from {cmd_name}"
 
             # Command options
@@ -177,20 +179,20 @@ class FishGenerator:
         cli = self.schema.cli_name
         desc = self._escape_fish_desc(opt.description)
 
-        short_flag = None
-        long_flag = None
+        short_flags: List[str] = []
+        long_flags: List[str] = []
         for f in opt.flags:
-            if f.startswith("--") and not long_flag:
-                long_flag = f.lstrip("-")
-            elif f.startswith("-") and not f.startswith("--") and not short_flag:
-                short_flag = f.lstrip("-")
+            if f.startswith("--"):
+                long_flags.append(f.lstrip("-"))
+            elif f.startswith("-"):
+                short_flags.append(f.lstrip("-"))
 
         parts = [f"complete -c {cli}"]
         if condition:
             parts.append(f'-n "{condition}"')
-        if short_flag:
+        for short_flag in short_flags:
             parts.append(f"-s {short_flag}")
-        if long_flag:
+        for long_flag in long_flags:
             parts.append(f"-l {long_flag}")
         if desc:
             parts.append(f'-d "{desc}"')

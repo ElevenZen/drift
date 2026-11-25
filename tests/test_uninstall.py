@@ -664,6 +664,9 @@ fi
 
     def test_uninstall_missing_package_unit(self):
         """Verifies uninstall_missing_package helper cleans up directories and returns proper result."""
+        from drift.config.package_config import PackageConfig
+        from drift.core.constants import PackageTier
+
         pkg_state = PackageState(
             state="installed",
             target_directory=self.system_target_dir,
@@ -677,8 +680,11 @@ fi
             workspace_config=self.workspace_config,
             pkg="pkg_ghost",
             pkg_state=pkg_state,
+            pkg_config=PackageConfig.default("pkg_ghost", self.workspace_config, tier=PackageTier.INSTALL),
             detach=False,
         )
+        self.assertIsNotNone(ctx.hooks)
+        self.assertTrue(ctx.is_missing_install_dir)
         plan = plan_package_uninstall(ctx)
         res = uninstall_missing_package(
             context=ctx,
@@ -690,6 +696,36 @@ fi
         self.assertEqual(res.removed_files, [])
         # Empty backup dir should have been pruned
         self.assertFalse(pkg_backup.exists())
+
+    def test_prepare_uninstall_rejects_missing_external_hook_in_target_dir(self):
+        """Verifies prepare_uninstall_packages fails fast with HookMissingError if an external uninstall hook in target_dir is missing on host."""
+        from drift.core.exceptions import HookMissingError
+
+        pkg = "pkg_missing_ext_uninst"
+        self.workspace_config.packages_enable[pkg] = False
+        pkg_install_dir = self.install_dir / pkg
+        (pkg_install_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_install_dir / "bin").mkdir(parents=True, exist_ok=True)
+        # Payload has bin/cleanup.sh in install/, NOT deployed on system_target_dir!
+        cleanup_staged = pkg_install_dir / "bin" / "cleanup.sh"
+        cleanup_staged.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cleanup_staged.chmod(0o755)
+        ext_hook_path = (self.system_target_dir / "bin" / "cleanup.sh").as_posix()
+        (pkg_install_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg}"\n\n[hooks]\npre_uninstall = "{ext_hook_path}"\n',
+            encoding="utf-8",
+        )
+        state_file = self.install_dir / "state.toml"
+        registry = load_state_registry(state_file)
+        registry.packages[pkg] = PackageState(
+            state="installed",
+            target_directory=self.system_target_dir,
+            install_method=InstallMethod.COPY,
+        )
+        save_state_registry(registry)
+
+        with self.assertRaises(HookMissingError):
+            prepare_uninstall_packages(self.workspace_config, [pkg], options=UninstallOptions(force=True))
 
     def test_uninstall_plan_compilation_standard(self):
         """Verifies plan_package_uninstall compiles declarative removal, message, and restoration actions."""
@@ -708,7 +744,21 @@ fi
         (self.system_target_dir / "app.conf").write_text("deployed content", encoding="utf-8")
         (self.system_target_dir / "tools" / "cli.sh").write_text("deployed content", encoding="utf-8")
 
-        # Context
+        # Context requires hooks explicitly
+        from drift.config.package_config import PackageConfig
+        from drift.core.constants import PackageTier
+        with self.assertRaises(TypeError):
+            PackageUninstallContext(  # type: ignore[call-arg]
+                pkg_name=pkg,
+                target_dir=self.system_target_dir,
+                install_method=InstallMethod.SYMLINK,
+                deployed_files=[Path("app.conf")],
+                sudo=False,
+                install_pkg_dir=install_pkg_dir,
+                backup_pkg_dir=self.backup_dir / pkg,
+                drift_root=self.drift_root,
+            )
+
         context = PackageUninstallContext(
             pkg_name=pkg,
             target_dir=self.system_target_dir,
@@ -718,6 +768,7 @@ fi
             install_pkg_dir=install_pkg_dir,
             backup_pkg_dir=self.backup_dir / pkg,
             drift_root=self.drift_root,
+            hooks=PackageConfig.default(pkg, self.workspace_config, tier=PackageTier.INSTALL).hooks,
             detach=False,
         )
 
@@ -746,6 +797,8 @@ fi
         blocking_file = self.system_target_dir / "deeply"
         blocking_file.write_text("I am a file blocking the directory", encoding="utf-8")
 
+        from drift.config.package_config import PackageConfig
+        from drift.core.constants import PackageTier
         context = PackageUninstallContext(
             pkg_name=pkg,
             target_dir=self.system_target_dir,
@@ -755,6 +808,7 @@ fi
             install_pkg_dir=install_pkg_dir,
             backup_pkg_dir=self.backup_dir / pkg,
             drift_root=self.drift_root,
+            hooks=PackageConfig.default(pkg, self.workspace_config, tier=PackageTier.INSTALL).hooks,
             detach=False,
         )
 
@@ -785,6 +839,8 @@ fi
         colliding_file = self.system_target_dir / "settings.json"
         colliding_file.write_text('{"colliding_host": true}', encoding="utf-8")
 
+        from drift.config.package_config import PackageConfig
+        from drift.core.constants import PackageTier
         context = PackageUninstallContext(
             pkg_name=pkg,
             target_dir=self.system_target_dir,
@@ -794,6 +850,7 @@ fi
             install_pkg_dir=install_pkg_dir,
             backup_pkg_dir=self.backup_dir / pkg,
             drift_root=self.drift_root,
+            hooks=PackageConfig.default(pkg, self.workspace_config, tier=PackageTier.INSTALL).hooks,
             detach=False,
         )
 
@@ -872,9 +929,10 @@ fi
         """Verifies uninstallation uses recorded sudo privilege from state registry even if package config changed."""
         pkg = "pkg_sudo_test"
         pkg_install_dir = self.install_dir / pkg
-        pkg_install_dir.mkdir(parents=True, exist_ok=True)
-        # In drift_package.toml on disk, sudo is False
-        (pkg_install_dir / PACKAGE_CONFIG_FILE_NAME).write_text(
+        pkg_install_drift_dir = pkg_install_dir / DRIFT_INTERNAL_DIR_NAME
+        pkg_install_drift_dir.mkdir(parents=True, exist_ok=True)
+        # In .drift/drift_package.toml on disk, sudo is False
+        (pkg_install_drift_dir / PACKAGE_CONFIG_FILE_NAME).write_text(
             f'[package]\nname = "{pkg}"\nsudo = false\n', encoding="utf-8"
         )
 
@@ -922,6 +980,8 @@ fi
         save_state_registry(state_registry)
 
         # 1. Plan inspection: must have actions == []
+        from drift.config.package_config import PackageConfig
+        from drift.core.constants import PackageTier
         context = PackageUninstallContext(
             pkg_name=pkg,
             target_dir=self.system_target_dir,
@@ -931,6 +991,7 @@ fi
             install_pkg_dir=pkg_install_dir,
             backup_pkg_dir=self.backup_dir / pkg,
             drift_root=self.drift_root,
+            hooks=PackageConfig.default(pkg, self.workspace_config, tier=PackageTier.INSTALL).hooks,
             detach=True,
         )
         plan = plan_package_uninstall(context)
@@ -1127,6 +1188,75 @@ fi
         )
         self.assertEqual(res_force.status, "SUCCESS")
         self.assertNotIn("pkg_base", load_state_registry(state_file).packages)
+
+    def test_uninstall_dry_run_checks_hooks_no_hooks_bypasses_and_post_uninstall_rejects_own_payload(self):
+        """Verifies Q8b: dry-run checks uninstall hooks, --no-hooks bypasses missing hooks, and post_uninstall rejects self-deleted payload scripts."""
+        from drift.core.exceptions import HookMissingError
+
+        # 1. Missing uninstall hook is caught even during dry_run=True, and bypassed when no_hooks=True
+        pkg_miss = "pkg_dry_miss_hook"
+        self.workspace_config.packages_enable[pkg_miss] = False
+        pkg_miss_dir = self.install_dir / pkg_miss
+        (pkg_miss_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_miss_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_miss}"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n'
+            '[hooks]\npre_uninstall = "/nonexistent/uninstall_hook.sh"\n',
+            encoding="utf-8",
+        )
+        host_miss_file = self.system_target_dir / "miss.txt"
+        host_miss_file.write_text("deployed", encoding="utf-8")
+
+        state_file = self.install_dir / "state.toml"
+        reg = load_state_registry(state_file)
+        reg.packages[pkg_miss] = PackageState(
+            state="installed",
+            target_directory=self.system_target_dir,
+            install_method=InstallMethod.COPY,
+            deployed_files=[Path("miss.txt")],
+        )
+        save_state_registry(reg)
+        subprocess.run(["git", "add", "."], cwd=self.install_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Add pkg_dry_miss_hook"], cwd=self.install_dir, check=True, capture_output=True)
+
+        with self.assertRaises(HookMissingError):
+            prepare_uninstall_packages(self.workspace_config, [pkg_miss], options=UninstallOptions(dry_run=True))
+
+        # Bypassed with no_hooks=True -> uninstalls cleanly
+        res_no_hooks = run_primitive_7_uninstall_packages(
+            self.workspace_config,
+            [pkg_miss],
+            options=UninstallOptions(flags=HookExecFlags(no_hooks=True)),
+        )
+        self.assertEqual(res_no_hooks.status, "SUCCESS")
+        self.assertFalse(host_miss_file.exists())
+
+        # 2. post_uninstall referencing a script inside the package's own payload is rejected even when present on target_dir!
+        pkg_self_del = "pkg_self_deleted_post_uninst"
+        self.workspace_config.packages_enable[pkg_self_del] = False
+        pkg_self_dir = self.install_dir / pkg_self_del
+        (pkg_self_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_self_dir / "bin").mkdir(parents=True, exist_ok=True)
+        (pkg_self_dir / "bin" / "self_del.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        host_self_script = self.system_target_dir / "bin" / "self_del.sh"
+        host_self_script.parent.mkdir(parents=True, exist_ok=True)
+        host_self_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (pkg_self_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_self_del}"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n'
+            f'[hooks]\npost_uninstall = "{host_self_script.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        reg2 = load_state_registry(state_file)
+        reg2.packages[pkg_self_del] = PackageState(
+            state="installed",
+            target_directory=self.system_target_dir,
+            install_method=InstallMethod.COPY,
+            deployed_files=[Path("bin/self_del.sh")],
+        )
+        save_state_registry(reg2)
+
+        with self.assertRaises(HookMissingError) as cm_self:
+            prepare_uninstall_packages(self.workspace_config, [pkg_self_del])
+        self.assertIn("deleted before 'post_uninstall' runs", str(cm_self.exception))
 
 
 if __name__ == "__main__":

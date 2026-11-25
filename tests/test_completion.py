@@ -41,9 +41,12 @@ class TestCompletionGenerators(unittest.TestCase):
         self.assertIn("_drift_completion()", script)
         self.assertIn("complete -F _drift_completion drift", script)
 
-        # Check that all subcommands are present
-        for cmd_name in self.schema.commands.keys():
-            self.assertIn(f'"{cmd_name}"', script)
+        # Check that all visible subcommands are present and hidden stubs are excluded
+        for cmd_name, cmd in self.schema.commands.items():
+            if cmd.hidden:
+                self.assertNotIn(f'"{cmd_name}"', script)
+            else:
+                self.assertIn(f'"{cmd_name}"', script)
 
         # Check options
         self.assertNotIn("--no-git-root", script)
@@ -60,14 +63,17 @@ class TestCompletionGenerators(unittest.TestCase):
         self.assertIn("_arguments", script)
         self.assertIn("_describe", script)
 
-        # Check that subcommands with descriptions are present
+        # Check that visible subcommands with descriptions are present and hidden stubs are excluded
         for cmd_name, cmd in self.schema.commands.items():
-            self.assertIn(f"'{cmd_name}:", script)
+            if cmd.hidden:
+                self.assertNotIn(f"                '{cmd_name}:", script)
+            else:
+                self.assertIn(f"                '{cmd_name}:", script)
 
         # Check that choice helper functions were generated
         self.assertIn("_drift_hook_name_choices()", script)
         self.assertIn("_drift_topic_choices()", script)
-        self.assertIn("pre_source", script)
+        self.assertIn("prepare_source", script)
         self.assertIn("post_render", script)
 
         # Check that option specs are formatted individually without unexpanded braces
@@ -84,12 +90,20 @@ class TestCompletionGenerators(unittest.TestCase):
         self.assertIn("function __drift_packages", script)
         self.assertIn("__fish_use_subcommand", script)
 
-        # Check that subcommands are present
-        for cmd_name in self.schema.commands.keys():
-            self.assertIn(f'-a "{cmd_name}"', script)
+        # Check that visible subcommands are present and hidden stubs are excluded
+        for cmd_name, cmd in self.schema.commands.items():
+            if cmd.hidden:
+                self.assertNotIn(f'-n "__fish_use_subcommand" -a "{cmd_name}"', script)
+            else:
+                self.assertIn(f'-n "__fish_use_subcommand" -a "{cmd_name}"', script)
+
+        # Secondary long-option aliases are emitted in Fish
+        self.assertIn("-l from-tier -l from", script)
+        self.assertIn("-l no-hooks -l no-hook", script)
+        self.assertIn("-l clean -l no-cache", script)
 
         # Check that fixed choices with descriptions are present
-        self.assertIn("pre_source", script)
+        self.assertIn("prepare_source", script)
         self.assertIn("post_render", script)
         self.assertIn("symlink", script)
         self.assertIn("copy", script)
@@ -111,6 +125,10 @@ class TestCompletionGenerators(unittest.TestCase):
         self.assertIn('export extern "drift deploy"', script)
         self.assertIn('export extern "drift status"', script)
         self.assertIn('export extern "drift complete"', script)
+        self.assertNotIn('export extern "drift install"', script)
+        self.assertIn('def "nu-complete drift-tiers" []', script)
+        self.assertIn('--from: string@"nu-complete drift-tiers"', script)
+        self.assertIn('--no-hook', script)
         self.assertIn('--force(-f)', script)
         self.assertIn('string@"nu-complete drift-packages"', script)
         self.assertIn('string@"nu-complete drift-shells"', script)
@@ -235,9 +253,13 @@ class TestCompletionGenerators(unittest.TestCase):
                     self.assertTrue(zsh_file.is_file())
                     self.assertTrue(fish_file.is_file())
                     self.assertTrue(nu_file.is_file())
+                    self.assertNotIn("Installed nushell completion script to:", output)
+                    self.assertIn("use ~/.config/nushell/completions/drift.nu *", output)
 
     def test_cli_complete_install_nushell(self):
-        """Verifies 'drift complete nu --install' writes file to standard nushell path."""
+        """Verifies 'drift complete nu --install' and 'drift complete nushell --install' write to standard nushell path and emit config.nu hint."""
+        import json
+        import os
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
@@ -246,15 +268,30 @@ class TestCompletionGenerators(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             fake_home = Path(tmpdir)
             with patch("pathlib.Path.home", return_value=fake_home):
-                with patch("sys.stdout.write") as mock_stdout:
-                    run_argparse_cli(["complete", "nu", "--install"])
-                    output = "".join(call.args[0] for call in mock_stdout.call_args_list)
-                    self.assertIn("Installed nu completion script to:", output)
-                    target_file = fake_home / ".config" / "nushell" / "completions" / "drift.nu"
-                    self.assertTrue(target_file.is_file())
-                    content = target_file.read_text(encoding="utf-8")
-                    self.assertIn('export extern "main"', content)
-                    self.assertIn('export extern "drift deploy"', content)
+                for shell_alias in ("nu", "nushell"):
+                    with patch("sys.stdout.write") as mock_stdout:
+                        run_argparse_cli(["complete", shell_alias, "--install"])
+                        output = "".join(call.args[0] for call in mock_stdout.call_args_list)
+                        self.assertIn(f"Installed {shell_alias} completion script to:", output)
+                        self.assertIn("use ~/.config/nushell/completions/drift.nu *", output)
+                        target_file = fake_home / ".config" / "nushell" / "completions" / "drift.nu"
+                        self.assertTrue(target_file.is_file())
+                        content = target_file.read_text(encoding="utf-8")
+                        self.assertIn('export extern "main"', content)
+                        self.assertIn('export extern "drift deploy"', content)
+
+                # Verify active shell auto-detection via .stem.lower() (e.g. nu.exe) and NU_VERSION fallback
+                with patch.dict(os.environ, {"SHELL": "/usr/local/bin/nu.exe"}, clear=False):
+                    with patch("sys.stdout.write") as mock_stdout:
+                        run_argparse_cli(["complete", "--json"])
+                        data = json.loads("".join(call.args[0] for call in mock_stdout.call_args_list))
+                        self.assertEqual(data["shell"], "nu")
+
+                with patch.dict(os.environ, {"SHELL": "", "NU_VERSION": "0.101.0"}, clear=False):
+                    with patch("sys.stdout.write") as mock_stdout:
+                        run_argparse_cli(["complete", "--json"])
+                        data = json.loads("".join(call.args[0] for call in mock_stdout.call_args_list))
+                        self.assertEqual(data["shell"], "nu")
 
     def test_completion_and_help_with_charmap_streams(self):
         """Verifies that tab-completion generation and help documentation execution handle non-UTF8 charmap streams safely without UnicodeEncodeError."""
@@ -280,6 +317,77 @@ class TestCompletionGenerators(unittest.TestCase):
                 wrapper.flush()
                 output = raw_buf.getvalue().decode("utf-8")
                 self.assertIn("Drift", output)
+
+    def test_completion_domain_helpers_and_result_models(self):
+        """Verifies get_default_completion_path, detect_active_shell, render/install helpers, and result model validation."""
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from drift.core.exceptions import ConfigError
+        from drift.cli.completion import (
+            CompletionInstallResult,
+            CompletionScriptResult,
+            InstalledCompletionEntry,
+            detect_active_shell,
+            get_default_completion_path,
+            install_completion_scripts,
+            render_completion_script,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_home = Path(tmpdir).resolve()
+            with patch("pathlib.Path.home", return_value=fake_home):
+                self.assertEqual(
+                    get_default_completion_path("bash"),
+                    fake_home / ".local" / "share" / "bash-completion" / "completions" / "drift",
+                )
+                self.assertEqual(
+                    get_default_completion_path("zsh"),
+                    fake_home / ".local" / "share" / "zsh" / "site-functions" / "_drift",
+                )
+                self.assertEqual(
+                    get_default_completion_path("fish"),
+                    fake_home / ".config" / "fish" / "completions" / "drift.fish",
+                )
+                self.assertEqual(
+                    get_default_completion_path("nu"),
+                    fake_home / ".config" / "nushell" / "completions" / "drift.nu",
+                )
+                self.assertEqual(get_default_completion_path("nushell"), get_default_completion_path("nu"))
+                with self.assertRaises(ValueError):
+                    get_default_completion_path("cmd.exe")
+
+                install_res = install_completion_scripts("zsh", schema=self.schema)
+                self.assertEqual(len(install_res.installed), 1)
+                self.assertEqual(install_res.installed[0].shell, "zsh")
+                self.assertIn("fpath=(~/.local/share/zsh/site-functions $fpath)", install_res.format_text())
+                self.assertEqual(install_res.to_dict()["installed"][0]["path"], install_res.installed[0].path.as_posix())
+
+        with patch.dict(os.environ, {"SHELL": "/bin/fish", "NU_VERSION": ""}, clear=False):
+            self.assertEqual(detect_active_shell(), "fish")
+            script_res = render_completion_script(None, schema=self.schema)
+            self.assertEqual(script_res.shell, "fish")
+            self.assertEqual(script_res.format_text(), script_res.script)
+
+        with patch.dict(os.environ, {"SHELL": "/usr/bin/unknown_sh", "NU_VERSION": ""}, clear=False):
+            self.assertEqual(detect_active_shell(), "bash")
+
+        # Multi-error validation on frozen completion models
+        with self.assertRaises(ConfigError) as cm_entry:
+            InstalledCompletionEntry(shell="", path="not_a_path")  # type: ignore[arg-type]
+        self.assertIn("InstalledCompletionEntry.shell", str(cm_entry.exception))
+        self.assertIn("InstalledCompletionEntry.path", str(cm_entry.exception))
+
+        with self.assertRaises(ConfigError) as cm_script:
+            CompletionScriptResult(shell="", script="")
+        self.assertIn("CompletionScriptResult.shell", str(cm_script.exception))
+        self.assertIn("CompletionScriptResult.script", str(cm_script.exception))
+
+        with self.assertRaises(ConfigError) as cm_inst:
+            CompletionInstallResult(command="", installed=["bad"])  # type: ignore[arg-type]
+        self.assertIn("CompletionInstallResult.command", str(cm_inst.exception))
+        self.assertIn("CompletionInstallResult.installed", str(cm_inst.exception))
 
 
 if __name__ == "__main__":

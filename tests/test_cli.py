@@ -679,8 +679,10 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         self.assertIn("[DRY-RUN] Planned Render Operations (src/ -> render/):", output)
         self.assertIn("Package 'pkg_a':", output)
         self.assertIn("[CREATE_COPY]", output)
+        self.assertIn("[WRITE_CONFIG]", output)
+        self.assertIn("[WRITE_CACHE]", output)
         self.assertIn("src/pkg_a/file.txt -> render/pkg_a/file.txt", output)
-        self.assertIn("1 to create", output)
+        self.assertIn("1 config, 1 cache, 2 to create", output)
 
         # Verify that render/pkg_a/file.txt was NOT created
         self.assertFalse(os.path.exists(render_file))
@@ -867,7 +869,7 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
             main(["-C", self.drift_root, "render", "--dry-run", "pkg_a"])
         out = stdout.getvalue()
         self.assertNotIn("SKIP_IDENTICAL", out)
-        self.assertIn("1 up-to-date", out)
+        self.assertIn("4 up-to-date", out)
 
         # Verbose (Typer)
         stdout = StringIO()
@@ -882,7 +884,7 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
             run_argparse_cli(["-C", self.drift_root, "render", "--dry-run", "pkg_a"])
         out = stdout.getvalue()
         self.assertNotIn("SKIP_IDENTICAL", out)
-        self.assertIn("1 up-to-date", out)
+        self.assertIn("4 up-to-date", out)
 
         # Verbose (Argparse)
         stdout = StringIO()
@@ -1139,6 +1141,261 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
                 help_out = stdout.getvalue()
                 self.assertIn_stripped("--adhoc", help_out)
                 self.assertIn_stripped("--no-deps", help_out)
+
+    def test_cli_hook_command_lifecycle_custom_and_from_tier_across_backends(self) -> None:
+        """Verifies 'drift hook <pkg> <hook_name>' with [hooks.custom], multi-command steps, and --from-tier/--from across Typer and Argparse backends."""
+        from drift.cli import run_argparse_cli
+        from drift.core.constants import PackageTier
+
+        # 1. Verify flag routing (--from-tier, --from) across both backends
+        for flag in ("--from-tier", "--from"):
+            for tier_val, expected_tier in (
+                ("source", PackageTier.SOURCE),
+                ("render", PackageTier.RENDER),
+                ("install", PackageTier.INSTALL),
+            ):
+                for runner in (main, run_argparse_cli):
+                    with patch("drift.cli.cli_handlers.execute_hook") as mock_hook:
+                        with patch("sys.stdout", StringIO()):
+                            runner(["-C", self.drift_root, "hook", "pkg_a", "post_install", flag, tier_val])
+                        self.assertTrue(mock_hook.called)
+                        self.assertEqual(mock_hook.call_args.args[1], "pkg_a")
+                        self.assertEqual(mock_hook.call_args.args[2], "post_install")
+                        self.assertEqual(mock_hook.call_args.kwargs.get("from_tier"), expected_tier)
+
+        # 2. End-to-end execution of custom hook [hooks.custom] from source tier (including --json and text output)
+        pkg_a_dir = Path(self.src_dir) / "pkg_a"
+        hooks_dir = pkg_a_dir / "drift_hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        marker_file = Path(self.system_target_dir) / "custom_reload_marker.txt"
+        step2_marker = Path(self.system_target_dir) / "custom_reload_step2.txt"
+        custom_script = hooks_dir / "reload.sh"
+        custom_script.write_text(
+            f"#!/bin/sh\necho \"CUSTOM_RELOAD:$1:$drift_hook_name:$drift_hook_tier\" > \"{marker_file.as_posix()}\"\n",
+            encoding="utf-8",
+        )
+        custom_script.chmod(0o755)
+
+        (pkg_a_dir / "drift_package.toml").write_text(
+            f"""
+            [package]
+            name = "pkg_a"
+            enable_render = true
+            target_directory = "{Path(self.system_target_dir).as_posix()}"
+
+            [hooks.custom]
+            reload = ["drift_hooks/reload.sh fast", "sh -c 'echo reload_done > {step2_marker.as_posix()}'"]
+            """,
+            encoding="utf-8",
+        )
+
+        # Live execution from source tier with text output across both backends
+        for runner in (main, run_argparse_cli):
+            for f in (marker_file, step2_marker):
+                if f.exists():
+                    f.unlink()
+            out = StringIO()
+            with patch("sys.stdout", out):
+                runner(["-C", self.drift_root, "hook", "pkg_a", "reload", "--from-tier", "source"])
+            self.assertIn_stripped("Successfully executed hook 'reload'", out.getvalue())
+            self.assertTrue(marker_file.is_file())
+            self.assertTrue(step2_marker.is_file())
+            self.assertEqual(
+                marker_file.read_text(encoding="utf-8").strip(),
+                "CUSTOM_RELOAD:fast:reload:source",
+            )
+            self.assertEqual(step2_marker.read_text(encoding="utf-8").strip(), "reload_done")
+
+        # Live execution from source tier with --json
+        marker_file.unlink()
+        json_out = StringIO()
+        with patch("sys.stdout", json_out):
+            main(["-C", self.drift_root, "--json", "hook", "pkg_a", "reload", "--from-tier", "source"])
+        payload = json.loads(json_out.getvalue())
+        self.assertEqual(payload["command"], "hook")
+        self.assertEqual(payload["status"], "SUCCESS")
+        self.assertEqual(payload["hook_name"], "reload")
+        self.assertEqual(payload["tier"], "source")
+        self.assertEqual(len(payload["steps"]), 2)
+        self.assertTrue(marker_file.is_file())
+        self.assertEqual(
+            marker_file.read_text(encoding="utf-8").strip(),
+            "CUSTOM_RELOAD:fast:reload:source",
+        )
+
+        # 3. Unknown hook name or invalid --from-tier exits with code (1, 2) across both backends
+        for runner in (main, run_argparse_cli):
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with self.assertRaises(SystemExit) as cm_bad_tier:
+                    runner(["-C", self.drift_root, "hook", "pkg_a", "reload", "--from-tier", "invalid_tier"])
+                self.assertIn(cm_bad_tier.exception.code, (1, 2))
+
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with self.assertRaises(SystemExit) as cm_bad_hook:
+                    runner(["-C", self.drift_root, "hook", "pkg_a", "nonexistent_custom_hook", "--from-tier", "source"])
+                self.assertEqual(cm_bad_hook.exception.code, 2)
+
+    def test_drift_cli_context_frozen_immutability_and_movable_subcommand_flags(self) -> None:
+        """Verifies DriftCLIContext is frozen, validates field types, short-circuits unchanged rebinds, and merges movable flags."""
+        from dataclasses import FrozenInstanceError
+        from drift.cli.argparse_backend import run_argparse_cli
+        from drift.cli.cli_handlers import DriftCLIContext
+        from drift.core.exceptions import ConfigError
+
+        base_ctx = DriftCLIContext(directory=self.drift_root)
+        self.assertTrue(bool(base_ctx))
+
+        # 1. Frozen immutability
+        with self.assertRaises(FrozenInstanceError):
+            base_ctx.json_mode = True  # type: ignore[misc]
+
+        # 2. Type validation aggregates all invalid fields
+        with self.assertRaises(ConfigError) as cm_err:
+            DriftCLIContext(directory=123, json_mode="yes")  # type: ignore[arg-type]
+        self.assertIn("directory", str(cm_err.exception))
+        self.assertIn("json_mode", str(cm_err.exception))
+
+        # 3. Identity-preserving short-circuit vs immutable OR-merging
+        self.assertIs(base_ctx.with_subcommand_flags(), base_ctx)
+        rebound = base_ctx.with_subcommand_flags(json_mode=True, trace=True)
+        self.assertIsNot(rebound, base_ctx)
+        self.assertTrue(rebound.json_mode)
+        self.assertTrue(rebound.raw_errors)
+        self.assertTrue(rebound.verbose)
+        self.assertFalse(base_ctx.json_mode)
+        self.assertIs(rebound.with_subcommand_flags(json_mode=True), rebound)
+
+        # 4. Movable --json placed after subcommand works across both Typer and Argparse backends
+        for runner in (main, run_argparse_cli):
+            buf = StringIO()
+            with patch("sys.stdout", buf), patch("sys.stderr", StringIO()):
+                runner(["-C", self.drift_root, "status", "--json"])
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["command"], "status")
+
+    def test_stage_and_deploy_no_hooks_skips_missing_hook_preflight(self) -> None:
+        """Verifies --no-hooks skips hook existence pre-flight across render/stage/deploy on both CLI backends."""
+        from drift.cli.argparse_backend import run_argparse_cli
+
+        pkg_dir = Path(self.drift_root) / "src" / "pkg_a"
+        target_dir = Path(self.temp_dir.name).resolve() / "missing_hook_target"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "drift_package.toml").write_text(
+            f'[package]\nname = "pkg_a"\ninstall_method = "copy"\n'
+            f'target_directory = "{target_dir.as_posix()}"\n\n'
+            f'[hooks]\npost_install = "drift_hooks/does_not_exist.sh"\n',
+            encoding="utf-8",
+        )
+
+        # Without --no-hooks, deploy fails (HookMissingError)
+        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit) as cm:
+            main(["-C", self.drift_root, "deploy", "pkg_a"])
+        self.assertNotEqual(cm.exception.code, 0)
+
+        # With --no-hooks, render -> stage --no-hooks and deploy --no-hooks succeed across both backends
+        for runner in (main, run_argparse_cli):
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                runner(["-C", self.drift_root, "render", "--no-hooks", "pkg_a"])
+                runner(["-C", self.drift_root, "stage", "--dry-run", "--no-hooks", "pkg_a"])
+                runner(["-C", self.drift_root, "stage", "--dry-run", "--no-hook", "pkg_a"])
+                runner(["-C", self.drift_root, "deploy", "--no-hooks", "pkg_a"])
+        self.assertTrue((target_dir / "file.txt").is_file())
+
+    def test_cli_dual_backend_parity_diff_status_plan_adopt_clone_and_hook_exit_codes(self) -> None:
+        """Verifies dual-backend (Typer + Argparse) CLI parity across diff, status -l, plan --adhoc, adopt mutex, clone, and hook exit codes (2 & 7)."""
+        import shutil
+        from drift.cli.argparse_backend import run_argparse_cli
+
+        # 1. diff (-t, -s, --stat), status -l, and plan --adhoc across both backends
+        for runner in (main, run_argparse_cli):
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                runner(["-C", self.drift_root, "diff", "-t", "--stat", "pkg_a"])
+                runner(["-C", self.drift_root, "diff", "-s", "pkg_a"])
+                runner(["-C", self.drift_root, "status", "-l"])
+                runner(["-C", self.drift_root, "disable", "pkg_a"])
+                runner(["-C", self.drift_root, "plan", "--adhoc", "pkg_a"])
+                runner(["-C", self.drift_root, "enable", "pkg_a"])
+                runner(["-C", self.drift_root, "adopt", "--dry-run", "--with-render", "pkg_a"])
+
+            # Mutually exclusive --no-render and --with-render rejected with exit 2
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit) as cm_mut:
+                runner(["-C", self.drift_root, "adopt", "--no-render", "--with-render", "pkg_a"])
+            self.assertEqual(cm_mut.exception.code, 2)
+
+        # 2. Unconfigured hook exits 2 (CONFIG_ERROR); HookResult(status="SKIPPED") exits 7 (HOOK_SKIPPED) on both backends
+        from drift.models import HookResult
+        from drift.core.constants import PackageTier
+
+        for runner in (main, run_argparse_cli):
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit) as cm_unconf:
+                runner(["-C", self.drift_root, "hook", "pkg_a", "probe"])
+            self.assertEqual(cm_unconf.exception.code, 2)
+
+            skipped_res = HookResult(
+                package="pkg_a",
+                hook_name="probe",
+                status="SKIPPED",
+                tier=PackageTier.SOURCE,
+                pkg_tier_dir=Path(self.drift_root) / "src" / "pkg_a",
+            )
+            with (
+                patch("drift.hooks.trigger_hook.run_primitive_trigger_hook", return_value=skipped_res),
+                patch("sys.stdout", StringIO()),
+                patch("sys.stderr", StringIO()),
+                self.assertRaises(SystemExit) as cm_skip,
+            ):
+                runner(["-C", self.drift_root, "hook", "pkg_a", "probe"])
+            self.assertEqual(cm_skip.exception.code, 7)
+
+        # 3. Broken workspace (legacy root drift_package.toml in install/): 'drift hook' aborts with ExitCode 2
+        legacy_pkg_dir = Path(self.drift_root) / "install" / "pkg_broken_legacy"
+        legacy_pkg_dir.mkdir(parents=True, exist_ok=True)
+        (legacy_pkg_dir / "drift_package.toml").write_text('[package]\nname = "pkg_broken_legacy"\n', encoding="utf-8")
+        try:
+            for runner in (main, run_argparse_cli):
+                with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit) as cm_brk:
+                    runner(["-C", self.drift_root, "hook", "pkg_a", "probe", "--from", "source"])
+                self.assertEqual(cm_brk.exception.code, 2)
+        finally:
+            shutil.rmtree(legacy_pkg_dir)
+
+        # 4. 'drift clone' via Typer main(...) with -b / --depth / --no-repair
+        clone_dest = Path(self.temp_dir.name).resolve() / "typer_clone_dest"
+
+        def _fake_git_clone(cmd, **_kwargs):
+            (clone_dest / "config").mkdir(parents=True, exist_ok=True)
+            (clone_dest / "config" / "drift_workspace.toml").write_text("[workspace]\n[packages.enable]\n", encoding="utf-8")
+            res = subprocess.CompletedProcess(cmd, 0, "", "")
+            return res
+
+        with patch("drift.primitives.workspace_clone.run_command", side_effect=_fake_git_clone) as mock_clone_cmd, patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            main(["clone", "https://example.com/repo.git", clone_dest.as_posix(), "-b", "main", "--depth", "1", "--no-repair", "--json"])
+            called_args = mock_clone_cmd.call_args[0][0]
+            self.assertIn("--branch", called_args)
+            self.assertIn("main", called_args)
+            self.assertIn("--depth", called_args)
+            self.assertIn("1", called_args)
+
+        # 5. Q5A (#2): 'drift plan --with-hooks --json' suppresses hook stdout streaming so JSON output stays pure
+        hooks_dir = Path(self.drift_root) / "src" / "pkg_a" / "drift_hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        probe_script = hooks_dir / "noisy_probe.py"
+        probe_script.write_text('import sys\nprint("NOISY_HOOK_STDOUT_LINE")\nsys.exit(0)\n', encoding="utf-8")
+        pkg_toml = Path(self.drift_root) / "src" / "pkg_a" / "drift_package.toml"
+        orig_toml = pkg_toml.read_text(encoding="utf-8")
+        pkg_toml.write_text(orig_toml + '\n[hooks]\nprobe = "drift_hooks/noisy_probe.py"\n', encoding="utf-8")
+        try:
+            for runner in (main, run_argparse_cli):
+                out_buf = StringIO()
+                with patch("sys.stdout", out_buf), patch("sys.stderr", StringIO()):
+                    runner(["-C", self.drift_root, "plan", "--with-hooks", "--json", "pkg_a"])
+                raw_json = out_buf.getvalue()
+                self.assertNotIn("NOISY_HOOK_STDOUT_LINE", raw_json.splitlines()[0])
+                parsed_preview = json.loads(raw_json)
+                self.assertEqual(parsed_preview["status"], "SUCCESS")
+        finally:
+            pkg_toml.write_text(orig_toml, encoding="utf-8")
+            shutil.rmtree(hooks_dir)
 
 
 if __name__ == "__main__":

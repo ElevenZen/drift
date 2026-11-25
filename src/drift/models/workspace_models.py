@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass, field
 from enum import Enum
+from itertools import chain
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterable, List, Optional, Tuple
 
-from ..core.constants import InstallMethod
+from ..core.constants import InstallMethod, PackageTier
+from ..core.exceptions import ConfigError
 from ..core.file_action import (
     FileAction,
     FileActionType,
@@ -16,10 +19,14 @@ from ..core.file_action import (
     format_action_summary,
 )
 from ..core.folder_diff import FolderDiff
-from ..core.serialization import SerializableModel
-from ..utils.func_utils import choose, branch, when_not_none
+from ..core.serialization import SerializableModel, assert_valid_drift_root
+from ..utils.config_utils import check_bool_fields
+from ..utils.func_utils import choose, branch, when_none, when_not_none
 from ..utils.git_utils import GitStatusChanges
-from ..utils.path_utils import as_posix
+from ..utils.path_utils import check_is_partially_anchored_path
+
+if TYPE_CHECKING:
+    from ..config.package_hooks import HookSpec
 
 
 # =============================================================================
@@ -128,11 +135,19 @@ class PackageEnableResult(SerializableModel):
 @dataclass
 class AddResourcePlan(SerializableModel):
     """Declarative plan for importing host resources into a package source directory."""
-    package: str = ""
-    src_dir_to_render: Path = field(default_factory=Path)
-    target_base: Path = field(default_factory=Path)
+    package: str
+    drift_root: Path = field(repr=False, metadata={"serialize": False})
+    src_dir_to_render: Optional[Path] = None
+    target_base: Optional[Path] = None
     actions: List[FileAction] = field(default_factory=list)
     dry_run: bool = False
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates AddResourcePlan invariants: `drift_root` must be a strictly absolute `Path`."""
+        assert_valid_drift_root(self.drift_root, "AddResourcePlan")
 
     @property
     def has_changes(self) -> bool:
@@ -156,19 +171,19 @@ class AddResourcePlan(SerializableModel):
         if not display_actions:
             return f"No resources to import into '{self.package}'."
         lines = [f"📦 Package '{self.package}':"]
-        lines.extend(format_action_line(action) for action in display_actions)
+        lines.extend(format_action_line(action, drift_root=self.drift_root) for action in display_actions)
         lines.append(f"  Summary: {format_action_summary(self.actions)}")
         return "\n".join(lines)
 
 
 @dataclass
 class AddResourceResult(SerializableModel):
+    plan: AddResourcePlan
     command: str = "add"
     status: str = "SUCCESS"  # "SUCCESS", "FAILED"
     package: str = ""
     imported_files: List[str] = field(default_factory=list)
     dry_run: bool = False
-    plan: AddResourcePlan = field(default_factory=AddResourcePlan)
     error_message: Optional[str] = None
 
     def format_text(self, verbose: bool = False) -> str:
@@ -353,6 +368,31 @@ class RepairResult(SerializableModel):
     dry_run: bool = False
     actions_performed: List[str] = field(default_factory=list)
     checks: List[RepairCheckDetail] = field(default_factory=list)
+    drift_root: Optional[Path] = field(default=None, repr=False, metadata={"serialize": False})
+
+    def format_text(self) -> str:
+        """Formats workspace repair outcomes for human-readable terminal output."""
+        loc = when_none(
+            when_not_none(self.drift_root, lambda root: f" at '{root.as_posix()}'"),
+            "",
+        )
+        if self.overall_health == ComponentStatus.GOOD.value and not self.actions_performed:
+            return f"✨ Workspace{loc} is already complete and healthy. No repairs needed."
+
+        header = (f"🔧 Repairing workspace{loc}...",)
+        body = branch(
+            bool(self.actions_performed),
+            lambda: (
+                *map(lambda action: f"  ✨ {action}", self.actions_performed),
+                choose(
+                    self.dry_run,
+                    "✨ [Dry-Run] Workspace repair simulation complete.",
+                    "✨ Workspace repair complete!",
+                ),
+            ),
+            lambda: ("No repair actions were required.",),
+        )
+        return "\n".join(chain(header, body))
 
 
 class ComponentStatus(str, Enum):
@@ -413,6 +453,7 @@ class WorkspaceHealthReport:
         self,
         actions: Iterable[str] = (),
         dry_run: bool = False,
+        drift_root: Optional[Path] = None,
     ) -> RepairResult:
         """Converts this health report and any performed repair actions into a RepairResult object."""
         checks_list = [
@@ -429,6 +470,7 @@ class WorkspaceHealthReport:
             dry_run=dry_run,
             actions_performed=list(actions),
             checks=checks_list,
+            drift_root=drift_root,
         )
 
 
@@ -455,7 +497,6 @@ class PackageHealthResult(SerializableModel):
     stderr: str = ""
     duration_ms: float = 0.0
     hook_path: Optional[str] = None
-    target_directory: Optional[str] = None
     error_message: Optional[str] = None
 
 
@@ -573,51 +614,356 @@ class CloneResult(SerializableModel):
 # Primitive: Direct Lifecycle Hook Execution
 # =============================================================================
 
+@dataclass(frozen=True)
+class CommandStepResult:
+    """Self-contained execution outcome of a single HookCommand.
+
+    Attributes:
+        resolved_target: Resolved hook script or binary Path (may differ from command[0]
+            when wrapped by a script interpreter such as powershell.exe or /bin/bash).
+        command: Full execution command token sequence passed to the OS process.
+        cwd: Working directory in which the command executed.
+    """
+    resolved_target: Path
+    command: Tuple[str, ...]
+    cwd: Path
+    exit_code: int = 0
+    duration_ms: float = 0.0
+    stdout: str = ""
+    stderr: str = ""
+    timed_out: bool = False
+    error: Optional[Exception] = field(default=None, repr=False, compare=False)
+
+    @property
+    def is_success(self) -> bool:
+        return self.exit_code == 0 and not self.timed_out and self.error is None
+
+    @property
+    def display_command(self) -> str:
+        return shlex.join(self.command)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "resolved_target": self.resolved_target.as_posix(),
+            "command": list(self.command),
+            "cwd": self.cwd.as_posix(),
+            "exit_code": self.exit_code,
+            "duration_ms": self.duration_ms,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "timed_out": self.timed_out,
+        }
+
+
 @dataclass
 class HookResult(SerializableModel):
-    """Structured result for drift hook execution."""
-    command: str = "hook"
-    package: str = ""
-    hook_name: str = ""
+    """Structured result for lifecycle or custom hook execution across a sequence of CommandStepResults."""
+    COMMAND_NAME: ClassVar[str] = "hook"
+
+    package: str
+    hook_name: str
+    tier: PackageTier
+    pkg_tier_dir: Path
     status: str = "SUCCESS"  # "SUCCESS", "SKIPPED", "FAILED"
-    exit_code: int = 0
-    hook_path: Optional[str] = None
-    cwd: Optional[str] = None
-    hook_base_dir: Optional[str] = None
-    sudo: bool = False
-    duration_ms: float = 0.0
-    stdout: Optional[str] = None
-    stderr: Optional[str] = None
+    steps: List[CommandStepResult] = field(default_factory=list)
     error_message: Optional[str] = None
 
     def __bool__(self) -> bool:
         """Returns True if the hook executed successfully, False if skipped or failed."""
         return self.status == "SUCCESS"
 
+    @property
+    def duration_ms(self) -> float:
+        """Total execution duration in milliseconds across all executed steps."""
+        return sum(map(lambda s: s.duration_ms, self.steps))
+
+    @property
+    def exit_code(self) -> int:
+        """Exit code of the last executed command step (or 0 if no steps ran)."""
+        return branch(bool(self.steps), lambda: self.steps[-1].exit_code, lambda: 0)
+
+    @property
+    def stdout(self) -> str:
+        """Aggregated standard output across all executed command steps."""
+        return "".join(map(lambda s: s.stdout, self.steps))
+
+    @property
+    def stderr(self) -> str:
+        """Aggregated standard error across all executed command steps."""
+        return "".join(map(lambda s: s.stderr, self.steps))
+
+    @property
+    def timed_out(self) -> bool:
+        """Returns True if any command step timed out."""
+        return any(map(lambda s: s.timed_out, self.steps))
+
+    @property
+    def hook_path(self) -> Optional[str]:
+        """Human-readable summary of executed command(s) derived from steps."""
+        return branch(
+            not self.steps,
+            lambda: None,
+            len(self.steps) == 1 and len(self.steps[0].command) <= 1,
+            lambda: self.steps[0].resolved_target.as_posix(),
+            lambda: "; ".join(map(lambda s: s.display_command, self.steps)),
+        )
+
     @classmethod
     def skipped(
         cls,
-        package: str = "",
-        hook_name: str = "",
-        cwd: Optional[Union[str, Path]] = None,
-        hook_base_dir: Optional[Union[str, Path]] = None,
+        package: str,
+        hook_name: str,
+        tier: PackageTier,
+        pkg_tier_dir: Path,
     ) -> HookResult:
         """Constructs a HookResult with status SKIPPED."""
         return cls(
-            command="hook",
             package=package,
             hook_name=hook_name,
+            tier=tier,
+            pkg_tier_dir=pkg_tier_dir,
             status="SKIPPED",
-            exit_code=0,
-            cwd=when_not_none(cwd, as_posix),
-            hook_base_dir=when_not_none(hook_base_dir, as_posix),
-            duration_ms=0.0,
         )
+
+    @classmethod
+    def skipped_spec(cls, spec: HookSpec) -> HookResult:
+        """Constructs a SKIPPED HookResult directly from a HookSpec."""
+        return cls.skipped(
+            package=spec.ctx.package_name,
+            hook_name=spec.hook_name,
+            tier=spec.tier,
+            pkg_tier_dir=spec.pkg_tier_dir,
+        )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "command": self.COMMAND_NAME,
+            "package": self.package,
+            "hook_name": self.hook_name,
+            "status": self.status,
+            "tier": self.tier.value,
+            "pkg_tier_dir": self.pkg_tier_dir.as_posix(),
+            "exit_code": self.exit_code,
+            "duration_ms": self.duration_ms,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "error_message": self.error_message,
+            "steps": list(map(lambda s: s.to_dict(), self.steps)),
+        }
 
     def format_text(self) -> str:
         """Formats a human-readable summary of hook execution."""
-        if self.status == "SUCCESS":
-            return f"✨ Successfully executed hook '{self.hook_name}' for package '{self.package}' ({self.duration_ms:.1f}ms)!"
-        elif self.status == "SKIPPED":
-            return f"⏭️ Skipped hook '{self.hook_name}' for package '{self.package}'."
-        return f"❌ Failed to execute hook '{self.hook_name}' for package '{self.package}': {self.error_message}"
+        return choose(
+            self.status == "SUCCESS",
+            f"✨ Successfully executed hook '{self.hook_name}' for package '{self.package}' ({self.duration_ms:.1f}ms)!",
+            self.status == "SKIPPED",
+            f"⏭️ Skipped hook '{self.hook_name}' for package '{self.package}'.",
+            f"❌ Failed to execute hook '{self.hook_name}' for package '{self.package}': {self.error_message}",
+        )
+
+
+# =============================================================================
+# Shell Tab-Completion Result Models (`drift complete`)
+# =============================================================================
+
+
+@dataclass
+class InstalledCompletionEntry(SerializableModel):
+    """Single installed shell completion script destination record."""
+
+    shell: str
+    path: Path
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates InstalledCompletionEntry invariants:
+        - `shell` must be a non-empty `str`.
+        - `path` must be a non-partially-anchored `Path`.
+        """
+        errors = tuple(
+            filter(
+                None,
+                (
+                    choose(
+                        not isinstance(self.shell, str) or not self.shell.strip(),
+                        "InstalledCompletionEntry.shell must be a non-empty string.",
+                        None,
+                    ),
+                    choose(
+                        not isinstance(self.path, Path) or check_is_partially_anchored_path(self.path),
+                        "InstalledCompletionEntry.path must be a relative or valid absolute Path.",
+                        None,
+                    ),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+
+@dataclass
+class CompletionScriptResult(SerializableModel):
+    """Result container for read-only shell completion script generation (`drift complete [shell]`)."""
+
+    command: str = "complete"
+    status: str = "SUCCESS"
+    shell: str = ""
+    script: str = ""
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates CompletionScriptResult invariants:
+        - `command`, `status`, `shell`, and `script` must all be `str` instances, with non-empty `shell` and `script`.
+        """
+        errors = tuple(
+            filter(
+                None,
+                (
+                    choose(not isinstance(self.command, str) or not self.command, "CompletionScriptResult.command must be a non-empty string.", None),
+                    choose(not isinstance(self.status, str) or not self.status, "CompletionScriptResult.status must be a non-empty string.", None),
+                    choose(not isinstance(self.shell, str) or not self.shell.strip(), "CompletionScriptResult.shell must be a non-empty string.", None),
+                    choose(not isinstance(self.script, str) or not self.script, "CompletionScriptResult.script must be a non-empty string.", None),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+    def format_text(self) -> str:
+        """Returns the raw generated completion script text for stdout emission."""
+        return self.script
+
+
+@dataclass
+class CompletionInstallResult(SerializableModel):
+    """Result container for installing shell completion scripts (`drift complete [shell] --install`)."""
+
+    command: str = "complete"
+    status: str = "SUCCESS"
+    installed: Tuple[InstalledCompletionEntry, ...] = ()
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates CompletionInstallResult invariants:
+        - `command` and `status` must be non-empty `str` instances.
+        - `installed` must be a `tuple` of `InstalledCompletionEntry` instances.
+        """
+        valid_entries = isinstance(self.installed, tuple) and all(
+            isinstance(item, InstalledCompletionEntry) for item in self.installed
+        )
+        errors = tuple(
+            filter(
+                None,
+                (
+                    choose(not isinstance(self.command, str) or not self.command, "CompletionInstallResult.command must be a non-empty string.", None),
+                    choose(not isinstance(self.status, str) or not self.status, "CompletionInstallResult.status must be a non-empty string.", None),
+                    choose(
+                        not valid_entries,
+                        "CompletionInstallResult.installed must be a tuple of InstalledCompletionEntry objects.",
+                        None,
+                    ),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+    def format_text(self) -> str:
+        """Formats installed completion file paths and shell-specific setup hints."""
+        installed_lines = map(
+            lambda item: f"✨ Installed {item.shell} completion script to:\n   {item.path.as_posix()}",
+            self.installed,
+        )
+        zsh_note = choose(
+            any(map(lambda item: item.shell == "zsh", self.installed)),
+            (
+                "\n💡 [NOTE for Zsh]: Ensure your ~/.zshrc contains the following before compinit:\n"
+                "   fpath=(~/.local/share/zsh/site-functions $fpath)\n"
+                "   autoload -Uz compinit && compinit",
+            ),
+            (),
+        )
+        nu_note = choose(
+            any(map(lambda item: item.shell in ("nu", "nushell"), self.installed)),
+            (
+                "\n💡 [NOTE for Nushell]: Ensure your ~/.config/nushell/config.nu contains:\n"
+                "   use ~/.config/nushell/completions/drift.nu *",
+            ),
+            (),
+        )
+        return "\n".join(chain(installed_lines, zsh_note, nu_note))
+
+
+@dataclass
+class InitResult(SerializableModel):
+    """Structured result for `drift init`."""
+
+    drift_root: Path
+    command: str = "init"
+    status: str = "SUCCESS"
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates InitResult invariants:
+        - `drift_root` must be a strictly absolute `Path`.
+        - `command` and `status` must be non-empty `str` instances.
+        """
+        assert_valid_drift_root(self.drift_root, "InitResult")
+        errors = tuple(
+            filter(
+                None,
+                (
+                    choose(not isinstance(self.command, str) or not self.command, "InitResult.command must be a non-empty string.", None),
+                    choose(not isinstance(self.status, str) or not self.status, "InitResult.status must be a non-empty string.", None),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+
+@dataclass
+class CommitResult(SerializableModel):
+    """Structured result for `drift render-commit` and `drift install-commit`."""
+
+    command: str
+    committed: bool = False
+    message: str = ""
+    packages: Tuple[str, ...] = ()
+    status: str = "SUCCESS"
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates CommitResult invariants:
+        - `command` and `status` must be non-empty `str` instances.
+        - `committed` must be a `bool` instance.
+        - `message` must be a `str` instance.
+        - `packages` must be a `tuple` of non-empty `str` instances.
+        """
+        valid_pkgs = isinstance(self.packages, tuple) and all(
+            isinstance(p, str) and bool(p) for p in self.packages
+        )
+        errors = tuple(
+            filter(
+                None,
+                (
+                    choose(not isinstance(self.command, str) or not self.command, "CommitResult.command must be a non-empty string.", None),
+                    choose(not isinstance(self.status, str) or not self.status, "CommitResult.status must be a non-empty string.", None),
+                    *check_bool_fields(self, ("committed",), prefix="CommitResult."),
+                    choose(not isinstance(self.message, str), "CommitResult.message must be a string.", None),
+                    choose(not valid_pkgs, "CommitResult.packages must be a tuple of non-empty strings.", None),
+                ),
+            )
+        )
+        if errors:
+            raise ConfigError("\n".join(errors))

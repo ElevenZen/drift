@@ -75,7 +75,7 @@ class CompletionSchema:
 
 LIFECYCLE_HOOKS: List[Choice] = [
     Choice("probe", "Run pre-flight dynamic requirement probe"),
-    Choice("pre_source", "Run before reading source templates"),
+    Choice("prepare_source", "Run before reading source templates"),
     Choice("post_render", "Run after sandbox compilation"),
     Choice("pre_install", "Run before first-time installation"),
     Choice("post_install", "Run after successful first-time installation"),
@@ -109,9 +109,10 @@ INSTALL_METHODS: List[Choice] = [
     Choice("copy", "Direct physical copy deployment (ideal for system configs)"),
 ]
 
-PACKAGE_STAGES: List[Choice] = [
-    Choice("install", "Read health hook from install/ directory (default)"),
-    Choice("source", "Read and render health hook from src/ directory"),
+PACKAGE_TIERS: List[Choice] = [
+    Choice("install", "Read hook from install/ directory (default)"),
+    Choice("render", "Read compiled hook from render/ directory"),
+    Choice("source", "Read and render hook from src/ directory"),
 ]
 
 ROLLBACK_POLICIES: List[Choice] = [
@@ -127,6 +128,7 @@ SHELLS: List[Choice] = [
     Choice("zsh", "Z Shell completion script with rich descriptions"),
     Choice("fish", "Fish Shell declarative completion script"),
     Choice("nu", "Nushell custom completion script"),
+    Choice("nushell", "Alias for 'nu': Nushell custom completion script"),
 ]
 
 GLOBAL_OPTIONS: List[OptionSpec] = [
@@ -523,18 +525,18 @@ def build_completion_schema() -> CompletionSchema:
                 options=[
                     OptionSpec(
                         flags=["-t", "--timeout"],
-                        description="Custom execution timeout in seconds per probe (default: package hook timeout or 120s)",
+                        description="Custom execution timeout in seconds per probe, or -1 to disable timeout (default: package hook timeout or 120s)",
                         takes_value=True,
-                        type=int,
+                        type=float,
                         default=None
                     ),
                     OptionSpec(
-                        flags=["--from-stage", "--from"],
-                        dest="from_stage",
-                        description="Directory base to load health probe from ('install' or 'source')",
+                        flags=["--from-tier", "--from"],
+                        dest="from_tier",
+                        description="Directory tier to load health probe from ('install', 'render', or 'source')",
                         takes_value=True,
                         type=str,
-                        choices=PACKAGE_STAGES,
+                        choices=PACKAGE_TIERS,
                         default="install"
                     ),
                 ]
@@ -697,11 +699,11 @@ def build_completion_schema() -> CompletionSchema:
             ),
             "complete": CommandSpec(
                 name="complete",
-                description="Generate interactive shell tab-completion scripts for bash, zsh, or fish",
+                description="Generate interactive shell tab-completion scripts for bash, zsh, fish, or nu",
                 positionals=[
                     PositionalSpec(
                         name="shell",
-                        description="Target shell (bash, zsh, or fish). If omitted, automatically detects active shell from $SHELL",
+                        description="Target shell (bash, zsh, fish, or nu/nushell). If omitted, automatically detects active shell from $SHELL / $NU_VERSION",
                         source_type=SourceType.FIXED_CHOICES,
                         choices=SHELLS,
                         nargs="?",
@@ -768,7 +770,7 @@ def build_completion_schema() -> CompletionSchema:
                     ),
                     OptionSpec(
                         flags=["--with-hooks", "--with-hook"],
-                        description="Execute pre-flight requirement probes (probe) and dynamic source generators (pre_source) during dry-run render planning",
+                        description="Execute pre-flight requirement probes (probe) and dynamic source generators (prepare_source) during dry-run render planning",
                         dest="with_hooks",
                         mutex_group="hooks_mode",
                     ),
@@ -823,6 +825,11 @@ def build_completion_schema() -> CompletionSchema:
                         flags=["-n", "--dry-run"],
                         description="Simulate staging changes from render/ to install/ without modifying files or state registry",
                         dest="dry_run"
+                    ),
+                    OptionSpec(
+                        flags=["--no-hooks", "--no-hook"],
+                        description="Skip lifecycle hook pre-flight existence assertions during staging",
+                        dest="no_hooks"
                     ),
                 ]
             ),
@@ -898,7 +905,7 @@ def build_completion_schema() -> CompletionSchema:
             ),
             "hook": CommandSpec(
                 name="hook",
-                description="(Low-Level) Trigger a specific lifecycle hook script for a single package",
+                description="(Low-Level) Trigger a specific lifecycle or custom hook script for a single package",
                 positionals=[
                     PositionalSpec(
                         name="package",
@@ -908,20 +915,21 @@ def build_completion_schema() -> CompletionSchema:
                     ),
                     PositionalSpec(
                         name="hook_name",
-                        description="Name of the lifecycle hook to execute",
+                        description="Name of the lifecycle or custom hook to execute",
                         source_type=SourceType.FIXED_CHOICES,
                         choices=LIFECYCLE_HOOKS,
-                        required=True
+                        required=True,
+                        allow_free_text=True,
                     )
                 ],
                 options=[
                     OptionSpec(
-                        flags=["--from-stage", "--from"],
-                        dest="from_stage",
-                        description="Directory base to load hook from ('install' or 'source')",
+                        flags=["--from-tier", "--from"],
+                        dest="from_tier",
+                        description="Directory tier to load hook from ('install', 'render', or 'source')",
                         takes_value=True,
                         type=str,
-                        choices=PACKAGE_STAGES,
+                        choices=PACKAGE_TIERS,
                         default=None
                     ),
                 ]

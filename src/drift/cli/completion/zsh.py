@@ -174,7 +174,8 @@ class ZshGenerator:
             "            subcommands=(",
         ])
 
-        for cmd in self.schema.commands.values():
+        visible_commands = {k: v for k, v in self.schema.commands.items() if not v.hidden}
+        for cmd in visible_commands.values():
             desc = self._escape_zsh_desc(cmd.description)
             lines.append(f"                '{cmd.name}:{desc}'")
 
@@ -186,7 +187,7 @@ class ZshGenerator:
             "            case $line[1] in",
         ])
 
-        for cmd_name, cmd in self.schema.commands.items():
+        for cmd_name, cmd in visible_commands.items():
             lines.append(f"                {cmd_name})")
             lines.append(f"                    _arguments -s \\")
 
@@ -229,6 +230,8 @@ class ZshGenerator:
         # Gather all distinct choice sets
         choice_sets: Dict[str, List[Choice]] = {}
         for cmd in self.schema.commands.values():
+            if cmd.hidden:
+                continue
             for pos in cmd.positionals:
                 if pos.source_type == SourceType.FIXED_CHOICES and pos.choices:
                     key = pos.name

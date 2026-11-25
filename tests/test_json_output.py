@@ -38,15 +38,18 @@ class TestResultModels(unittest.TestCase):
     """Unit tests for result models and serialization."""
 
     def test_serialization_primitives(self) -> None:
+        ws_root = Path("/workspace").resolve()
+        host_home = Path("/home/user").resolve()
         plan = PackageInstallPlan(
             package="zsh",
-            target_directory="/home/user",
+            drift_root=ws_root,
+            target_directory=host_home.as_posix(),
             install_method=InstallMethod.SYMLINK,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.CREATE_SYMLINK,
-                    src_path=Path("/workspace/install/zsh/dot-zshrc"),
-                    dst_path=Path("/home/user/.zshrc"),
+                    src_path=ws_root / "install/zsh/dot-zshrc",
+                    dst_path=host_home / ".zshrc",
                 )
             ],
             hooks_to_trigger=["pre_install", "post_install"],
@@ -59,8 +62,8 @@ class TestResultModels(unittest.TestCase):
         self.assertEqual(data["package"], "zsh")
         self.assertEqual(len(data["plan"]["actions"]), 1)
         self.assertEqual(data["plan"]["actions"][0]["action_type"], "CREATE_SYMLINK")
-        self.assertEqual(data["plan"]["actions"][0]["src_path"], "/workspace/install/zsh/dot-zshrc")
-        self.assertEqual(data["plan"]["actions"][0]["dst_path"], "/home/user/.zshrc")
+        self.assertEqual(data["plan"]["actions"][0]["src_path"], f"{ws_root.as_posix()}/install/zsh/dot-zshrc")
+        self.assertEqual(data["plan"]["actions"][0]["dst_path"], f"{host_home.as_posix()}/.zshrc")
 
         json_str = pkg_res.to_json()
         parsed = json.loads(json_str)
@@ -69,24 +72,27 @@ class TestResultModels(unittest.TestCase):
         self.assertEqual(parsed["plan"]["actions"][0]["action_type"], "CREATE_SYMLINK")
 
     def test_install_plan_format_text(self) -> None:
+        ws_root = Path("/workspace").resolve()
+        host_home = Path("/home/user").resolve()
         plan = PackageInstallPlan(
             package="zsh",
-            target_directory="/home/user",
+            drift_root=ws_root,
+            target_directory=host_home.as_posix(),
             install_method=InstallMethod.SYMLINK,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.ENSURE_DIR,
-                    dst_path=Path("/home/user/.config"),
+                    dst_path=host_home / ".config",
                 ),
                 NormalFileAction(
                     action_type=FileActionType.CREATE_SYMLINK,
-                    src_path=Path("/workspace/install/zsh/dot-zshrc"),
-                    dst_path=Path("/home/user/.zshrc"),
+                    src_path=ws_root / "install/zsh/dot-zshrc",
+                    dst_path=host_home / ".zshrc",
                 ),
                 NormalFileAction(
                     action_type=FileActionType.BACKUP_OVERWRITE,
-                    src_path=Path("/home/user/.zshrc"),
-                    dst_path=Path("/workspace/backup/zsh/overwritten/dot-zshrc"),
+                    src_path=host_home / ".zshrc",
+                    dst_path=ws_root / "backup/zsh/overwritten/dot-zshrc",
                     reason="Pre-existing file collision",
                 ),
             ],
@@ -94,7 +100,7 @@ class TestResultModels(unittest.TestCase):
         )
         plan_text = plan.format_text()
         self.assertIn("Package 'zsh':", plan_text)
-        self.assertIn("Target: /home/user", plan_text)
+        self.assertIn(f"Target: {host_home.as_posix()}", plan_text)
         self.assertIn("Method: symlink", plan_text)
         self.assertIn("[ENSURE_DIR]", plan_text)
         self.assertIn("[CREATE_SYMLINK]", plan_text)
@@ -140,10 +146,27 @@ class TestResultModels(unittest.TestCase):
         self.assertEqual(parsed["failure"]["recommended_command"], "drift adopt nvim")
 
     def test_uninstall_result_iteration(self) -> None:
+        ws_root = Path("/workspace").resolve()
+        host_test = Path("/home/test").resolve()
         un = UninstallResult(
             packages=[
-                PackageUninstallResult(plan=PackageUninstallPlan(package="pkg_a", install_method=InstallMethod.SYMLINK, target_directory="/home/test")),
-                PackageUninstallResult(plan=PackageUninstallPlan(package="pkg_b", install_method=InstallMethod.COPY, target_directory="/home/test"), status="FAILED"),
+                PackageUninstallResult(
+                    plan=PackageUninstallPlan(
+                        package="pkg_a",
+                        drift_root=ws_root,
+                        install_method=InstallMethod.SYMLINK,
+                        target_directory=host_test.as_posix(),
+                    )
+                ),
+                PackageUninstallResult(
+                    plan=PackageUninstallPlan(
+                        package="pkg_b",
+                        drift_root=ws_root,
+                        install_method=InstallMethod.COPY,
+                        target_directory=host_test.as_posix(),
+                    ),
+                    status="FAILED",
+                ),
             ]
         )
         # Verify backward compatibility iteration
@@ -152,22 +175,26 @@ class TestResultModels(unittest.TestCase):
         self.assertEqual(len(un), 1)
 
     def test_add_resource_result_serialization(self) -> None:
+        ws_root = Path("/workspace").resolve()
+        host_home = Path("/home/user").resolve()
+        zshrc_posix = f"{host_home.as_posix()}/.zshrc"
         plan = AddResourcePlan(
             package="zsh",
-            src_dir_to_render=Path("/workspace/src/zsh"),
-            target_base=Path("/home/user"),
+            drift_root=ws_root,
+            src_dir_to_render=ws_root / "src/zsh",
+            target_base=host_home,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.CREATE_COPY,
-                    src_path=Path("/home/user/.zshrc"),
-                    dst_path=Path("/workspace/src/zsh/dot-zshrc"),
+                    src_path=host_home / ".zshrc",
+                    dst_path=ws_root / "src/zsh/dot-zshrc",
                 )
             ],
             dry_run=True,
         )
         res = AddResourceResult(
             package="zsh",
-            imported_files=["/home/user/.zshrc"],
+            imported_files=[zshrc_posix],
             dry_run=True,
             plan=plan,
         )
@@ -175,11 +202,11 @@ class TestResultModels(unittest.TestCase):
         self.assertEqual(data["command"], "add")
         self.assertEqual(data["package"], "zsh")
         self.assertTrue(data["dry_run"])
-        self.assertEqual(data["imported_files"], ["/home/user/.zshrc"])
+        self.assertEqual(data["imported_files"], [zshrc_posix])
         self.assertEqual(data["plan"]["package"], "zsh")
         self.assertEqual(len(data["plan"]["actions"]), 1)
-        self.assertEqual(data["plan"]["actions"][0]["src_path"], "/home/user/.zshrc")
-        self.assertEqual(data["plan"]["actions"][0]["dst_path"], "/workspace/src/zsh/dot-zshrc")
+        self.assertEqual(data["plan"]["actions"][0]["src_path"], zshrc_posix)
+        self.assertEqual(data["plan"]["actions"][0]["dst_path"], f"{ws_root.as_posix()}/src/zsh/dot-zshrc")
         parsed = json.loads(res.to_json())
         self.assertEqual(parsed["plan"]["actions"][0]["action_type"], "CREATE_COPY")
 
@@ -430,5 +457,74 @@ failure_is_fatal = true
         self.assertIsNotNone(parsed["failure"])
         self.assertEqual(parsed["failure"]["requires_rollback"], False)
         self.assertEqual(parsed["failure"]["recommended_command"], "drift deploy")
+
+    def test_init_and_commit_commands_emit_valid_json_on_both_backends(self) -> None:
+        """Verifies Q5A: init, render-commit, install-commit, stage, plan, enable, and disable emit valid structured JSON on both CLI backends."""
+        from drift.cli.argparse_backend import run_argparse_cli
+
+        for idx, runner in enumerate((main, run_argparse_cli)):
+            with tempfile.TemporaryDirectory() as td:
+                ws_dir = Path(td).resolve() / f"ws_{idx}"
+                ws_dir.mkdir(parents=True, exist_ok=True)
+
+                # 1. drift init --json
+                out_init = StringIO()
+                with patch("sys.stdout", out_init), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "init", "--json"])
+                init_json = json.loads(out_init.getvalue().strip())
+                self.assertEqual(init_json["command"], "init")
+                self.assertEqual(init_json["status"], "SUCCESS")
+                self.assertEqual(init_json["drift_root"], ws_dir.as_posix())
+
+                # Set git identity in render/ and install/ for isolated commit tests
+                for sub in ("render", "install"):
+                    subprocess.run(["git", "config", "user.name", "Test User"], cwd=ws_dir / sub, check=True, capture_output=True)
+                    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws_dir / sub, check=True, capture_output=True)
+
+                # Create & enable package
+                with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "new", "pkg_j", "--json"])
+                (ws_dir / "src" / "pkg_j" / "a.txt").write_text("hello", encoding="utf-8")
+
+                out_en = StringIO()
+                with patch("sys.stdout", out_en), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "enable", "pkg_j", "--json"])
+                self.assertEqual(json.loads(out_en.getvalue().strip())["status"], "SUCCESS")
+
+                # plan --json
+                out_plan = StringIO()
+                with patch("sys.stdout", out_plan), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "plan", "pkg_j", "--json"])
+                self.assertEqual(json.loads(out_plan.getvalue().strip())["command"], "plan")
+
+                # render + render-commit --json
+                with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "render", "pkg_j", "--json"])
+                out_rc = StringIO()
+                with patch("sys.stdout", out_rc), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "render-commit", "pkg_j", "-m", "rc msg", "--json"])
+                rc_json = json.loads(out_rc.getvalue().strip())
+                self.assertEqual(rc_json["command"], "render-commit")
+                self.assertTrue(rc_json["committed"])
+                self.assertEqual(rc_json["packages"], ["pkg_j"])
+
+                # stage --json + install-commit --json
+                out_st = StringIO()
+                with patch("sys.stdout", out_st), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "stage", "pkg_j", "--json"])
+                self.assertEqual(json.loads(out_st.getvalue().strip())["command"], "stage")
+
+                out_ic = StringIO()
+                with patch("sys.stdout", out_ic), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "install-commit", "pkg_j", "-m", "ic msg", "--json"])
+                ic_json = json.loads(out_ic.getvalue().strip())
+                self.assertEqual(ic_json["command"], "install-commit")
+                self.assertTrue(ic_json["committed"])
+
+                # disable --json
+                out_dis = StringIO()
+                with patch("sys.stdout", out_dis), patch("sys.stderr", StringIO()):
+                    runner(["-C", ws_dir.as_posix(), "disable", "pkg_j", "--json"])
+                self.assertEqual(json.loads(out_dis.getvalue().strip())["status"], "SUCCESS")
 
 

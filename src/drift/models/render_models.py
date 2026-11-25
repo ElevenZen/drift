@@ -15,7 +15,7 @@ from ..core.file_action import (
     rebase_file_action,
 )
 from ..core.mixins import AlwaysTruthy
-from ..core.serialization import SerializableModel
+from ..core.serialization import SerializableModel, assert_valid_drift_root
 
 if TYPE_CHECKING:
     from ..config.workspace_config import SettingsConfig
@@ -38,17 +38,18 @@ class RenderOptions(AlwaysTruthy):
     flags: Optional[HookExecFlags] = None
 
     def get_hook_flags(self, settings: Optional[SettingsConfig] = None) -> HookExecFlags:
-        """Derives HookExecFlags, assigning dry_run and no_cache from RenderOptions to HookExecFlags.
+        """Derives HookExecFlags, assigning dry_run and no_cache from RenderOptions without clobbering explicit flags.
 
         When flags is not explicitly specified, defaults no_hooks to True in dry_run mode
         (zero mutation simulation), and False in normal mode.
         """
-        from ..hooks.lifecycle_hooks import HookExecFlags
-        return HookExecFlags.resolve(
+        from ..hooks.lifecycle_hooks import resolve_options_hook_flags
+        return resolve_options_hook_flags(
             self.flags,
             settings=settings,
-            fallback=HookExecFlags(no_hooks=self.dry_run),
-            override=HookExecFlags(no_cache=self.no_cache, dry_run=self.dry_run),
+            dry_run=self.dry_run,
+            no_cache=self.no_cache,
+            fallback_no_hooks=self.dry_run,
         )
 
     @classmethod
@@ -78,12 +79,20 @@ class RenderOptions(AlwaysTruthy):
 @dataclass
 class PackageRenderResult(SerializableModel):
     package: str
+    drift_root: Path = field(repr=False, metadata={"serialize": False})
     status: str = "SUCCESS"  # "SUCCESS", "SKIPPED", "FAILED", "UP_TO_DATE"
     actions: List[FileAction] = field(default_factory=list)
     rendered_files: List[str] = field(default_factory=list)
     copied_static_files: List[str] = field(default_factory=list)
     skip_reason: Optional[str] = None
     error: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates PackageRenderResult invariants: `drift_root` must be a strictly absolute `Path`."""
+        assert_valid_drift_root(self.drift_root, "PackageRenderResult")
 
     @property
     def is_success(self) -> bool:
@@ -102,7 +111,7 @@ class PackageRenderResult(SerializableModel):
             actions=[rebase_file_action(a, old_base, new_base) for a in self.actions],
         )
 
-    def format_text(self, drift_root: Optional[Path] = None, verbose: bool = False) -> str:
+    def format_text(self, verbose: bool = False) -> str:
         """Formats the render plan for human-readable terminal output."""
         lines = [f"📦 Package '{self.package}':"]
         display_actions = filter_display_actions(self.actions, verbose=verbose)
@@ -110,7 +119,7 @@ class PackageRenderResult(SerializableModel):
             lines.append("  Render Actions: (None)")
         else:
             lines.append("  Render Actions:")
-            lines.extend(format_action_line(action, drift_root=drift_root) for action in display_actions)
+            lines.extend(format_action_line(action, drift_root=self.drift_root) for action in display_actions)
         lines.append(f" Summary: {format_action_summary(self.actions)}")
         return "\n".join(lines)
 
@@ -124,7 +133,7 @@ class RenderResult(SerializableModel):
     error_message: Optional[str] = None
     dry_run: bool = False
 
-    def format_text(self, drift_root: Optional[Path] = None, verbose: bool = False) -> str:
+    def format_text(self, verbose: bool = False) -> str:
         """Formats the render result for human-readable terminal output."""
         if not self.packages:
             if self.dry_run:
@@ -136,7 +145,7 @@ class RenderResult(SerializableModel):
                 "=" * 60,
             ]
             for pkg_res in self.packages:
-                lines.append(pkg_res.format_text(drift_root, verbose=verbose))
+                lines.append(pkg_res.format_text(verbose=verbose))
                 lines.append("")
             total_actions = sum(len(p.actions) for p in self.packages)
             lines.append("=" * 60)

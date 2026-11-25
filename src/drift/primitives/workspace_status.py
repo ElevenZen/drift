@@ -88,7 +88,7 @@ def build_list_only_status(
     workspace_config: WorkspaceConfig,
     target_pkgs: Sequence[str] = ()
 ) -> StatusResult:
-    """Builds fast status result querying only StateRegistry metadata without render/diff."""
+    """Builds fast status result querying only StateRegistry metadata without render/diff (listing all installed packages when target_pkgs is empty)."""
     state_file = workspace_config.install_path / "state.toml"
     state_registry = load_state_registry(state_file)
 
@@ -129,7 +129,7 @@ def build_full_status(
     workspace_config: WorkspaceConfig,
     target_pkgs: Sequence[str] = (),
 ) -> StatusResult:
-    """Runs complete status audit across active packages with reverse-sync and render."""
+    """Runs complete status audit across targeted packages (or all active packages when target_pkgs is empty) with reverse-sync and render."""
     discovered_in_install = workspace_config.get_package_names_from_dir(workspace_config.install_path)
     discovered_in_src = workspace_config.get_package_names_from_source_dir()
     all_discovered = sorted(list(set(discovered_in_install) | set(discovered_in_src)))
@@ -217,7 +217,7 @@ def run_primitive_status(
     target_pkgs: Sequence[str] = (),
     list_only: bool = False,
 ) -> StatusResult:
-    """Orchestrates configuration status audit or fast metadata listing."""
+    """Orchestrates configuration status audit or fast metadata listing (targeting all active/installed packages when target_pkgs is empty)."""
     if list_only:
         return build_list_only_status(workspace_config, target_pkgs=target_pkgs)
     return build_full_status(workspace_config, target_pkgs=target_pkgs)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import List, Optional
 
 from ..core.file_action import (
@@ -14,17 +15,25 @@ from ..core.file_action import (
     format_action_summary,
     is_mutating_action,
 )
-from ..core.serialization import SerializableModel
+from ..core.serialization import SerializableModel, assert_valid_drift_root
 
 
 @dataclass
 class PackageReverseSyncPlan(SerializableModel):
     """Structured reverse-sync plan detailing planned filesystem operations to sync host back to install/."""
-    package: str = ""
+    package: str
+    drift_root: Path = field(repr=False, metadata={"serialize": False})
     target_directory: str = ""
     actions: List[FileAction] = field(default_factory=list)
     status: str = "PENDING"  # "PENDING", "SKIPPED", "FAILED"
     error: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates PackageReverseSyncPlan invariants: `drift_root` must be a strictly absolute `Path`."""
+        assert_valid_drift_root(self.drift_root, "PackageReverseSyncPlan")
 
     @property
     def created(self) -> List[FileAction]:
@@ -69,7 +78,7 @@ class PackageReverseSyncPlan(SerializableModel):
         else:
             lines.append("  Reverse Sync Actions:")
             for action in display_actions:
-                lines.append(format_action_line(action))
+                lines.append(format_action_line(action, drift_root=self.drift_root))
         lines.append(f"  Summary: {format_action_summary(self.actions)}")
         return "\n".join(lines)
 

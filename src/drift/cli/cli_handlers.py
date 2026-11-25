@@ -1,4 +1,6 @@
 import re
+from dataclasses import dataclass, replace
+from itertools import chain
 from pathlib import Path
 from typing import Optional, List, Any, Dict, Callable, Sequence
 
@@ -29,32 +31,82 @@ from .actions import (
     execute_complete,
     execute_install_stub,
 )
-from ..core.constants import InstallMethod, PackageStage, RollbackPolicy
+from ..core.constants import InstallMethod, PackageTier, RollbackPolicy
+from ..core.exceptions import ConfigError
+from ..core.mixins import AlwaysTruthy
+from ..hooks.lifecycle_hooks import HookExecFlags
 from ..models import WorkspaceDiffType
 from ..primitives.deploy_repo import DeployOptions
+from ..utils.config_utils import check_bool_fields, check_field_types
+from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.workspace_root import resolve_drift_workspace_root
 from .error_boundary import cli_error_boundary
 
 
-class DriftCLIContext:
-    """Unified CLI context helper holding configuration parameters and resolving directory root."""
-    def __init__(
+@dataclass(frozen=True)
+class DriftCLIContext(AlwaysTruthy):
+    """Immutable unified CLI context holding global flags and resolving workspace directory root."""
+    directory: Optional[str] = None
+    json_mode: bool = False
+    use_rich: bool = True
+    raw_errors: bool = False
+    verbose: bool = False
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates canonical DriftCLIContext invariants:
+        - `directory` must be `None` or a `str`.
+        - `json_mode`, `use_rich`, `raw_errors`, and `verbose` must all be strict `bool` instances.
+        Aggregates all violations and raises ConfigError.
+        """
+        dir_errs = check_field_types(
+            self,
+            (("directory", str),),
+            allow_none=True,
+            prefix="DriftCLIContext.",
+        )
+        bool_errs = check_bool_fields(
+            self,
+            ("json_mode", "use_rich", "raw_errors", "verbose"),
+            prefix="DriftCLIContext.",
+        )
+        errors = (*dir_errs, *bool_errs)
+        if errors:
+            raise ConfigError("\n".join(errors))
+
+    def with_subcommand_flags(
         self,
-        directory: Optional[str] = None,
         json_mode: bool = False,
-        use_rich: bool = True,
         raw_errors: bool = False,
         verbose: bool = False,
-    ) -> None:
-        self.directory: Optional[str] = directory
-        self.json_mode: bool = json_mode
-        self.use_rich: bool = use_rich
-        self.raw_errors: bool = raw_errors
-        self.verbose: bool = verbose
+        trace: bool = False,
+    ) -> "DriftCLIContext":
+        """Returns a rebound DriftCLIContext merging movable subcommand flags (or self when unchanged)."""
+        new_json = self.json_mode or json_mode
+        new_raw = self.raw_errors or raw_errors or trace
+        new_verbose = self.verbose or verbose or trace
+        if (
+            new_json == self.json_mode
+            and new_raw == self.raw_errors
+            and new_verbose == self.verbose
+        ):
+            return self
+        return replace(
+            self,
+            json_mode=new_json,
+            raw_errors=new_raw,
+            verbose=new_verbose,
+        )
 
     def get_start_dir(self) -> Path:
         """Returns the absolute start directory (``-C/--directory`` or the current working directory)."""
-        return Path(self.directory).resolve() if self.directory else Path.cwd().resolve()
+        return branch(
+            bool(self.directory),
+            lambda: Path(self.directory).resolve(),  # type: ignore[arg-type]
+            lambda: Path.cwd().resolve(),
+        )
 
     def get_drift_root(self) -> Path:
         """Resolves the drift workspace root: the nearest directory at or above the start directory
@@ -72,7 +124,7 @@ class DriftCLIContext:
                 return
             except ImportError:
                 pass
-        text = plain_text if plain_text is not None else re.sub(r"\[/?[\w\s=,#]+\]", "", rich_text)
+        text = when_none(plain_text, lambda: re.sub(r"\[/?[\w\s=,#]+\]", "", rich_text))
         print(text)
 
 
@@ -218,7 +270,8 @@ def handle_adopt(
     pkgs = packages or ()
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         if no_render and with_render:
-            raise ValueError("Cannot specify both --no-render and --with-render.")
+            from ..core.exceptions import ConfigError
+            raise ConfigError("Cannot specify both --no-render and --with-render.")
         drift_root = cli_ctx.get_drift_root()
         execute_adopt(
             drift_root=drift_root,
@@ -270,7 +323,7 @@ def handle_deploy(
     cli_ctx = _extract_cli_context(ctx)
     pkgs = packages or ()
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
-        resolved_rollback = RollbackPolicy.from_val(rollback) if rollback is not None else None
+        resolved_rollback = when_not_none(rollback, RollbackPolicy.from_val)
         drift_root = cli_ctx.get_drift_root()
         execute_deploy(
             drift_root,
@@ -307,6 +360,7 @@ def handle_plan(
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         if no_hooks and with_hooks:
             raise ValueError("Cannot specify both --no-hooks and --with-hooks.")
+        flags = HookExecFlags(streaming=not cli_ctx.json_mode, no_cache=no_cache)
         options = DeployOptions(
             force=force,
             adhoc=adhoc,
@@ -319,6 +373,7 @@ def handle_plan(
             dry_run=True,
             show_all=show_all,
             verbose=cli_ctx.verbose,
+            flags=flags,
         )
         drift_root = cli_ctx.get_drift_root()
         execute_plan(
@@ -334,16 +389,19 @@ def handle_plan(
 def handle_health(
     ctx: Any,
     packages: Optional[Sequence[str]] = None,
-    timeout: Optional[int] = None,
-    from_stage: str = "install",
+    timeout: Optional[float] = None,
+    from_tier: str = "install",
 ) -> None:
     """Run runtime health check probes on packages."""
     cli_ctx = _extract_cli_context(ctx)
     pkgs = packages or ()
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
-        resolved_stage = PackageStage.from_str(from_stage)
+        if timeout is not None:
+            from ..config.hook_models import _parse_single_timeout
+            _parse_single_timeout(timeout, "CLI --timeout", "")
+        resolved_tier = PackageTier.from_str(from_tier)
         drift_root = cli_ctx.get_drift_root()
-        execute_health(drift_root, pkgs, json_mode=cli_ctx.json_mode, verbose=cli_ctx.verbose, timeout=timeout, from_stage=resolved_stage)
+        execute_health(drift_root, pkgs, json_mode=cli_ctx.json_mode, verbose=cli_ctx.verbose, timeout=timeout, from_tier=resolved_tier)
 
 
 def handle_uninstall(
@@ -527,9 +585,9 @@ def handle_render_commit(
     """(Low-Level) Stage and commit compiled render sandbox changes."""
     cli_ctx = _extract_cli_context(ctx)
     pkgs = packages or ()
-    with cli_error_boundary(json_mode=False, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
+    with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         drift_root = cli_ctx.get_drift_root()
-        execute_render_commit(drift_root, message, pkgs)
+        execute_render_commit(drift_root, message, pkgs, json_mode=cli_ctx.json_mode)
 
 
 def handle_stage(
@@ -538,6 +596,7 @@ def handle_stage(
     force: bool = False,
     no_deps: bool = False,
     dry_run: bool = False,
+    no_hooks: bool = False,
 ) -> None:
     """(Low-Level) Stage compiled sandbox templates from render/ to install/ state database."""
     cli_ctx = _extract_cli_context(ctx)
@@ -551,6 +610,7 @@ def handle_stage(
             json_mode=cli_ctx.json_mode,
             no_deps=no_deps,
             dry_run=dry_run,
+            no_hooks=no_hooks,
             verbose=cli_ctx.verbose,
         )
 
@@ -569,7 +629,7 @@ def handle_apply(
     cli_ctx = _extract_cli_context(ctx)
     pkgs = packages or ()
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
-        resolved_rollback = RollbackPolicy.from_val(rollback) if rollback is not None else None
+        resolved_rollback = when_not_none(rollback, RollbackPolicy.from_val)
         drift_root = cli_ctx.get_drift_root()
         execute_apply(
             drift_root,
@@ -593,23 +653,23 @@ def handle_install_commit(
     """(Low-Level) Stage and commit install state directory changes."""
     cli_ctx = _extract_cli_context(ctx)
     pkgs = packages or ()
-    with cli_error_boundary(json_mode=False, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
+    with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         drift_root = cli_ctx.get_drift_root()
-        execute_install_commit(drift_root, message, pkgs)
+        execute_install_commit(drift_root, message, pkgs, json_mode=cli_ctx.json_mode)
 
 
 def handle_hook(
     ctx: Any,
     package: str,
     hook_name: str,
-    from_stage: Optional[str] = None
+    from_tier: Optional[str] = None
 ) -> None:
-    """(Low-Level) Trigger a specific lifecycle hook script for a single package."""
+    """(Low-Level) Trigger a specific lifecycle or custom hook script for a single package."""
     cli_ctx = _extract_cli_context(ctx)
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
-        resolved_stage = PackageStage.from_str(from_stage) if from_stage is not None else None
+        resolved_tier = when_not_none(from_tier, PackageTier.from_str)
         drift_root = cli_ctx.get_drift_root()
-        execute_hook(drift_root, package, hook_name, json_mode=cli_ctx.json_mode, from_stage=resolved_stage)
+        execute_hook(drift_root, package, hook_name, json_mode=cli_ctx.json_mode, from_tier=resolved_tier)
 
 
 def handle_install(

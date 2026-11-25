@@ -751,14 +751,14 @@ def try_derender_single_line(
 
     # Both `var_intervals` (R -> T tag restoration) and `host_edits` (R -> H static token edits)
     # are projected onto the shared token index axis `[start, end)` of `r_line.tokens`.
-    var_intervals = tuple(map(lambda op: SpliceSpan(
+    var_intervals: Tuple[SpliceSpan, ...] = tuple(map(lambda op: SpliceSpan(
             start=op.b_start,
             end=op.b_end,
             replacement=op.a_tokens,
         ),
         filter(lambda op: not op.is_equal, tr_ops),
     ))
-    host_edits = tuple(map(lambda op: SpliceSpan(
+    host_edits: Tuple[SpliceSpan, ...] = tuple(map(lambda op: SpliceSpan(
             start=op.a_start,
             end=op.a_end,
             replacement=op.b_tokens,

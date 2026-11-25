@@ -22,7 +22,7 @@ Pipeline Architecture:
             - If dry_run -> compiles inspectable PackageAdoptResult summaries (_dry_run_package_adopt [Layer 4])
             - Iterates over plan.package_plans:
                 execute_package_adopt(workspace_config, pkg_plan, options) [Layer 4]
-                    * trigger_pre_source_hook (when package has divergent drifts)
+                    * PackageHooks.trigger_prepare_source (when package has divergent drifts)
                     * handle_single_addition [Layer 3 -> Layer 2]
                     * handle_single_deletion [Layer 3 -> Layer 2]
                     * handle_single_rename [Layer 3 -> Layer 2]
@@ -182,6 +182,7 @@ def resolve_and_commit_converged_drifts(
 ) -> Dict[str, List[Path]]:
     """Dedicated entry point that plans adoption without reverse-sync, render, or patch generation, and executes only converged files.
 
+    When package_names is empty, inspects all active source packages.
     Not called by run_primitive_adopt_drifts (since normal adoption planning and execution
     already handle converged_files directly). Used by deploy_repo after reverse-sync to
     auto-resolve and commit converged files before checking for remaining divergent drift.
@@ -210,7 +211,7 @@ def prepare_adopt(
     package_names: Sequence[str] = (),
     options: Optional[AdoptOptions] = None,
 ) -> AdoptPlan:
-    """Synchronizes host changes, renders drifted templates, and creates an AdoptPlan."""
+    """Synchronizes host changes, renders drifted templates, and creates an AdoptPlan (targeting all drifted packages when package_names is empty)."""
     opts = options or AdoptOptions()
     if opts.no_render and opts.with_render:
         raise ValueError("Cannot specify both --no-render and --with-render.")
@@ -231,7 +232,7 @@ def prepare_adopt(
             workspace_config,
             pkg,
             skip_patches=opts.skip_patches,
-            pre_source_already_triggered=(pkg in rendered_pkg_set),
+            prepare_source_already_triggered=(pkg in rendered_pkg_set),
             force=opts.force,
         )
         for pkg in resolved_packages
@@ -313,7 +314,12 @@ def run_primitive_adopt_drifts(
             command="adopt",
             status=AdoptStatus.UP_TO_DATE,
             packages=[
-                PackageAdoptResult(package=p.package, status=AdoptStatus.UP_TO_DATE, plan=p)
+                PackageAdoptResult(
+                    package=p.package,
+                    status=AdoptStatus.UP_TO_DATE,
+                    dry_run=opts.dry_run,
+                    plan=p,
+                )
                 for p in plan.plans
             ],
             dry_run=opts.dry_run,
