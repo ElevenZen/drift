@@ -26,6 +26,7 @@ from .path_utils import (
     expand_path,
     is_relative_to,
 )
+from .toml_utils import format_toml_parse_error, parse_toml
 
 _T = TypeVar("_T")
 _K = TypeVar("_K", bound=Hashable)
@@ -522,6 +523,21 @@ def check_field_types(
         return None
 
     return tuple(filter(None, starmap(_check_one, field_specs)))
+
+
+def parse_config_toml(
+    content: str,
+    source_path: Optional[Path] = None,
+    *,
+    is_rendered_template: bool = False,
+) -> dict:
+    """Parses TOML configuration text, raising ConfigError with actionable diagnostics on syntax errors."""
+    try:
+        return parse_toml(content)
+    except ValueError as e:
+        raise ConfigError(
+            format_toml_parse_error(e, source_path=source_path, is_rendered_template=is_rendered_template)
+        ) from e
 
 
 def check_duplicate_keys(

@@ -41,6 +41,8 @@ Layer 3: Public Ingestion & Serialization Boundaries
     parse_toml(content) -> dict
         - Dispatches to stdlib `tomllib.loads` on Python >= 3.11
         - Delegates to `_parse_toml_fallback` on Python < 3.11
+    format_toml_parse_error(err, source_path=None, *, is_rendered_template=False) -> str
+        - Formats actionable TOML syntax diagnostics (adding Windows backslash-escape hints)
     dump_toml(data) -> str
         - Serializes top-level key-values followed by table sections
     merge_toml(dict_a, dict_b) -> dict
@@ -760,6 +762,47 @@ def _parse_toml_fallback(content: str) -> dict:
 # =============================================================================
 # Layer 3: Public Ingestion & Serialization Boundaries
 # =============================================================================
+
+
+_TOML_ESCAPE_ERR_RE = re.compile(
+    r"invalid hex value|unescaped '\\'|illegal character '\\'|unicode scalar value",
+    re.IGNORECASE,
+)
+
+
+def format_toml_parse_error(
+    err: Exception,
+    source_path: Optional[Path] = None,
+    *,
+    is_rendered_template: bool = False,
+) -> str:
+    """Formats a TOML parse failure with file provenance and Windows backslash-escape guidance."""
+    source_label = branch(
+        source_path is None,
+        lambda: "TOML",
+        is_rendered_template,
+        lambda: f"rendered TOML from template '{as_posix(source_path)}'",  # type: ignore[arg-type]
+        lambda: f"TOML in '{as_posix(source_path)}'",  # type: ignore[arg-type]
+    )
+    base_msg = f"Failed to parse {source_label}: {err}"
+    if not _TOML_ESCAPE_ERR_RE.search(str(err)):
+        return base_msg
+
+    hint = choose(
+        is_rendered_template,
+        (
+            "Hint: Double-quoted TOML strings (\"...\") treat backslashes (such as Windows paths like "
+            "'C:\\Users\\test_user') as escape sequences (for example, '\\U' begins a Unicode hex escape). "
+            "Use single-quoted TOML literal strings ('...'), forward slashes ('/'), '~/' paths, "
+            "or move '${VAR}' interpolation into a static '.toml' file instead of a rendered template."
+        ),
+        (
+            "Hint: Double-quoted TOML strings (\"...\") treat backslashes (such as Windows paths like "
+            "'C:\\Users\\test_user') as escape sequences (for example, '\\U' begins a Unicode hex escape). "
+            "Use forward slashes ('/'), double backslashes ('\\\\'), or single-quoted TOML literal strings ('...')."
+        ),
+    )
+    return f"{base_msg}\n{hint}"
 
 
 def parse_toml(content: str) -> dict:

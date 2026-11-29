@@ -49,8 +49,8 @@ from ..utils.env_utils import (
     parse_env_dict,
     resolve_env_configs,
 )
+from ..utils.config_utils import parse_config_toml
 from ..utils.func_utils import branch, star_filter
-from ..utils.toml_utils import parse_toml
 from .package_config import PackageConfig
 
 if TYPE_CHECKING:
@@ -123,7 +123,7 @@ def load_package_config_rendered(
     if not package_toml_path.exists():
         raise FileNotFoundError(f"Package configuration file not found: {package_toml_path.as_posix()}")
     content = package_toml_path.read_text(encoding="utf-8")
-    data = parse_toml(content)
+    data = parse_config_toml(content, source_path=package_toml_path)
     try:
         config = PackageConfig.from_dict(
             data,

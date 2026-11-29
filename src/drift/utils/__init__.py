@@ -67,6 +67,7 @@ from .process_utils import (
 )
 from .toml_utils import (
     parse_toml,
+    format_toml_parse_error,
     dump_toml,
     merge_toml,
 )
@@ -98,6 +99,7 @@ from .config_utils import (
     check_bool_fields,
     check_field_types,
     check_duplicate_keys,
+    parse_config_toml,
 )
 from .env_utils import (
     EnvConfig,
@@ -226,6 +228,7 @@ __all__ = [
     "has_admin_privileges",
     "normalize_windows_drift_env",
     "parse_toml",
+    "format_toml_parse_error",
     "dump_toml",
     "merge_toml",
     "TomlEditAction",
@@ -258,6 +261,7 @@ __all__ = [
     "check_bool_fields",
     "check_field_types",
     "check_duplicate_keys",
+    "parse_config_toml",
     "EnvConfig",
     "EnvImpact",
     "EnvResolve",

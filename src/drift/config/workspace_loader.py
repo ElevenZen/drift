@@ -38,6 +38,7 @@ from ..core.constants import (
     add_envst_path,
 )
 from ..core.exceptions import ConfigError
+from ..utils.config_utils import parse_config_toml
 from ..utils.func_utils import branch
 from ..utils.env_utils import (
     EnvConfig,
@@ -46,7 +47,7 @@ from ..utils.env_utils import (
     parse_env_dict,
     resolve_env_configs,
 )
-from ..utils.toml_utils import merge_toml, parse_toml
+from ..utils.toml_utils import merge_toml
 from .secrets_config import (
     SecretsConfig,
     fetch_workspace_secrets,
@@ -85,15 +86,13 @@ def parse_workspace_config_content(content: str, source_path: Path) -> dict:
     Raises:
         ConfigError: If rendering fails or the content is not valid TOML.
     """
+    is_template = check_is_envst_workspace_config(source_path)
     text = branch(
-        check_is_envst_workspace_config(source_path),
+        is_template,
         lambda: render_workspace_config_content(content, source_desc=source_path.as_posix()),
         lambda: content,
     )
-    try:
-        return parse_toml(text)
-    except Exception as e:
-        raise ConfigError(f"Failed to parse TOML in '{source_path}': {e}") from e
+    return parse_config_toml(text, source_path=source_path, is_rendered_template=is_template)
 
 
 def load_workspace_config_file_with_render(rendered_config_path: Path) -> Optional[dict]:

@@ -446,7 +446,9 @@ class PackageConfigNode(FileNode[Optional[Path]]):
         from ..config.package_loader import resolve_and_interpolate_package_config
         from ..core.exceptions import ConfigError
         from ..hooks.package_config_hook import apply_package_hook
-        from ..utils.toml_utils import parse_toml, merge_toml, dump_toml
+        from ..utils.config_utils import parse_config_toml
+        from ..utils.func_utils import when_none
+        from ..utils.toml_utils import merge_toml, dump_toml
         from .render_digester import prune_obsolete_config_files
         from .render_hasher import compute_merkle_node_hash, format_hash_log
         from .render_lock import RenderBucket
@@ -460,7 +462,15 @@ class PackageConfigNode(FileNode[Optional[Path]]):
                 if dep.src_path is not None:
                     source_files.append(dep.src_path)
                 if dep.dst_path is not None and dep.dst_path.is_file():
-                    combined_dict = merge_toml(combined_dict, parse_toml(dep.dst_path.read_text(encoding="utf-8")))
+                    is_rendered_template = isinstance(dep, EngineOutputFileNode) or (
+                        dep.src_path is not None and dep.src_path.name != dep.dst_path.name
+                    )
+                    parsed_dep = parse_config_toml(
+                        dep.dst_path.read_text(encoding="utf-8"),
+                        source_path=when_none(dep.src_path, dep.dst_path),
+                        is_rendered_template=is_rendered_template,
+                    )
+                    combined_dict = merge_toml(combined_dict, parsed_dep)
                 else:
                     raise FileNotFoundError(f"Dependency output file not found: {dep.dst_path}")
 

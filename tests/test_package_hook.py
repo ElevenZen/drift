@@ -409,8 +409,9 @@ def configure_package(context):
 
         pkg_dir = self.drift_root / "src" / "pkg_tmpl_hook"
         pkg_dir.mkdir(parents=True, exist_ok=True)
+        target_base = (self.drift_root / "targets").as_posix()
         (pkg_dir / "drift_package.envst.toml").write_text(
-            '[package]\ntarget_directory = "${HOME}/${drift_package_name}_out"\n',
+            f'[package]\ntarget_directory = "{target_base}/${{drift_package_name}}_out"\n',
             encoding="utf-8",
         )
         (pkg_dir / DEFAULT_PACKAGE_HOOK_FILE_NAME).write_text("""

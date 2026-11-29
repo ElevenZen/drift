@@ -668,5 +668,120 @@ class TestDumpToml(unittest.TestCase):
         )
 
 
+class TestTomlParseErrorDiagnostics(unittest.TestCase):
+    """Unit and integration tests for actionable TOML parse error formatting and ConfigError wrapping."""
+
+    def test_format_toml_parse_error_adds_windows_backslash_hint(self) -> None:
+        from pathlib import Path
+        from drift.utils.toml_utils import format_toml_parse_error
+
+        tmpl_path = Path("/ws/src/pkg/drift_package.envst.toml").resolve()
+        static_path = Path("/ws/src/pkg/drift_package.toml").resolve()
+
+        # 1. Rendered template + backslash/hex escape errors -> template-specific hint
+        for raw_err_msg in (
+            "Invalid hex value (at line 2, column 25)",
+            "Unescaped '\\' in a string (at line 2, column 25)",
+            "Illegal character '\\' (at line 2, column 25)",
+            "Escaped character is not a Unicode scalar value (at line 2, column 25)",
+        ):
+            with self.subTest(raw_err_msg=raw_err_msg):
+                msg = format_toml_parse_error(
+                    ValueError(raw_err_msg),
+                    source_path=tmpl_path,
+                    is_rendered_template=True,
+                )
+                self.assertIn(f"Failed to parse rendered TOML from template '{tmpl_path.as_posix()}'", msg)
+                self.assertIn("Hint:", msg)
+                self.assertIn("single-quoted TOML literal strings", msg)
+                self.assertIn("static '.toml' file", msg)
+
+        # 2. Static TOML + backslash/hex escape error -> static TOML hint (without template advice)
+        static_msg = format_toml_parse_error(
+            ValueError("Invalid hex value (at line 2, column 25)"),
+            source_path=static_path,
+            is_rendered_template=False,
+        )
+        self.assertIn(f"Failed to parse TOML in '{static_path.as_posix()}'", static_msg)
+        self.assertIn("Hint:", static_msg)
+        self.assertIn("double backslashes", static_msg)
+        self.assertNotIn("static '.toml' file", static_msg)
+
+        # 3. Unrelated syntax error -> concise error without backslash hint
+        plain_msg = format_toml_parse_error(
+            ValueError("Toml format error, unclosed brackets or quotes."),
+            source_path=tmpl_path,
+            is_rendered_template=True,
+        )
+        self.assertIn(f"Failed to parse rendered TOML from template '{tmpl_path.as_posix()}'", plain_msg)
+        self.assertNotIn("Hint:", plain_msg)
+
+        # 4. No source_path -> generic header
+        generic_msg = format_toml_parse_error(ValueError("bad toml"))
+        self.assertEqual(generic_msg, "Failed to parse TOML: bad toml")
+
+    def test_parse_config_toml_and_loaders_raise_config_error_with_template_hint(self) -> None:
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from drift.config.package_config import PackageConfig
+        from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
+        from drift.config.workspace_config import WorkspaceConfig
+        from drift.config.workspace_loader import parse_workspace_config_content
+        from drift.core.constants import INTERNAL_RENDER_COMMAND
+        from drift.core.exceptions import ConfigError
+        from drift.utils.config_utils import parse_config_toml
+
+        # 1. Direct parse_config_toml wraps syntax errors in ConfigError
+        sample_path = Path("/ws/src/pkg/drift_package.envst.toml").resolve()
+        with self.assertRaises(ConfigError) as cm_direct:
+            parse_config_toml('key = "unclosed', source_path=sample_path, is_rendered_template=True)
+        self.assertIn(sample_path.as_posix(), str(cm_direct.exception))
+
+        # 2. Workspace template parser emits template escape hint on tomllib Invalid hex value
+        ws_tmpl_path = Path("/ws/config/drift_workspace.envst.toml").resolve()
+        with patch.dict(os.environ, {"WIN_HOME": r"C:\Users\test_user"}):
+            with patch(
+                "drift.utils.config_utils.parse_toml",
+                side_effect=ValueError("Invalid hex value (at line 2, column 25)"),
+            ):
+                with self.assertRaises(ConfigError) as cm_ws:
+                    parse_workspace_config_content(
+                        '[workspace]\ndefault_target_directory = "${WIN_HOME}/out"\n',
+                        ws_tmpl_path,
+                    )
+        self.assertIn(f"rendered TOML from template '{ws_tmpl_path.as_posix()}'", str(cm_ws.exception))
+        self.assertIn("Hint:", str(cm_ws.exception))
+        self.assertIn("single-quoted TOML literal strings", str(cm_ws.exception))
+
+        # 3. Package DAG compilation wraps rendered template TOML decode errors into ConfigError naming the template
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            pkg_dir = root / "src" / "pkg_bad_toml"
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            tmpl_file = pkg_dir / "drift_package.envst.toml"
+            tmpl_file.write_text(
+                '[package]\ntarget_directory = "${WIN_HOME}/out"\n',
+                encoding="utf-8",
+            )
+            ws = WorkspaceConfig(
+                drift_root=root,
+                render_engine_configs=RenderEngineRegistry(
+                    [RenderEngineConfig(name="envst", suffix="envst", render_command=(INTERNAL_RENDER_COMMAND,))]
+                ),
+            )
+            with patch.dict(os.environ, {"WIN_HOME": r"C:\Users\test_user"}):
+                with patch(
+                    "drift.utils.config_utils.parse_toml",
+                    side_effect=ValueError("Invalid hex value (at line 2, column 25)"),
+                ):
+                    with self.assertRaises(ConfigError) as cm_pkg:
+                        PackageConfig.compile_from_source_dir(pkg_dir, ws)
+            self.assertIn(f"rendered TOML from template '{tmpl_file.as_posix()}'", str(cm_pkg.exception))
+            self.assertIn("Hint:", str(cm_pkg.exception))
+            self.assertIn("static '.toml' file", str(cm_pkg.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
