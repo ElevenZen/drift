@@ -401,7 +401,7 @@ def resolve_path_within_base_dir(
     ctx = branch(bool(context), lambda: f" {context.strip()}", lambda: "")
     if check_is_partially_anchored_path(path):
         raise ConfigError(
-            f"{field_name}{ctx} '{path.as_posix()}' cannot resolve outside base directory '{base_dir.as_posix()}'."
+            f"{field_name} must be an absolute Path or relative path{ctx}, got '{path.as_posix()}'."
         )
     resolved_base = base_dir.resolve()
     resolved_path = branch(check_is_absolute_path(path), lambda: path, lambda: base_dir / path).resolve()

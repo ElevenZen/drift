@@ -1185,6 +1185,11 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
         if not check_can_symlink():
             self.skipTest("Symlinks not supported on this host")
 
+        (self.drift_root / "config" / "drift_workspace.local.toml").write_text(
+            "[settings]\nenable_symlink_on_windows = true\n",
+            encoding="utf-8",
+        )
+
         pkg_name = "pkg_sym_update"
         pkg_dir = self._setup_package(
             pkg_name,

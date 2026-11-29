@@ -624,11 +624,12 @@ class TestRenderPackage(unittest.TestCase):
         pkg_dir.mkdir(parents=True, exist_ok=True)
 
         # Write templated package config
+        tmp_base = Path("/tmp").resolve().as_posix()
         with open(pkg_dir / "drift_package.envst.toml", "w", encoding="utf-8") as f:
-            f.write("""
+            f.write(f"""
             [package]
             name = "my_pkg"
-            target_directory = "/tmp/$PKG_NAME"
+            target_directory = "{tmp_base}/$PKG_NAME"
             enable_render = true
             """)
 
@@ -1678,10 +1679,11 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         pkg_src_dir.mkdir(parents=True, exist_ok=True)
 
         # Write drift_package.envst.toml using $drift_package_name, $drift_package_source_dir, etc. and $drift_os
-        (pkg_src_dir / "drift_package.envst.toml").write_text("""
+        custom_root = Path("/custom").resolve()
+        (pkg_src_dir / "drift_package.envst.toml").write_text(f"""
         [package]
         name = "$drift_package_name"
-        target_directory = "/custom/$drift_package_name"
+        target_directory = "{custom_root.as_posix()}/$drift_package_name"
 
         [env.override]
         RESOLVED_OS = "$drift_os"
@@ -1693,7 +1695,7 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         pkg_config = PackageConfig.from_source_dir(pkg_src_dir, workspace_config)
         self.assertEqual(pkg_config.name, "my_templated_pkg")
         assert pkg_config.package.target_directory is not None
-        self.assertEqual(pkg_config.package.target_directory.as_posix(), "/custom/my_templated_pkg")
+        self.assertEqual(pkg_config.package.target_directory.as_posix(), (custom_root / "my_templated_pkg").as_posix())
         self.assertIn("RESOLVED_OS", pkg_config.env_resolve.effective.override)
         self.assertEqual(pkg_config.env_resolve.effective.override["RESOLVED_OS"], get_cached_system_facts()["drift_os"])
         self.assertEqual(pkg_config.env_resolve.effective.override["PKG_SRC_DIR"], (self.drift_root / "src" / "my_templated_pkg").as_posix())

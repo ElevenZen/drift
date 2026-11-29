@@ -1211,7 +1211,7 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         common_dir.mkdir(parents=True, exist_ok=True)
         shared_hook = common_dir / "shared_hook.sh"
         shared_out = common_dir / "shared_hook.out"
-        shared_hook.write_text(f"#!/bin/sh\necho 'SHARED_HOOK_RAN' > '{shared_out}'\nexit 0\n", encoding="utf-8")
+        shared_hook.write_text(f"#!/bin/sh\necho 'SHARED_HOOK_RAN' > '{shared_out.as_posix()}'\nexit 0\n", encoding="utf-8")
         shared_hook.chmod(0o755)
 
         # Configure package with absolute path to external shared hook
@@ -2472,7 +2472,7 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         # Templated custom hook for SOURCE tier (2-pass cold/warm verification)
         src_tmpl = hooks_dir / "gen_src.sh.envst"
         src_tmpl.write_text(
-            "#!/bin/sh\necho \"TIER=$(printenv drift_hook_tier):${CUSTOM_MSG}\" > custom_tier_trace.txt\n",
+            "#!/bin/sh\necho \"TIER=\\${drift_hook_tier}:${CUSTOM_MSG}\" > custom_tier_trace.txt\n",
             encoding="utf-8",
         )
         src_tmpl.chmod(0o755)

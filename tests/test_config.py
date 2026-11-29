@@ -1725,7 +1725,10 @@ class TestConfigLoaders(unittest.TestCase):
         self.assertEqual(config.workspace.install_directory, Path("overridden_install"))
 
     def test_package_local_config_merge_default_workspace(self) -> None:
-        ws = WorkspaceConfig(self.drift_root)
+        ws = WorkspaceConfig(
+            self.drift_root,
+            settings=SettingsConfig(enable_symlink_on_windows=True),
+        )
         pkg_dir = ws.source_path / "my_pkg_merge"
         pkg_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1760,6 +1763,9 @@ class TestConfigLoaders(unittest.TestCase):
 
             [packages.enable]
             DEFAULT = true
+
+            [settings]
+            enable_symlink_on_windows = true
             """, encoding="utf-8")
         workspace_config = WorkspaceConfig.from_workspace_dir(self.drift_root)
 
@@ -2483,6 +2489,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         from drift.config.package_config import PackageConfig
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
 
+        custom_target = Path("/custom/target").resolve()
         config = WorkspaceConfig(
             drift_root=Path("/dummy/root").resolve(),
             workspace=WorkspaceSectionConfig(default_target_directory=Path("/global/target").resolve()),
@@ -2490,13 +2497,13 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         pkg = PackageConfig.create(
             PackageSectionConfig(
                 name="my_pkg",
-                target_directory=Path("/custom/target"),
+                target_directory=custom_target,
                 install_method=InstallMethod.COPY,
             ),
             ctx=make_test_package_context(
                 "my_pkg",
                 drift_root=config.drift_root,
-                target_dir=Path("/custom/target"),
+                target_dir=custom_target,
             ),
         )
         pkg = pkg.with_workspace(config)
@@ -2504,7 +2511,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         # Context manager usage with 'with'
         with pkg.package_envs():
             self.assertEqual(os.environ.get("drift_package_name"), "my_pkg")
-            self.assertEqual(os.environ.get("drift_package_target_dir"), "/custom/target")
+            self.assertEqual(os.environ.get("drift_package_target_dir"), custom_target.as_posix())
             self.assertEqual(os.environ.get("drift_package_source_dir"), (config.source_path / "my_pkg").as_posix())
             self.assertEqual(os.environ.get("drift_package_render_dir"), (config.render_path / "my_pkg").as_posix())
             self.assertEqual(os.environ.get("drift_package_install_dir"), (config.install_path / "my_pkg").as_posix())
@@ -2750,7 +2757,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
 
                 # Tier 2: Package facts are loaded
                 self.assertEqual(os.environ.get("drift_package_name"), "demo_pkg")
-                self.assertEqual(os.environ.get("drift_package_install_method"), "copy" if sys.platform == "win32" else "symlink")
+                self.assertEqual(os.environ.get("drift_package_install_method"), "symlink")
 
                 # Tier 2: System facts take precedence over Tier 3 ambient context across all platforms
                 cached_sys_facts = get_cached_system_facts()
@@ -3073,12 +3080,13 @@ class TestWorkspaceSectionConfig(unittest.TestCase):
         self.assertIsNone(ws_sec.hook_file)
 
     def test_workspace_section_from_dict(self) -> None:
+        custom_target = Path("/tmp/custom_target").resolve()
         data = {
             "source_directory": "custom_src",
             "render_directory": "custom_render",
             "install_directory": "custom_install",
             "backup_directory": "custom_backup",
-            "default_target_directory": "/tmp/custom_target",
+            "default_target_directory": custom_target.as_posix(),
             "default_install_method": "copy",
             "hook_file": "custom_hook.py",
         }
@@ -3087,7 +3095,7 @@ class TestWorkspaceSectionConfig(unittest.TestCase):
         self.assertEqual(ws_sec.render_directory, Path("custom_render"))
         self.assertEqual(ws_sec.install_directory, Path("custom_install"))
         self.assertEqual(ws_sec.backup_directory, Path("custom_backup"))
-        self.assertEqual(ws_sec.default_target_directory, Path("/tmp/custom_target"))
+        self.assertEqual(ws_sec.default_target_directory, custom_target)
         self.assertEqual(ws_sec.default_install_method, "copy")
         self.assertEqual(ws_sec.hook_file, Path("custom_hook.py"))
 
@@ -3178,13 +3186,14 @@ class TestPackageSectionConfig(unittest.TestCase):
     def test_package_section_from_dict(self) -> None:
         ws = WorkspaceConfig(Path("/tmp").resolve())
         base_dir = ws.source_path / "pkg_custom"
+        custom_target = Path("/tmp/custom_target").resolve()
         data = {
             "name": "pkg_custom",
             "source_directory": "custom_src",
             "enable_render": False,
             "enable_install": True,
             "install_method": "copy",
-            "target_directory": "/tmp/custom_target",
+            "target_directory": custom_target.as_posix(),
             "sudo": True,
             "fully_controlled_dirs": ["dir1", "dir2"],
             "hook_file": "custom_hook.py",
@@ -3195,7 +3204,7 @@ class TestPackageSectionConfig(unittest.TestCase):
         self.assertFalse(sec.enable_render)
         self.assertTrue(sec.enable_install)
         self.assertEqual(sec.install_method, InstallMethod.COPY)
-        self.assertEqual(sec.target_directory, Path("/tmp/custom_target"))
+        self.assertEqual(sec.target_directory, custom_target)
         self.assertTrue(sec.sudo)
         self.assertEqual(sec.fully_controlled_dirs, (Path("dir1"), Path("dir2")))
         self.assertEqual(sec.hook_file, (base_dir / "custom_hook.py").resolve())
@@ -4137,7 +4146,7 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
 
                     unvalidated_engine = cast(
                         RenderEngineConfig,
-                        SimpleNamespace(name="bad", input_file=part_p),
+                        SimpleNamespace(name="bad", input_file=part_p, render_command=("cmd", "%i", "%s")),
                     )
                     with self.assertRaises(RenderError) as cm:
                         resolve_render_input_file(unvalidated_engine, abs_p)
@@ -4149,8 +4158,9 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
                         SecretsConfig(key_file=part_p)
                     with self.assertRaises(ConfigError):
                         parse_optional_config_path(part_p.as_posix(), "field", base_dir=abs_p)
-                    with self.assertRaises(ConfigError):
+                    with self.assertRaises(ConfigError) as cm_base:
                         resolve_path_within_base_dir(part_p, abs_p, "field")
+                    self.assertIn("field must be an absolute Path or relative path", str(cm_base.exception))
                     with self.assertRaises(ConfigError):
                         WorkspaceConfig(drift_root=part_p)
 
@@ -4159,7 +4169,7 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
                         package_name="pkg",
                         package_render_dir=part_p,
                         lockfile=RenderLockfile(),
-                        bucket=RenderBucket(),
+                        bucket=RenderBucket.PAYLOAD,
                         cache=RenderCache(),
                     )
                     with self.assertRaises(ValueError) as cm_dig:
@@ -6309,6 +6319,86 @@ class TestValidateOnConstruction(unittest.TestCase):
                 workspace_config=ws,
                 source_files=[None],  # type: ignore[list-item]
             )
+
+    def test_cross_os_windows_abs_paths_in_base_hooks_and_partially_anchored_base_dir_msg(self) -> None:
+        """Cross-OS regression tests for Windows CI bugs:
+        1. `_check_raw_command_tokens_syntax` in `[hooks]` (`use_posix=True`) accepts Windows absolute paths
+           (e.g. `C:/Users/test_user/hook.sh`, `//server/share/hook.sh`) while still rejecting `C:drive_rel.sh`,
+           `scripts/outside.sh`, and POSIX/Windows partially-anchored paths in `[hooks.windows]`.
+        2. `resolve_path_within_base_dir` reports `must be an absolute Path or relative path` on partially
+           anchored `PureWindowsPath` inputs regardless of host OS.
+        """
+        from pathlib import PureWindowsPath
+        from drift.config.hook_table_parser import _check_raw_command_tokens_syntax
+        from drift.utils.config_utils import resolve_path_within_base_dir
+
+        # 1. Base [hooks] (use_posix=True) accepts both POSIX and Windows absolute external paths
+        for valid_abs in (
+            "/usr/local/bin/hook.sh",
+            "C:/Users/test_user/AppData/Local/Temp/ext_hook.sh",
+            "D:/opt/scripts/post_install.py",
+            "//fileserver/share/shared_hook.sh",
+        ):
+            with self.subTest(valid_abs=valid_abs):
+                self.assertIsNone(
+                    _check_raw_command_tokens_syntax(
+                        (valid_abs, "--flag"),
+                        hook_name="post_install",
+                        package_name="pkg_x",
+                        use_posix=True,
+                    )
+                )
+
+        # Base [hooks] still rejects drive-relative paths and non-drift_hooks relative paths
+        drive_rel_err = _check_raw_command_tokens_syntax(
+            ("C:drift_hooks/install.sh",),
+            hook_name="post_install",
+            package_name="pkg_x",
+            use_posix=True,
+        )
+        self.assertIsNotNone(drive_rel_err)
+        self.assertIn("must be a relative or valid absolute Path", drive_rel_err or "")
+
+        outside_rel_err = _check_raw_command_tokens_syntax(
+            ("scripts/outside.sh",),
+            hook_name="post_install",
+            package_name="pkg_x",
+            use_posix=True,
+        )
+        self.assertIsNotNone(outside_rel_err)
+        self.assertIn("drift_hooks/", outside_rel_err or "")
+
+        # [hooks.windows] (use_posix=False) strictly rejects POSIX-rooted, backslash-rooted, and drive-relative paths
+        for bad_win_tok in ("/rooted/hook.ps1", r"\rooted\hook.ps1", r"C:drive_rel\hook.ps1"):
+            with self.subTest(bad_win_tok=bad_win_tok):
+                win_err = _check_raw_command_tokens_syntax(
+                    (bad_win_tok,),
+                    hook_name="post_install",
+                    package_name="pkg_x",
+                    use_posix=False,
+                )
+                self.assertIsNotNone(win_err)
+                self.assertIn("must be a relative or valid absolute Path", win_err or "")
+
+        # 2. resolve_path_within_base_dir emits canonical error message for partially anchored Windows paths
+        win_base = PureWindowsPath("C:/workspace/config")
+        for bad_part in (
+            PureWindowsPath("/Users/test_user/sub/input.json"),
+            PureWindowsPath(r"\rooted\input.json"),
+            PureWindowsPath("C:drive_rel.json"),
+        ):
+            with self.subTest(bad_part=bad_part):
+                with self.assertRaises(ConfigError) as cm_part:
+                    resolve_path_within_base_dir(
+                        bad_part,  # type: ignore[arg-type]
+                        win_base,  # type: ignore[arg-type]
+                        field_name="input_file",
+                        context="for render engine 'test'",
+                    )
+                self.assertIn(
+                    "input_file must be an absolute Path or relative path for render engine 'test'",
+                    str(cm_part.exception),
+                )
 
 
 if __name__ == "__main__":

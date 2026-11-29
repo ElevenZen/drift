@@ -1091,10 +1091,15 @@ def configure_package(context):
         (pkg_dir / "app.envst.conf").write_text("b=${BASE_ONLY}\no=${OVERRIDE_ME}\n", encoding="utf-8")
 
         # Pass 1 (Cold)
-        cfg1 = load_package_config_from_source_dir(pkg_dir, self.workspace_config)
+        from dataclasses import replace
+        ws_symlink = replace(
+            self.workspace_config,
+            settings=replace(self.workspace_config.settings, enable_symlink_on_windows=True),
+        )
+        cfg1 = load_package_config_from_source_dir(pkg_dir, ws_symlink)
         self.assertEqual(cfg1.package.install_method, InstallMethod.SYMLINK)
         self.assertTrue(cfg1.package.sudo)
-        res1 = render_package(self.workspace_config, pkg_dir)
+        res1 = render_package(ws_symlink, pkg_dir)
         self.assertEqual(res1.status, "SUCCESS")
         self.assertEqual(
             (self.render_dir / "pkg_tmpl_local_order" / "app.conf").read_text(encoding="utf-8"),
@@ -1102,7 +1107,7 @@ def configure_package(context):
         )
 
         # Pass 2 (Warm idempotent)
-        res2 = render_package(self.workspace_config, pkg_dir)
+        res2 = render_package(ws_symlink, pkg_dir)
         self.assertEqual(res2.status, "UP_TO_DATE")
 
 

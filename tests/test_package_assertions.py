@@ -371,17 +371,17 @@ class TestPackageAssertions(unittest.TestCase):
         from unittest import mock
 
         meta_ok = PackageConfig.from_dict(
-            {"package": {"name": "pkg_ok", "target_directory": "/dummy/ok"}},
+            {"package": {"name": "pkg_ok", "target_directory": Path("/dummy/ok").resolve().as_posix()}},
             "pkg_ok",
             workspace_config=self.workspace_config,
         )
         meta_bad1 = PackageConfig.from_dict(
-            {"package": {"name": "pkg_bad1", "target_directory": "/dummy/bad1"}},
+            {"package": {"name": "pkg_bad1", "target_directory": Path("/dummy/bad1").resolve().as_posix()}},
             "pkg_bad1",
             workspace_config=self.workspace_config,
         )
         meta_bad2 = PackageConfig.from_dict(
-            {"package": {"name": "pkg_bad2", "target_directory": "/dummy/bad2"}},
+            {"package": {"name": "pkg_bad2", "target_directory": Path("/dummy/bad2").resolve().as_posix()}},
             "pkg_bad2",
             workspace_config=self.workspace_config,
         )

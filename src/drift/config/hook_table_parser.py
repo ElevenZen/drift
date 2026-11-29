@@ -213,23 +213,24 @@ def _check_raw_command_tokens_syntax(
     if exe_token.startswith(("~/", "~\\")):
         return None
 
+    win_p = PureWindowsPath(exe_token)
     pure_p: Union[PurePosixPath, PureWindowsPath] = branch(
         use_posix,
         lambda: PurePosixPath(exe_token),
-        lambda: PureWindowsPath(exe_token),
+        lambda: win_p,
     )
     is_win_drive_rel = (
         len(exe_token) >= 2
         and exe_token[0].isalpha()
         and exe_token[1] == ":"
-        and not check_is_absolute_path(PureWindowsPath(exe_token))
+        and not check_is_absolute_path(win_p)
     )
     if check_is_partially_anchored_path(pure_p) or is_win_drive_rel:
         return (
             f"Hook path '{exe_token}' in '{hook_name}' for package '{package_name}' "
             "must be a relative or valid absolute Path."
         )
-    if check_is_absolute_path(pure_p):
+    if check_is_absolute_path(pure_p) or (use_posix and check_is_absolute_path(win_p)):
         return None
 
     if check_has_path_separator(exe_token):

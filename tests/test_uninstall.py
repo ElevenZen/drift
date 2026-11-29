@@ -1198,9 +1198,10 @@ fi
         self.workspace_config.packages_enable[pkg_miss] = False
         pkg_miss_dir = self.install_dir / pkg_miss
         (pkg_miss_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        missing_ext_hook = self.system_target_dir / "nonexistent" / "uninstall_hook.sh"
         (pkg_miss_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
             f'[package]\nname = "{pkg_miss}"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n'
-            '[hooks]\npre_uninstall = "/nonexistent/uninstall_hook.sh"\n',
+            f'[hooks]\npre_uninstall = "{missing_ext_hook.as_posix()}"\n',
             encoding="utf-8",
         )
         host_miss_file = self.system_target_dir / "miss.txt"

@@ -4064,6 +4064,7 @@ class TestInstallDependencies(unittest.TestCase):
             ),
             packages_enable={},
             packages_enable_default=False,
+            settings=SettingsConfig(enable_symlink_on_windows=CAN_SYMLINK),
         )
 
     def tearDown(self) -> None:

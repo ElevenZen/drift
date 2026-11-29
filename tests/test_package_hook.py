@@ -50,6 +50,9 @@ default_install_method = "symlink"
 pkg1 = true
 pkg2 = true
 
+[settings]
+enable_symlink_on_windows = true
+
 [env.default]
 WORKSPACE_BASE = "https://example.com"
 """, encoding="utf-8")

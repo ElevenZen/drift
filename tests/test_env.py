@@ -1050,6 +1050,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         """Verifies that package drift_package.toml resolves [env.override] and interpolates package fields."""
         from drift.config.package_config import PackageConfig
 
+        app_root = Path("/var/lib").resolve()
         pkg_dict = {
             "package": {
                 "name": "my_daemon",
@@ -1057,7 +1058,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
             },
             "env": {
                 "override": {
-                    "APP_ROOT": "/var/lib",
+                    "APP_ROOT": app_root.as_posix(),
                     "PORT": "8000",
                     "SERVICE_URL": "http://127.0.0.1:${PORT}",
                 }
@@ -1072,7 +1073,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         stitched, env_res = resolve_and_interpolate_package_config(pkg_dict, package_name="my_daemon", workspace_config=ws)
         pkg_cfg = PackageConfig.from_dict(stitched, package_name="my_daemon", workspace_config=ws)
         self.assertEqual(pkg_cfg.name, "my_daemon")
-        self.assertEqual(pkg_cfg.package.target_directory, Path("/var/lib/my_daemon"))
+        self.assertEqual(pkg_cfg.package.target_directory, app_root / "my_daemon")
         self.assertEqual(pkg_cfg.env_resolve.effective.override["SERVICE_URL"], "http://127.0.0.1:8000")
         self.assertEqual(pkg_cfg.hooks.post_install.commands[0].install_path, ws.install_path / "my_daemon" / ".drift/hooks/start_my_daemon.sh")
         self.assertEqual(pkg_cfg.hooks.post_install.timeout, 45)
@@ -2345,7 +2346,7 @@ class TestPackageConfigEnvResolveEdgeCases(unittest.TestCase):
             ),
         )
         with self.assertRaises(ConfigError):
-            standalone_pkg.with_workspace(WorkspaceConfig(Path("/mock/drift")))
+            standalone_pkg.with_workspace(WorkspaceConfig(Path("/mock/drift").resolve()))
 
 
 class TestEnvImpactUnit(unittest.TestCase):

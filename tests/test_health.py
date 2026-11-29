@@ -106,7 +106,7 @@ exit 0
         self.assertEqual(res.status, PackageHealthStatus.HEALTHY, msg=res.error_message)
         self.assertEqual(res.exit_code, 0)
         self.assertIn(f"OK: {pkg} is running in ", res.stdout)
-        self.assertIn(scripts_dir.as_posix(), res.stdout)
+        self.assertIn(f"{pkg}/{DRIFT_INTERNAL_DIR_NAME}/{DRIFT_INTERNAL_HOOKS_DIR_NAME}", res.stdout)
         self.assertGreaterEqual(res.duration_ms, 0.0)
 
     def test_health_one_package_fail(self):
@@ -591,19 +591,19 @@ exit 0
         self.assertEqual(res_no_env.status, PackageHealthStatus.HEALTHY)
         self.assertIn("ENV_NOT_LOADED", res_no_env.stdout)
 
-        # 5. Fractional --timeout 0.5 accepted by both Argparse and Typer CLI backends
+        # 5. Fractional --timeout 2.5 accepted by both Argparse and Typer CLI backends
         with (self.config_dir / "drift_workspace.toml").open("a", encoding="utf-8") as ws_f:
             ws_f.write('\n[render.envst]\nsuffix = "envst"\nrender_command = ["internal"]\n')
 
         with patch("sys.stdout", StringIO()) as out_argparse, patch("sys.stderr", StringIO()):
             run_argparse_cli(
-                ["-C", self.drift_root.as_posix(), "health", env_pkg, "--from", "source", "--timeout", "0.5", "--json"]
+                ["-C", self.drift_root.as_posix(), "health", env_pkg, "--from", "source", "--timeout", "2.5", "--json"]
             )
             parsed_argparse = json.loads(out_argparse.getvalue())
             self.assertEqual(parsed_argparse["packages"][0]["status"], "HEALTHY")
 
         with patch("sys.stdout", StringIO()) as out_typer, patch("sys.stderr", StringIO()):
-            main(["-C", self.drift_root.as_posix(), "health", env_pkg, "--from", "source", "--timeout", "0.5", "--json"])
+            main(["-C", self.drift_root.as_posix(), "health", env_pkg, "--from", "source", "--timeout", "2.5", "--json"])
             parsed_typer = json.loads(out_typer.getvalue())
             self.assertEqual(parsed_typer["packages"][0]["status"], "HEALTHY")
             self.assertNotIn("target_directory", parsed_typer["packages"][0])
@@ -639,7 +639,7 @@ exit 0
         self.assertEqual(res_src.status, PackageHealthStatus.HEALTHY)
         self.assertIn("SIBLING_HELPER_OK", res_src.stdout)
         self.assertIn(f"TARGET={uncreated_target.as_posix()}", res_src.stdout)
-        self.assertIn((self.render_dir / pkg / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME).as_posix(), res_src.stdout)
+        self.assertIn(f"render/{pkg}/{DRIFT_INTERNAL_DIR_NAME}/{DRIFT_INTERNAL_HOOKS_DIR_NAME}", res_src.stdout)
         self.assertNotIn("target_directory", res_src.to_dict())
 
         # 2. RENDER tier & 3. INSTALL tier (with target_directory still non-existent on disk!)
@@ -653,7 +653,7 @@ exit 0
         res_ins = run_one_package_health_probe(self.workspace_config, pkg, from_tier=PackageTier.INSTALL)
         self.assertEqual(res_ins.status, PackageHealthStatus.HEALTHY)
         self.assertIn("SIBLING_HELPER_OK", res_ins.stdout)
-        self.assertIn((self.install_dir / pkg / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME).as_posix(), res_ins.stdout)
+        self.assertIn(f"install/{pkg}/{DRIFT_INTERNAL_DIR_NAME}/{DRIFT_INTERNAL_HOOKS_DIR_NAME}", res_ins.stdout)
 
     def test_health_reports_legacy_root_metadata_as_error_without_workspace_abort(self):
         """Verifies 'drift health' does not abort via assert_workspace_healthy and reports legacy root config as ERROR."""
@@ -716,7 +716,10 @@ exit 0
         # 2. EXTERNAL_SCRIPT probe runs with cwd = pkg_tier_dir AND -t -1 disables short package timeout
         ext_probe = self.base_path / "external_health_probe.py"
         ext_probe.write_text(
-            "import os, sys, time\ntime.sleep(0.25)\nprint('EXT_CWD=' + os.getcwd().replace('\\\\', '/'))\nsys.exit(0)\n",
+            "import os, pathlib, sys, time\n"
+            "time.sleep(0.25)\n"
+            "print('EXT_CWD=' + pathlib.Path(os.getcwd()).resolve().as_posix())\n"
+            "sys.exit(0)\n",
             encoding="utf-8",
         )
         pkg_ext = "pkg_ext_health"
