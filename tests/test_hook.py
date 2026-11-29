@@ -2939,6 +2939,57 @@ post_render = "drift_hooks/dyn_post.sh"
         self.assertEqual(res_live.status, "SUCCESS")
         self.assertEqual(res_live.stdout.strip(), "hi")
 
+    def test_hook_result_hook_path_uses_resolved_target_across_interpreter_wrappers(self) -> None:
+        """Verifies HookResult.hook_path returns resolved_target POSIX path(s) even when wrapped by an interpreter."""
+        from drift.core.constants import PackageTier
+        from drift.models.workspace_models import CommandStepResult, HookResult
+
+        tier_dir = (self.drift_root / "install" / "pkg_hook").resolve()
+        script_a = tier_dir / ".drift" / "hooks" / "health.sh"
+        script_b = tier_dir / ".drift" / "hooks" / "cleanup.ps1"
+
+        # 0 steps -> None
+        empty_res = HookResult.skipped("pkg_hook", "health", PackageTier.INSTALL, tier_dir)
+        self.assertIsNone(empty_res.hook_path)
+
+        # Single step wrapped in Windows bash.exe interpreter -> still returns script_a.as_posix()
+        wrapped_res = HookResult(
+            package="pkg_hook",
+            hook_name="health",
+            tier=PackageTier.INSTALL,
+            pkg_tier_dir=tier_dir,
+            steps=[
+                CommandStepResult(
+                    resolved_target=script_a,
+                    command=("bash.exe", script_a.as_posix()),
+                    cwd=script_a.parent,
+                )
+            ],
+        )
+        self.assertEqual(wrapped_res.hook_path, script_a.as_posix())
+        self.assertEqual(wrapped_res.steps[0].display_command, f"bash.exe {script_a.as_posix()}")
+
+        # Multi-step wrapped hooks -> semicolon-joined resolved target POSIX paths
+        multi_res = HookResult(
+            package="pkg_hook",
+            hook_name="post_install",
+            tier=PackageTier.INSTALL,
+            pkg_tier_dir=tier_dir,
+            steps=[
+                CommandStepResult(
+                    resolved_target=script_a,
+                    command=("bash.exe", script_a.as_posix(), "--flag"),
+                    cwd=script_a.parent,
+                ),
+                CommandStepResult(
+                    resolved_target=script_b,
+                    command=("powershell.exe", "-NoProfile", "-File", script_b.as_posix()),
+                    cwd=script_b.parent,
+                ),
+            ],
+        )
+        self.assertEqual(multi_res.hook_path, f"{script_a.as_posix()}; {script_b.as_posix()}")
+
 
 if __name__ == "__main__":
     unittest.main()

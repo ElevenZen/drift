@@ -2125,7 +2125,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
 
         with self.assertRaises(ConfigError) as ctx:
             RenderEngineRegistry.from_dict(
-                {"test": {"suffix": "t", "render_command": "cmd", "input_file": "/etc/passwd"}},
+                {"test": {"suffix": "t", "render_command": "cmd", "input_file": Path("/etc/passwd").resolve().as_posix()}},
                 base_dir=dummy_base,
             )
         self.assertIn("cannot resolve outside base directory", str(ctx.exception))
@@ -4053,6 +4053,7 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
             encode_dot_prefix,
             decode_dot_prefix,
         )
+        from drift.config.secrets_config import SecretsConfig
         from drift.render.render_cache import RenderCache
         from drift.utils.config_utils import parse_optional_config_path, resolve_path_within_base_dir
         from drift.render.render_core import resolve_render_input_file
@@ -6349,15 +6350,17 @@ class TestValidateOnConstruction(unittest.TestCase):
                     )
                 )
 
-        # Base [hooks] still rejects drive-relative paths and non-drift_hooks relative paths
-        drive_rel_err = _check_raw_command_tokens_syntax(
-            ("C:drift_hooks/install.sh",),
-            hook_name="post_install",
-            package_name="pkg_x",
-            use_posix=True,
-        )
-        self.assertIsNotNone(drive_rel_err)
-        self.assertIn("must be a relative or valid absolute Path", drive_rel_err or "")
+        # Base [hooks] still rejects drive-relative / backslash-rooted paths and non-drift_hooks relative paths
+        for bad_base_tok in ("C:drift_hooks/install.sh", r"\rooted\install.sh"):
+            with self.subTest(bad_base_tok=bad_base_tok):
+                base_err = _check_raw_command_tokens_syntax(
+                    (bad_base_tok,),
+                    hook_name="post_install",
+                    package_name="pkg_x",
+                    use_posix=True,
+                )
+                self.assertIsNotNone(base_err)
+                self.assertIn("must be a relative or valid absolute Path", base_err or "")
 
         outside_rel_err = _check_raw_command_tokens_syntax(
             ("scripts/outside.sh",),

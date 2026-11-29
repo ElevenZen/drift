@@ -699,13 +699,11 @@ class HookResult(SerializableModel):
 
     @property
     def hook_path(self) -> Optional[str]:
-        """Human-readable summary of executed command(s) derived from steps."""
+        """POSIX path(s) of the resolved hook target(s) derived from executed steps."""
         return branch(
             not self.steps,
             lambda: None,
-            len(self.steps) == 1 and len(self.steps[0].command) <= 1,
-            lambda: self.steps[0].resolved_target.as_posix(),
-            lambda: "; ".join(map(lambda s: s.display_command, self.steps)),
+            lambda: "; ".join(map(lambda s: s.resolved_target.as_posix(), self.steps)),
         )
 
     @classmethod
