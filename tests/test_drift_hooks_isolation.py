@@ -123,8 +123,8 @@ suffix = "envst"
                 RenderEngineOverride(name="test", suffix=suffix)
             self.assertIn(f"Render engine suffix '{suffix}' is a forbidden reserved keyword.", str(override_ctx.exception))
 
-    def test_package_hooks_from_dict_and_assert_hooks_exist(self) -> None:
-        """Verifies PackageHooks resolves drift_hooks/ paths into .drift/hooks/ and assert_hooks_exist validates both stages."""
+    def test_package_hooks_from_dict_and_check_missing_hooks(self) -> None:
+        """Verifies PackageHooks resolves drift_hooks/ paths into .drift/hooks/ and check_missing_hooks validates both stages."""
         from drift.core.constants import PackageTier
 
         pkg_src = self.src_dir / "pkg_a"
@@ -152,10 +152,10 @@ suffix = "envst"
         )
         self.assertEqual(hooks_src.post_install.commands[0].internal_script_relpath, Path("post_install.sh"))
 
-        # 2. assert_hooks_exist on SOURCE tier
-        hooks_src.assert_hooks_exist(hook_names=["post_install"])
+        # 2. check_missing_hooks on SOURCE tier
+        self.assertEqual(hooks_src.check_missing_hooks(hook_names=["post_install"]), [])
 
-        # 3. assert_hooks_exist on INSTALL tier before staging raises FileNotFoundError
+        # 3. check_missing_hooks on INSTALL tier before staging reports missing hook
         pkg_install = self.install_dir / "pkg_a"
         pkg_install.mkdir(parents=True)
         hooks_install = make_package_hooks(
@@ -164,14 +164,15 @@ suffix = "envst"
             tier=PackageTier.INSTALL,
             workspace_config=self.workspace_config,
         )
-        with self.assertRaises(FileNotFoundError):
-            hooks_install.assert_hooks_exist(hook_names=["post_install"])
+        missing = hooks_install.check_missing_hooks(hook_names=["post_install"])
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0][0], "post_install")
 
         # Create staged file in .drift/hooks/
         dh_install = pkg_install / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME
         dh_install.mkdir(parents=True)
         (dh_install / "post_install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
-        hooks_install.assert_hooks_exist(hook_names=["post_install"])
+        self.assertEqual(hooks_install.check_missing_hooks(hook_names=["post_install"]), [])
 
     def test_render_and_deploy_drift_hooks_end_to_end(self) -> None:
         """End-to-end integration test:

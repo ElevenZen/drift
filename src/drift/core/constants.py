@@ -168,11 +168,6 @@ class InstallMethod(str, Enum):
         return self.value
 
     @classmethod
-    def default(cls) -> "InstallMethod":
-        """Returns the default installation method (SYMLINK)."""
-        return cls.DEFAULT
-
-    @classmethod
     def _missing_(cls, value):
         if value is None:
             return cls.DEFAULT
@@ -206,11 +201,6 @@ class RollbackPolicy(str, Enum):
 
     def __str__(self) -> str:
         return self.value
-
-    @classmethod
-    def default(cls) -> "RollbackPolicy":
-        """Returns the default rollback policy (AUTO)."""
-        return cls.AUTO
 
     @classmethod
     def _missing_(cls, value):
@@ -470,11 +460,6 @@ DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS: Dict[str, str] = {
     "BAT_PAGER": "cat",
     "DEBIAN_FRONTEND": "noninteractive",
     "CI": "true",
-}
-
-DEFAULT_HOOK_NON_INTERACTIVE_ENVS: Dict[str, str] = {
-    **DEFAULT_HOOK_COMMON_ENVS,
-    **DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS,
 }
 
 DEFAULT_DRIFT_WORKSPACE_LOCAL_TOML_CONTENT = (

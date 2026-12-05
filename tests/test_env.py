@@ -1301,9 +1301,10 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
                 self.assertEqual(os.environ.get("FALLBACK_SRC_DIR"), expected_src)
 
     def test_load_package_config_from_source_dir_writes_stitched_toml_and_renders(self) -> None:
-        """Verifies that PackageConfig.from_source_dir writes out stitched TOML and PackageConfig.from_rendered_file reads it."""
+        """Verifies that PackageConfig.from_source_dir writes out stitched TOML and load_package_config_rendered / from_render_dir reads it."""
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
         from drift.config.package_config import PackageConfig
+        from drift.config.package_loader import load_package_config_rendered
         from drift.config.render_engine_config import RenderEngineRegistry
 
         ws = WorkspaceConfig(
@@ -1347,7 +1348,7 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         self.assertIn((Path(expected_src) / "my_target").as_posix(), rendered_content)
 
         # 3. Load from rendered file directly
-        rendered_cfg = PackageConfig.from_rendered_file(
+        rendered_cfg = load_package_config_rendered(
             rendered_toml_path,
             package_name="pkg_stitched_test",
             workspace_config=ws,
@@ -2227,21 +2228,17 @@ class TestSecretsMaskingInLogs(unittest.TestCase):
                     )
                 ),
             )
-            from tests.test_utils import make_test_package_context
-            pkg = PackageConfig.create(
-                PackageSectionConfig(name="mask_pkg"),
-                ctx=make_test_package_context(
-                    package_name="mask_pkg",
-                    drift_root=ws.drift_root,
-                    env_resolve=EnvResolve(
-                        current=EnvConfig(
-                            secrets={"PKG_SECRET_TOKEN": "vault_token_777"},
-                            default={"LOCAL_SETTING": "custom_val"},
-                        )
-                    ),
-                ),
+            pkg = PackageConfig.from_dict(
+                {
+                    "package": {"name": "mask_pkg"},
+                    "env": {
+                        "secrets": {"PKG_SECRET_TOKEN": "vault_token_777"},
+                        "default": {"LOCAL_SETTING": "custom_val"},
+                    },
+                },
+                package_name="mask_pkg",
+                workspace_config=ws,
             )
-            pkg = pkg.with_workspace(ws)
 
             with self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
                 with pkg.package_envs():
@@ -2304,11 +2301,11 @@ class TestPackageConfigEnvResolveEdgeCases(unittest.TestCase):
         self.assertEqual(facts["drift_package_install_method"], "copy")
         self.assertEqual(facts["drift_package_source_dir"], (ws.source_path / "custom_pkg").as_posix())
 
-    def test_package_with_workspace_resolves_effective_envs_immutably(self) -> None:
-        """with_workspace resolves against workspace effective envs without mutating the original PackageConfig."""
-        from drift.config.package_config import PackageConfig, PackageSectionConfig
-        from drift.config.package_context import PackageContext
+    def test_package_from_dict_resolves_workspace_effective_envs(self) -> None:
+        """PackageConfig.from_dict resolves against workspace effective envs and raises ConfigError on undefined vars."""
+        from drift.config.package_config import PackageConfig
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
+        from drift.core.exceptions import ConfigError
 
         ws = WorkspaceConfig(
             drift_root=Path("/mock/drift").resolve(),
@@ -2318,35 +2315,23 @@ class TestPackageConfigEnvResolveEdgeCases(unittest.TestCase):
             env_resolve=resolve_env_configs(EnvConfig(default={"WS_GLOBAL_VAR": "ws_val"})),
         )
 
-        from tests.test_utils import make_test_package_context
-        pkg = PackageConfig.create(
-            PackageSectionConfig(name="demo_pkg"),
-            ctx=make_test_package_context(
-                package_name="demo_pkg",
-                drift_root=ws.drift_root,
-                env_resolve=EnvResolve(current=EnvConfig(override={"PKG_VAR": "${WS_GLOBAL_VAR}_extended"})),
-            ),
-        )
+        raw_pkg = {
+            "package": {"name": "demo_pkg"},
+            "env": {"override": {"PKG_VAR": "${WS_GLOBAL_VAR}_extended"}},
+        }
 
-        # 1. With workspace_config -> WS_GLOBAL_VAR is resolved on returned copy; original pkg stays unmutated
-        resolved_pkg = pkg.with_workspace(ws)
-        self.assertIsNot(resolved_pkg, pkg)
-        self.assertEqual(pkg.env_resolve.effective.override, {})
+        # 1. With workspace_config containing WS_GLOBAL_VAR -> resolved cleanly
+        resolved_pkg = PackageConfig.from_dict(raw_pkg, package_name="demo_pkg", workspace_config=ws)
         self.assertEqual(resolved_pkg.env_resolve.effective.override["PKG_VAR"], "ws_val_extended")
         self.assertEqual(resolved_pkg.env_resolve.effective.default["WS_GLOBAL_VAR"], "ws_val")
 
         # 2. With empty workspace_config -> referencing WS_GLOBAL_VAR raises ConfigError
-        from drift.core.exceptions import ConfigError
-        standalone_pkg = PackageConfig.create(
-            PackageSectionConfig(name="demo_pkg"),
-            ctx=make_test_package_context(
-                package_name="demo_pkg",
-                drift_root=ws.drift_root,
-                env_resolve=EnvResolve(current=EnvConfig(override={"PKG_VAR": "${WS_GLOBAL_VAR}_extended"})),
-            ),
-        )
         with self.assertRaises(ConfigError):
-            standalone_pkg.with_workspace(WorkspaceConfig(Path("/mock/drift").resolve()))
+            PackageConfig.from_dict(
+                raw_pkg,
+                package_name="demo_pkg",
+                workspace_config=WorkspaceConfig(Path("/mock/drift").resolve()),
+            )
 
 
 class TestEnvImpactUnit(unittest.TestCase):
@@ -2512,7 +2497,7 @@ class TestEnvResolveUnit(unittest.TestCase):
 
 
 class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
-    """Integration tests for [secrets], fetch_workspace_secrets, WorkspaceConfig.fetch_secrets(), and decryption providers."""
+    """Integration tests for [secrets], fetch_workspace_secrets(), and decryption providers."""
 
     def setUp(self) -> None:
         set_test_mode(True)
@@ -2548,7 +2533,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
             encoding="utf-8",
         )
         ws_no_secrets_file = WorkspaceConfig.from_workspace_dir(self.drift_root, quiet=True)
-        self.assertEqual(ws_no_secrets_file.fetch_secrets(), {})
+        self.assertEqual(fetch_workspace_secrets(ws_no_secrets_file.drift_root, ws_no_secrets_file.secrets), {})
         self.assertEqual(ws_no_secrets_file.env_resolve.effective.secrets, {})
 
         # 2. When config/secrets.env exists and [secrets] is omitted or empty -> loads config/secrets.env
@@ -2566,7 +2551,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
         )
         ws_with_empty_secrets_section = WorkspaceConfig.from_workspace_dir(self.drift_root, quiet=True)
         self.assertEqual(
-            ws_with_empty_secrets_section.fetch_secrets(),
+            fetch_workspace_secrets(ws_with_empty_secrets_section.drift_root, ws_with_empty_secrets_section.secrets),
             {"DEFAULT_SECRET": "from_default_secrets_env"},
         )
         self.assertEqual(
@@ -2603,7 +2588,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
         self.assertIn("expected 'KEY=VALUE'", str(ctx_malformed.exception))
 
     def test_decrypt_command_modes_and_workspace_fetch_secrets_method(self) -> None:
-        """Verifies decrypt_command with (%i + %s), (%s only), (%i only), keyless command, and WorkspaceConfig.fetch_secrets()."""
+        """Verifies decrypt_command with (%i + %s), (%s only), (%i only), and keyless commands via fetch_workspace_secrets()."""
         import sys
         from drift.config.secrets_config import SecretsConfig, fetch_workspace_secrets
         from drift.core.exceptions import ConfigError
@@ -2685,7 +2670,7 @@ class TestWorkspaceSecretsProviderIntegration(unittest.TestCase):
         self.assertIn("bad key", str(ctx_fail.exception))
 
     def test_end_to_end_workspace_load_single_execution_precedence_and_render(self) -> None:
-        """Verifies single execution during load_workspace_config, 6-tier precedence, fetch_secrets(), and two-pass render."""
+        """Verifies single execution during load_workspace_config, 6-tier precedence, fetch_workspace_secrets(), and two-pass render."""
         import sys
         py_exe = Path(sys.executable).as_posix()
         counter_file = self.config_dir / "decrypt_count.txt"
@@ -2770,8 +2755,9 @@ OVERRIDDEN_BY_PKG = "pkg_secret_val"
         ws_config = WorkspaceConfig.from_workspace_dir(self.drift_root)
         self.assertEqual(int(counter_file.read_text(encoding="utf-8")), 1)
 
-        # Calling ws_config.fetch_secrets() invokes the provider on demand
-        fetched = ws_config.fetch_secrets()
+        # Calling fetch_workspace_secrets invokes the provider on demand
+        from drift.config.secrets_config import fetch_workspace_secrets
+        fetched = fetch_workspace_secrets(ws_config.drift_root, ws_config.secrets)
         self.assertEqual(fetched["FROM_PROVIDER"], "provider_val")
         self.assertEqual(int(counter_file.read_text(encoding="utf-8")), 2)
 

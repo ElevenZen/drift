@@ -13,7 +13,7 @@ Pipeline Architecture:
        └─ render_sandbox(): context manager redirecting ctx.render_dir to an ephemeral
             temp directory with a fresh RenderCache during dry-run compilation.
 
-    2. Pre-Flight Inspection & Guards (check_missing_hooks / assert_hooks_exist)
+    2. Pre-Flight Inspection (check_missing_hooks)
        ├─ INTERNAL_SCRIPT: always verifies existence in drift_hooks/ (SOURCE) or
        │    .drift/hooks/ (RENDER/INSTALL).
        ├─ EXTERNAL_SCRIPT: when spec.preflight_check is True, rejects `post_uninstall`
@@ -28,11 +28,10 @@ Pipeline Architecture:
        ├─ trigger(..., tier=PackageTier.SOURCE) / trigger_probe / trigger_prepare_source
        │    -> routes through execute_source_hook_spec for on-the-fly template
        │    compilation into the render sandbox.
-       ├─ trigger(..., tier=RENDER|INSTALL) / trigger_post_render /
-       │    trigger_{pre,post}_{install,update,uninstall}
-       │    -> delegates directly to execute_hook_spec (which internally scopes
-       │    `spec.ctx.package_envs` when load_envs=True).
-       └─ trigger_health -> dispatches via trigger("health", ..., tier=self.tier).
+       └─ trigger(..., tier=RENDER|INSTALL) / trigger_post_render /
+            trigger_{pre,post}_{install,update,uninstall}
+            -> delegates directly to execute_hook_spec (which internally scopes
+            `spec.ctx.package_envs` when load_envs=True).
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -48,8 +47,8 @@ Layers (ordered bottom-up by dependency):
             - create(), from_dict(), validate(), with_context(), render_sandbox()
             - get(), lifecycle accessors, lifecycle_specs, custom_specs, internal_commands
             - trigger(), trigger_probe(), trigger_prepare_source(), trigger_post_render(),
-              trigger_{pre,post}_{install,update,uninstall}(), trigger_health()
-            - check_missing_hooks(), assert_hooks_exist()
+              trigger_{pre,post}_{install,update,uninstall}()
+            - check_missing_hooks()
 ===============================================================================
 """
 
@@ -77,7 +76,7 @@ from typing import (
 )
 
 from ..core.constants import PackageTier
-from ..core.exceptions import ConfigError, HookMissingError
+from ..core.exceptions import ConfigError
 from ..core.mixins import AlwaysTruthy
 from ..models import HookResult
 from ..utils.config_utils import check_field_types
@@ -680,16 +679,8 @@ class PackageHooks(AlwaysTruthy):
         """Triggers the post_uninstall hook in the install directory."""
         return self.trigger("post_uninstall", cwd=cwd, flags=flags, tier=PackageTier.INSTALL)
 
-    def trigger_health(
-        self,
-        flags: Optional["HookExecFlags"] = None,
-        cwd: Optional[Path] = None,
-    ) -> HookResult:
-        """Triggers the health probe hook in `self.tier`."""
-        return self.trigger("health", cwd=cwd, flags=flags, tier=self.tier)
-
     # -------------------------------------------------------------------------
-    # Pre-Flight Inspection & Validation Guards
+    # Pre-Flight Inspection
     # -------------------------------------------------------------------------
 
     def check_missing_hooks(
@@ -734,31 +725,3 @@ class PackageHooks(AlwaysTruthy):
                 ),
             )
         )
-
-    def assert_hooks_exist(
-        self,
-        hook_names: Sequence[str] = (),
-        will_install_payload: bool = False,
-    ) -> None:
-        """Validates that configured hook commands exist in the active tier.
-
-        Args:
-            hook_names: Specific hook names to validate. An empty sequence (default) validates all configured hooks.
-            will_install_payload: When True, external script paths under `target_dir` for payload-present hooks
-                may be satisfied by files present in the package payload of the active tier.
-
-        Raises:
-            HookMissingError: If any configured hook script or binary is missing or invalid.
-        """
-        failures = self.check_missing_hooks(
-            hook_names=hook_names,
-            will_install_payload=will_install_payload,
-        )
-        if failures:
-            reasons = "; ".join(map(lambda item: item[2], failures))
-            raise HookMissingError(
-                reasons,
-                packages=[self.package_name],
-                hook_name=failures[0][0],
-                hook_file=failures[0][1],
-            )

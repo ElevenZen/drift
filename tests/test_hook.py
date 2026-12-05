@@ -424,8 +424,9 @@ class TestPackageHook(unittest.TestCase):
         pkg_config = PackageConfig.from_source_dir(self.src_pkg_dir, self.workspace_config)
         ctx = pkg_config.hooks.ctx
         assert ctx is not None
-        hook_cmd = HookCommand.parse(
+        hook_cmd = HookCommand.from_tokens(
             raw_cmd=test_script.as_posix(),
+            tokens=(test_script.as_posix(),),
             hook_name="test",
             tier=PackageTier.SOURCE,
             ctx=ctx,
@@ -441,7 +442,7 @@ class TestPackageHook(unittest.TestCase):
             hook_name="test",
             commands=(hook_cmd.with_overrides(cwd=self.drift_root),),
             tier=PackageTier.SOURCE,
-            timeout=60,
+            timeout=60.0,
             is_fatal=False,
             preflight_check=True,
             ctx=ctx,
@@ -957,7 +958,7 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
             self.assertEqual(called_spec.hook_name, "pre_uninstall")
             self.assertEqual(called_spec.commands[0].cwd, hooks_dir)
 
-            hooks.trigger_health()
+            hooks.trigger("health")
             called_spec = mock_exec.call_args[0][0]
             self.assertEqual(called_spec.hook_name, "health")
             self.assertEqual(called_spec.commands[0].cwd, hooks_dir)
@@ -1338,7 +1339,6 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         from drift.core.constants import (
             DEFAULT_HOOK_COMMON_ENVS,
             DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS,
-            DEFAULT_HOOK_NON_INTERACTIVE_ENVS,
         )
 
         self.assertEqual(DEFAULT_HOOK_COMMON_ENVS.get("drift_hook"), "1")
@@ -1346,12 +1346,6 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         self.assertEqual(DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS.get("PAGER"), "cat")
         self.assertEqual(DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS.get("DEBIAN_FRONTEND"), "noninteractive")
         self.assertEqual(DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS.get("CI"), "true")
-
-        # Merged dictionary contains both
-        for k, v in DEFAULT_HOOK_COMMON_ENVS.items():
-            self.assertEqual(DEFAULT_HOOK_NON_INTERACTIVE_ENVS[k], v)
-        for k, v in DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS.items():
-            self.assertEqual(DEFAULT_HOOK_NON_INTERACTIVE_ENVS[k], v)
 
 
     def test_handle_hook_execution_failure_timeout(self) -> None:
@@ -1364,7 +1358,7 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         from drift.core.exceptions import HookExecutionError, is_logged
 
         pkg_config = PackageConfig.from_source_dir(self.src_pkg_dir, self.workspace_config)
-        spec = pkg_config.hooks.specs["post_install"].with_overrides(timeout=45)
+        spec = pkg_config.hooks.specs["post_install"].with_timeout(45.0)
 
         exc = subprocess.TimeoutExpired(
             cmd=["/bin/dummy"],
@@ -1461,17 +1455,17 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
             workspace_config=self.workspace_config,
         )
         self.assertEqual(pkg_ext_config.hooks.specs["prepare_source"].commands[0].script_path, ext_script)
-        pkg_ext_config.hooks.assert_hooks_exist(hook_names=["prepare_source"])
+        self.assertEqual(pkg_ext_config.hooks.check_missing_hooks(hook_names=["prepare_source"]), [])
 
-        # 3. Missing hook file raises FileNotFoundError on assert_hooks_exist
+        # 3. Missing hook file is reported by check_missing_hooks
         pkg_missing_config = PackageConfig.from_dict(
             {"package": {"name": "pkg_hook"}, "hooks": {"prepare_source": "drift_hooks/non_existent.sh"}},
             package_name="pkg_hook",
             workspace_config=self.workspace_config,
         )
-        with self.assertRaises(FileNotFoundError) as ctx:
-            pkg_missing_config.hooks.assert_hooks_exist(hook_names=["prepare_source"])
-        self.assertIn("does not exist", str(ctx.exception))
+        missing_entries = pkg_missing_config.hooks.check_missing_hooks(hook_names=["prepare_source"])
+        self.assertEqual(len(missing_entries), 1)
+        self.assertIn("does not exist", missing_entries[0][2])
 
     def test_prepare_source_dynamically_generates_subsequent_hook_template(self) -> None:
         """Verifies resolve_source_match returns None before prepare_source generates a hook template, and resolves it once generated."""
@@ -1531,7 +1525,7 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         self.assertEqual(match_after.path, dynamic_template.resolve())
         self.assertTrue(match_after.is_templated)
         self.assertEqual(post_cmd_src.source_path, dynamic_template.resolve())
-        pkg_config.hooks.assert_hooks_exist(hook_names=["post_install"])
+        self.assertEqual(pkg_config.hooks.check_missing_hooks(hook_names=["post_install"]), [])
 
         # 4. Phase 2 render_hooks compiles dynamic_post.envst.sh into render/pkg_hook/.drift/hooks/dynamic_post.sh
         render_hooks(
@@ -1650,8 +1644,9 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
 
         # Missing SYSTEM_BINARY raises HookBinaryMissingError (subclass of HookMissingError) and marks logged
         from tests.test_utils import make_test_package_context
-        missing_bin_cmd = HookCommand.parse(
+        missing_bin_cmd = HookCommand.from_tokens(
             raw_cmd="drift_definitely_missing_binary_xyz123 --check",
+            tokens=("drift_definitely_missing_binary_xyz123", "--check"),
             hook_name="health",
             tier=PackageTier.INSTALL,
             ctx=make_test_package_context(package_name="pkg_bin_test", drift_root=self.drift_root),
@@ -1855,7 +1850,7 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         self.assertIn("Successfully executed hook 'reload_all'", res.format_text())
 
     def test_with_overrides_identity_short_circuit_and_cwd_preservation(self) -> None:
-        """Verifies HookCommand.with_overrides and HookSpec.with_overrides no-op identity, explicit cwd preservation across tiers, and validation."""
+        """Verifies HookCommand.with_overrides and HookSpec.with_overrides/with_timeout/with_commands identity, cwd preservation, and validation."""
         from drift.config.package_config import PackageConfig
 
         pkg_config = PackageConfig.from_source_dir(self.src_pkg_dir, self.workspace_config)
@@ -1868,21 +1863,13 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         self.assertIs(cmd.with_overrides(cwd=cmd.cwd), cmd)
         self.assertIs(cmd.with_overrides(tier=cmd.tier, cwd=cmd.cwd), cmd)
 
-        # 2. Identity short-circuit on HookSpec when effective fields match self
+        # 2. Identity short-circuit on HookSpec split transformers when effective fields match self
         self.assertIs(spec.with_overrides(), spec)
         self.assertIs(spec.with_overrides(tier=spec.tier), spec)
         self.assertIs(spec.with_overrides(cwd=cmd.cwd), spec)
-        self.assertIs(spec.with_overrides(timeout=int(spec.timeout)), spec)
-        self.assertIs(spec.with_overrides(commands=list(spec.commands)), spec)
-        self.assertIs(
-            spec.with_overrides(
-                tier=spec.tier,
-                cwd=cmd.cwd,
-                timeout=spec.timeout,
-                commands=list(spec.commands),
-            ),
-            spec,
-        )
+        self.assertIs(spec.with_overrides(tier=spec.tier, cwd=cmd.cwd), spec)
+        self.assertIs(spec.with_timeout(spec.timeout), spec)
+        self.assertIs(spec.with_commands(list(spec.commands)), spec)
 
         # 3. Changing tier without cwd recomputes default_cwd(target_tier)
         render_cmd_default = cmd.with_overrides(tier=PackageTier.RENDER)
@@ -1900,20 +1887,36 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         self.assertEqual(render_spec_explicit_cwd.tier, PackageTier.RENDER)
         self.assertEqual(render_spec_explicit_cwd.commands[0].cwd, cmd.cwd)
 
-        # 5. Validation guards and timeout-disable support on HookCommand.with_overrides and HookSpec.with_overrides
+        # 5. Validation guards on HookCommand.with_overrides and strict Optional[float] HookSpec.with_timeout
         with self.assertRaises(ValueError):
             cmd.with_overrides(cwd=Path("relative/dir"))
 
-        for bad_timeout in (0, -5.0, -2, -0.5, float("nan"), float("inf"), True, "off"):
-            with self.assertRaises(ValueError) as cm_bad_to:
-                spec.with_overrides(timeout=bad_timeout)  # type: ignore[arg-type]
-            self.assertIn("must be a positive number, false, -1, or one of 'false'/'none'/'disable'", str(cm_bad_to.exception))
+        for bad_timeout in (0, 0.0, -5.0, -2, -0.5, 45, float("nan"), float("inf"), True, False, "off"):
+            with self.assertRaises(ConfigError) as cm_bad_to:
+                spec.with_timeout(bad_timeout)  # type: ignore[arg-type]
+            self.assertIn("must be a positive finite float or None", str(cm_bad_to.exception))
 
-        for disable_to in (False, -1, "false", "none", "disable"):
-            disabled_spec = spec.with_overrides(timeout=disable_to)
-            self.assertIsNone(disabled_spec.timeout)
-            self.assertIs(disabled_spec.with_overrides(), disabled_spec)
-            self.assertIs(disabled_spec.with_overrides(timeout=-1), disabled_spec)
+        disabled_spec = spec.with_timeout(None)
+        self.assertIsNone(disabled_spec.timeout)
+        self.assertIs(disabled_spec.with_timeout(None), disabled_spec)
+        updated_spec = disabled_spec.with_timeout(30.5)
+        self.assertEqual(updated_spec.timeout, 30.5)
+        self.assertIs(updated_spec.with_timeout(30.5), updated_spec)
+
+        # 6. HookSpec.with_commands replaces commands and validates non-empty/ctx invariants
+        from drift.config.package_hooks import HookCommand
+
+        alt_cmd = HookCommand.from_tokens(
+            raw_cmd="echo replaced",
+            tokens=("echo", "replaced"),
+            hook_name="prepare_source",
+            tier=spec.tier,
+            ctx=spec.ctx,
+        )
+        replaced_spec = spec.with_commands([alt_cmd])
+        self.assertEqual(replaced_spec.commands, (alt_cmd,))
+        with self.assertRaises(ConfigError):
+            spec.with_commands([])
 
     def test_assert_package_tier_has_config_and_trigger_tier_diagnostics(self) -> None:
         """Verifies assert_package_tier_has_config uniformly validates SOURCE, RENDER, and INSTALL tiers without legacy root fallback."""
@@ -2078,11 +2081,11 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
             str(cm_spec_empty.exception).splitlines(),
             [
                 "Hook 'probe' must contain at least one command for package 'pkg_multi_err'.",
-                "timeout for hook 'probe' must be a positive number or None (use false, -1, or one of 'false'/'none'/'disable' to disable) for package 'pkg_multi_err'.",
+                "timeout for hook 'probe' must be a positive finite float or None for package 'pkg_multi_err'.",
             ],
         )
 
-        foreign_cmd = HookCommand.parse("echo hi", "post_install", PackageTier.SOURCE, other_ctx)
+        foreign_cmd = HookCommand.from_tokens("echo hi", ("echo", "hi"), "post_install", PackageTier.SOURCE, other_ctx)
         with self.assertRaises(ConfigError) as cm_spec_multi:
             HookSpec(
                 hook_name="probe",
@@ -2097,16 +2100,17 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
             str(cm_spec_multi.exception).splitlines(),
             [
                 "Lifecycle hook 'probe' default_tier must be 'source' for package 'pkg_multi_err', got 'install'.",
-                "timeout for hook 'probe' must be a positive number or None (use false, -1, or one of 'false'/'none'/'disable' to disable) for package 'pkg_multi_err'.",
+                "timeout for hook 'probe' must be a positive finite float or None for package 'pkg_multi_err'.",
                 "Hook 'probe' command must be a HookCommand for package 'pkg_multi_err'.",
                 "Hook 'probe' command ctx must match HookSpec.ctx for package 'pkg_multi_err'.",
             ],
         )
 
         # 4. PackageHooks.__post_init__ aggregates registry-level key, type, ctx, and tier alignment errors
-        valid_probe = HookSpec.parse("probe", "echo ok", PackageTier.SOURCE, ctx)
-        foreign_install_spec = HookSpec.parse("post_install", "echo ok", PackageTier.INSTALL, other_ctx)
-        assert valid_probe is not None and foreign_install_spec is not None
+        valid_probe = PackageHooks.from_dict({"probe": "echo ok"}, ctx=ctx, tier=PackageTier.SOURCE).specs["probe"]
+        foreign_install_spec = PackageHooks.from_dict(
+            {"post_install": "echo ok"}, ctx=other_ctx, tier=PackageTier.INSTALL
+        ).specs["post_install"]
 
         with self.assertRaises(ConfigError) as cm_all:
             PackageHooks(
@@ -2157,14 +2161,11 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
             target_dir=self.target_dir,
             drift_root=self.drift_root,
         )
-        spec_non_fatal = HookSpec.parse(
-            "post_install",
-            "drift_hooks/plain_no_shebang",
+        spec_non_fatal = PackageHooks.from_dict(
+            {"post_install": {"command": "drift_hooks/plain_no_shebang", "failure_is_fatal": False}},
             ctx=ctx,
             tier=PackageTier.INSTALL,
-            is_fatal=False,
-        )
-        assert spec_non_fatal is not None
+        ).specs["post_install"]
 
         # 1. raise_on_error=False (live & dry_run) -> returns FAILED HookResult (exit_code=126) instead of raising
         res_live = execute_hook_spec(
@@ -2275,20 +2276,20 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
             target_dir=self.target_dir,
             drift_root=self.drift_root,
         )
-        spec_custom = HookSpec.parse(
-            hook_name="my_task",
-            raw_commands="drift_hooks/task.sh",
-            tier=PackageTier.SOURCE,
+        parsed_hooks = PackageHooks.from_dict(
+            {
+                "post_install": "drift_hooks/post.sh",
+                "custom": {"my_task": "drift_hooks/task.sh"},
+            },
             ctx=ctx,
-            is_custom=True,
+            tier=PackageTier.SOURCE,
         )
-        assert spec_custom is not None
+        spec_custom = parsed_hooks.specs["my_task"]
         self.assertTrue(spec_custom.is_custom)
         self.assertFalse(spec_custom.is_fatal)
 
-        # Installation hooks default is_fatal=True on HookSpec.parse when omitted
-        spec_post = HookSpec.parse("post_install", "drift_hooks/post.sh", PackageTier.SOURCE, ctx)
-        assert spec_post is not None
+        # Installation hooks default is_fatal=True on PackageHooks.from_dict when omitted
+        spec_post = parsed_hooks.specs["post_install"]
         self.assertTrue(spec_post.is_fatal)
 
         # PackageHooks.create aligns valid specs to (ctx, tier); direct PackageHooks(...) enforces (ctx, tier) alignment
@@ -2703,8 +2704,11 @@ post_render = "drift_hooks/dyn_post.sh"
             target_dir=self.target_dir,
             drift_root=self.drift_root,
         )
-        spec = HookSpec.parse("post_install", "drift_hooks/task.py", PackageTier.INSTALL, ctx, timeout=-1)
-        assert spec is not None
+        spec = PackageHooks.from_dict(
+            {"post_install": {"command": "drift_hooks/task.py", "timeout": -1}},
+            ctx=ctx,
+            tier=PackageTier.INSTALL,
+        ).specs["post_install"]
         self.assertIsNone(spec.timeout)
 
         with patch("drift.hooks.lifecycle_hooks.run_command", wraps=__import__("drift.utils.process_utils", fromlist=["run_command"]).run_command) as spy_run:

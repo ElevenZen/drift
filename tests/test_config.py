@@ -563,16 +563,17 @@ class TestConfigClasses(unittest.TestCase):
         self.assertIs(config.hooks.get("prepare_source"), config.hooks.prepare_source)
         self.assertIsNone(config.hooks.get("nonexistent"))
 
-        # Verify with_env_resolve immutably updates both config.ctx and config.hooks.ctx
-        from dataclasses import FrozenInstanceError
+        # Verify with_context immutably updates both config.ctx and config.hooks.ctx
+        from dataclasses import FrozenInstanceError, replace as dc_replace
         updated_env = EnvResolve(effective=EnvConfig(override={"CUSTOM_KEY": "custom_val"}))
         with self.assertRaises((FrozenInstanceError, AttributeError)):
             config.env_resolve = updated_env  # type: ignore[misc]
-        config = config.with_env_resolve(updated_env)
+        updated_ctx = dc_replace(config.ctx, env_resolve=updated_env)
+        config = config.with_context(updated_ctx)
         self.assertIs(config.ctx.env_resolve, updated_env)
         self.assertIs(config.hooks.ctx.env_resolve, updated_env)
         self.assertEqual(config.ctx.override_env_keys, frozenset({"CUSTOM_KEY"}))
-        self.assertIs(config.with_env_resolve(updated_env), config)
+        self.assertIs(config.with_context(updated_ctx), config)
 
     def test_package_hooks_from_dict_and_validation(self) -> None:
         """Verifies PackageHooks.from_dict method, validation, and error handling."""
@@ -1020,8 +1021,8 @@ class TestConfigClasses(unittest.TestCase):
             # Should not raise or exit
             check_sudo_and_root(Path.cwd())
 
-    def test_package_hooks_assert_hooks_exist(self) -> None:
-        """Verifies assert_hooks_exist validates existence and regular file status of configured hook files."""
+    def test_package_hooks_check_missing_hooks(self) -> None:
+        """Verifies check_missing_hooks validates existence and regular file status of configured hook files."""
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
             ws = WorkspaceConfig(base)
@@ -1040,20 +1041,20 @@ class TestConfigClasses(unittest.TestCase):
                 tier=PackageTier.INSTALL,
             )
             # 1. Valid hook files pass
-            hooks.assert_hooks_exist()
+            self.assertEqual(hooks.check_missing_hooks(), [])
 
-            # 2. Missing hook file raises HookMissingError
+            # 2. Missing hook file is reported by check_missing_hooks
             hooks_missing = make_package_hooks(
                 {"post_update": (scripts_dir / "missing.sh").as_posix()},
                 package_name="test_pkg",
                 workspace_config=ws,
                 tier=PackageTier.INSTALL,
             )
-            with self.assertRaises(HookMissingError) as cm:
-                hooks_missing.assert_hooks_exist()
-            self.assertIn("missing.sh", str(cm.exception))
+            missing_failures = hooks_missing.check_missing_hooks()
+            self.assertEqual(len(missing_failures), 1)
+            self.assertIn("missing.sh", missing_failures[0][2])
 
-            # 3. Hook path pointing to directory raises HookMissingError
+            # 3. Hook path pointing to directory is reported as not a regular file
             (scripts_dir / "dir_hook").mkdir()
             hooks_dir = make_package_hooks(
                 {"post_update": (scripts_dir / "dir_hook").as_posix()},
@@ -1061,9 +1062,9 @@ class TestConfigClasses(unittest.TestCase):
                 workspace_config=ws,
                 tier=PackageTier.INSTALL,
             )
-            with self.assertRaises(HookMissingError) as cm:
-                hooks_dir.assert_hooks_exist()
-            self.assertIn("not a regular file", str(cm.exception))
+            dir_failures = hooks_dir.check_missing_hooks()
+            self.assertEqual(len(dir_failures), 1)
+            self.assertIn("not a regular file", dir_failures[0][2])
 
             # 4. Filtered hook_names ignores unrequested broken hooks
             (scripts_dir / "pre_uninstall.sh").write_text("#!/bin/bash\n", encoding="utf-8")
@@ -1076,7 +1077,7 @@ class TestConfigClasses(unittest.TestCase):
                 workspace_config=ws,
                 tier=PackageTier.INSTALL,
             )
-            hooks_filtered.assert_hooks_exist(hook_names=["pre_uninstall"])
+            self.assertEqual(hooks_filtered.check_missing_hooks(hook_names=["pre_uninstall"]), [])
 
             # 5. Check drift_hooks/ routing for SOURCE vs INSTALL tiers
             drift_hooks_src = ws.source_path / "test_pkg" / "drift_hooks"
@@ -1093,7 +1094,7 @@ class TestConfigClasses(unittest.TestCase):
                 workspace_config=ws,
                 tier=PackageTier.SOURCE,
             )
-            hooks_src.assert_hooks_exist()
+            self.assertEqual(hooks_src.check_missing_hooks(), [])
 
             hooks_inst = make_package_hooks(
                 {"post_install": "drift_hooks/post_install.sh"},
@@ -1101,7 +1102,7 @@ class TestConfigClasses(unittest.TestCase):
                 workspace_config=ws,
                 tier=PackageTier.INSTALL,
             )
-            hooks_inst.assert_hooks_exist()
+            self.assertEqual(hooks_inst.check_missing_hooks(), [])
 
     def test_is_package_config_file(self) -> None:
         """Verifies PackageConfig.is_package_config_file checks template or rendered path correctly."""
@@ -1144,16 +1145,21 @@ class TestConfigClasses(unittest.TestCase):
             )
 
             # 1. No target_pkgs - should return only enabled discovered packages (pkg_a)
-            discovered = config.filter_custom_dir_packages_by_target(root_path)
+            avail = config.get_package_names_with_config_file_from_dir(root_path)
+            discovered = config.filter_given_packages_by_target(avail, error_context_dir=root_path)
             self.assertEqual(discovered, ["pkg_a"])
 
             # 2. Target packages explicitly specified (even disabled pkg_b is returned)
-            discovered_targets = config.filter_custom_dir_packages_by_target(root_path, target_packages=["pkg_a", "pkg_b"])
+            discovered_targets = config.filter_given_packages_by_target(
+                avail, target_packages=["pkg_a", "pkg_b"], error_context_dir=root_path
+            )
             self.assertEqual(discovered_targets, ["pkg_a", "pkg_b"])
 
             # 3. Missing target package (raises ValueError)
             with self.assertRaises(ValueError):
-                config.filter_custom_dir_packages_by_target(root_path, target_packages=["pkg_a", "pkg_c"])
+                config.filter_given_packages_by_target(
+                    avail, target_packages=["pkg_a", "pkg_c"], error_context_dir=root_path
+                )
 
     def test_get_source_packages_and_rendered_installed(self) -> None:
         """Verifies filter_source_packages_by_target finds all packages in src/, and filter_render/install find packages with config."""
@@ -1430,9 +1436,8 @@ class TestConfigClasses(unittest.TestCase):
             self.assertIn("enable_symlink_on_windows = true", str(ws_ctx.exception))
 
     def test_install_method_default_and_parsing(self) -> None:
-        """Verifies InstallMethod.DEFAULT, InstallMethod.default(), and from_str defaults."""
+        """Verifies InstallMethod.DEFAULT and from_str defaults."""
         self.assertEqual(InstallMethod.DEFAULT, InstallMethod.SYMLINK)
-        self.assertEqual(InstallMethod.default(), InstallMethod.SYMLINK)
 
         # from_str without argument or None returns DEFAULT
         self.assertEqual(InstallMethod.from_str(), InstallMethod.DEFAULT)
@@ -1595,19 +1600,20 @@ class TestConfigLoaders(unittest.TestCase):
             load_workspace_config(self.drift_root)
 
     def test_load_package_config(self) -> None:
+        from drift.config.package_loader import load_package_config_rendered
         ws = WorkspaceConfig(self.drift_root)
         pkg_config_path = self.drift_root / PACKAGE_CONFIG_FILE_NAME
 
         # Nonexistent file raises FileNotFoundError
         with self.assertRaises(FileNotFoundError):
-            PackageConfig.from_rendered_file(pkg_config_path, package_name="my_default", workspace_config=ws)
+            load_package_config_rendered(pkg_config_path, package_name="my_default", workspace_config=ws)
 
         # Valid file without name field (derived from package_name parameter)
         pkg_config_path.write_text("""
             [package]
             install_method = "copy"
             """, encoding="utf-8")
-        config = PackageConfig.from_rendered_file(pkg_config_path, package_name="my_actual_package", workspace_config=ws)
+        config = load_package_config_rendered(pkg_config_path, package_name="my_actual_package", workspace_config=ws)
         self.assertEqual(config.name, "my_actual_package")
         self.assertEqual(config.package.install_method, "copy")
 
@@ -1619,7 +1625,7 @@ class TestConfigLoaders(unittest.TestCase):
             prepare_source = 12345
             """, encoding="utf-8")
         with self.assertRaises(ConfigError):
-            PackageConfig.from_rendered_file(pkg_config_path, package_name="my_actual_package", workspace_config=ws)
+            load_package_config_rendered(pkg_config_path, package_name="my_actual_package", workspace_config=ws)
 
     def test_locate_package_config_file_and_load_from_dir(self) -> None:
         ws = WorkspaceConfig(self.drift_root)
@@ -2198,11 +2204,6 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         self.assertEqual(registry, RenderEngineRegistry([engine]))
         self.assertNotEqual(registry, "not_a_registry")
 
-        # Test copy (returns self since RenderEngineRegistry is deeply immutable)
-        copied = registry.copy()
-        self.assertEqual(copied, registry)
-        self.assertIs(copied, registry)
-
         # Test overlay (field-level inheritance via RenderEngineOverride)
         pkg_engine_override = RenderEngineOverride(
             name="envst",
@@ -2390,15 +2391,21 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             self.assertEqual(config.filter_install_packages_by_target(target_packages=["pkg_a", "pkg_b"], missing_ok=True), ["pkg_a"])
             self.assertEqual(config.filter_install_packages_by_target(target_packages=["pkg_b"], missing_ok=True), [])
 
-            # 4. filter_custom_dir_packages_by_target
+            # 4. get_package_names_with_config_file_from_dir + filter_given_packages_by_target
             custom_dir = root / "custom"
             (custom_dir / "pkg_x" / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True)
             (custom_dir / "pkg_x" / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).touch()
-            self.assertEqual(config.filter_custom_dir_packages_by_target(custom_dir, target_packages=None), [])
+            custom_avail = config.get_package_names_with_config_file_from_dir(custom_dir)
+            self.assertEqual(config.filter_given_packages_by_target(custom_avail, target_packages=None, error_context_dir=custom_dir), [])
             config.packages_enable_default = True
-            self.assertEqual(config.filter_custom_dir_packages_by_target(custom_dir, target_packages=None), ["pkg_x"])
-            self.assertEqual(config.filter_custom_dir_packages_by_target(custom_dir, target_packages=()), [])
-            self.assertEqual(config.filter_custom_dir_packages_by_target(custom_dir, target_packages=["pkg_x", "pkg_non_existent"], missing_ok=True), ["pkg_x"])
+            self.assertEqual(config.filter_given_packages_by_target(custom_avail, target_packages=None, error_context_dir=custom_dir), ["pkg_x"])
+            self.assertEqual(config.filter_given_packages_by_target(custom_avail, target_packages=(), error_context_dir=custom_dir), [])
+            self.assertEqual(
+                config.filter_given_packages_by_target(
+                    custom_avail, target_packages=["pkg_x", "pkg_non_existent"], error_context_dir=custom_dir, missing_ok=True
+                ),
+                ["pkg_x"],
+            )
 
             # 5. filter_given_packages_by_target without error_context_dir
             with self.assertRaises(ValueError) as ctx:
@@ -2494,19 +2501,17 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             drift_root=Path("/dummy/root").resolve(),
             workspace=WorkspaceSectionConfig(default_target_directory=Path("/global/target").resolve()),
         )
-        pkg = PackageConfig.create(
-            PackageSectionConfig(
-                name="my_pkg",
-                target_directory=custom_target,
-                install_method=InstallMethod.COPY,
-            ),
-            ctx=make_test_package_context(
-                "my_pkg",
-                drift_root=config.drift_root,
-                target_dir=custom_target,
-            ),
+        pkg = PackageConfig.from_dict(
+            {
+                "package": {
+                    "name": "my_pkg",
+                    "target_directory": custom_target.as_posix(),
+                    "install_method": "copy",
+                }
+            },
+            package_name="my_pkg",
+            workspace_config=config,
         )
-        pkg = pkg.with_workspace(config)
 
         # Context manager usage with 'with'
         with pkg.package_envs():
@@ -2607,18 +2612,25 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
 
     def test_package_source_directory_config(self) -> None:
         """Verifies parsing, defaults, validation, and resolution of source_directory."""
+        import dataclasses as _dc
+
         ws = WorkspaceConfig(Path("/home/user/workspace").resolve())
         base_dir = ws.source_path / "default_pkg"
         # 1. Default source_directory is Path(".")
-        pkg_default = PackageConfig.default("default_pkg", ws).with_source_dir(base_dir)
+        pkg_default = PackageConfig.default("default_pkg", ws)
         self.assertEqual(pkg_default.package.source_directory, Path("."))
         self.assertEqual(pkg_default.get_source_directory_to_render(), base_dir)
 
         # 2. Custom relative source_directory
         pkg_custom = PackageConfig.create(
             PackageSectionConfig(name="custom_pkg", source_directory=Path("dotfiles/config")),
-            ctx=make_test_package_context("custom_pkg", drift_root=ws.drift_root, source_payload_subdir=Path("dotfiles/config")),
-        ).with_source_dir(base_dir)
+            ctx=make_test_package_context(
+                "custom_pkg",
+                drift_root=ws.drift_root,
+                source_dir=base_dir,
+                source_payload_subdir=Path("dotfiles/config"),
+            ),
+        )
         self.assertEqual(pkg_custom.package.source_directory, Path("dotfiles/config"))
         self.assertEqual(pkg_custom.get_source_directory_to_render(), base_dir / "dotfiles/config")
 
@@ -2631,7 +2643,8 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         pkg_from_dict = PackageConfig.from_dict(data, package_name="parsed_pkg", workspace_config=ws)
         self.assertEqual(pkg_from_dict.package.source_directory, Path("src_subfolder"))
         self.assertEqual(pkg_from_dict.get_source_directory_to_render(), (ws.source_path / "parsed_pkg") / "src_subfolder")
-        self.assertEqual(pkg_from_dict.with_source_dir(base_dir).get_source_directory_to_render(), base_dir / "src_subfolder")
+        pkg_rebound_src = pkg_from_dict.with_context(_dc.replace(pkg_from_dict.ctx, source_dir=base_dir))
+        self.assertEqual(pkg_rebound_src.get_source_directory_to_render(), base_dir / "src_subfolder")
 
         # 4. Type validation error on from_dict
         with self.assertRaises(ConfigError):
@@ -2727,26 +2740,26 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             },
             clear=False,
         ):
-            pkg = PackageConfig.create(
-                PackageSectionConfig(name="demo_pkg"),
-                ctx=make_test_package_context(
-                    "demo_pkg",
-                    drift_root=workspace_config.drift_root,
-                    env_resolve=EnvResolve(current=EnvConfig(
-                        override={
+            pkg = PackageConfig.from_dict(
+                {
+                    "package": {"name": "demo_pkg"},
+                    "env": {
+                        "override": {
                             "OVERRIDDEN_BY_PACKAGE": "package_override_value",
                             "CLI_VAR": "pkg_override_wins",
                         },
-                        default={
+                        "default": {
                             "CLI_DEFAULT_TARGET": "default_should_not_overwrite",
                         },
-                        fallback={
+                        "fallback": {
                             "FALLBACK_TEST": "fallback_should_not_overwrite",
                             "NEW_FALLBACK_VAR": "fallback_activated",
                         },
-                    )),
-                ),
-            ).with_workspace(workspace_config)
+                    },
+                },
+                package_name="demo_pkg",
+                workspace_config=workspace_config,
+            )
 
             with pkg.package_envs():
                 # Tier 1: Package [env.override] wins over Tier 3 CLI / ambient variable
@@ -3818,7 +3831,13 @@ class TestAlwaysTruthyConstraints(unittest.TestCase):
 
         ws = WorkspaceConfig(Path("/tmp/ws_tier_guard").resolve())
         ctx = PackageContext.create(package_name="pkg_tier_guard", workspace_config=ws)
-        cmd = HookCommand.parse("drift_hooks/run.sh", hook_name="post_install", ctx=ctx, tier=PackageTier.SOURCE)
+        cmd = HookCommand.from_tokens(
+            "drift_hooks/run.sh",
+            ("drift_hooks/run.sh",),
+            hook_name="post_install",
+            tier=PackageTier.SOURCE,
+            ctx=ctx,
+        )
         bad_tier = str.__new__(PackageTier, "bogus_tier")
         bad_tier._name_ = "BOGUS"
         bad_tier._value_ = "bogus_tier"
@@ -3920,7 +3939,11 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
             )
 
             # 1. Strictly relative hook inside drift_hooks/ resolves against tier
-            cmd_rel = HookCommand.parse("drift_hooks/install.sh", "post_install", PackageTier.INSTALL, ctx)
+            cmd_rel = PackageHooks.from_dict(
+                {"post_install": "drift_hooks/install.sh"},
+                ctx=ctx,
+                tier=PackageTier.INSTALL,
+            ).specs["post_install"].commands[0]
             self.assertEqual(cmd_rel.script_path, (base_dir / ".drift" / "hooks" / "install.sh").resolve())
             self.assertEqual(cmd_rel.internal_script_relpath, Path("install.sh"))
 
@@ -3943,7 +3966,7 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
                 for bad_hook in ["/drift_hooks/install.sh", "C:drift_hooks/install.sh", f"/{rel_from_anchor}/drift_hooks/install.sh"]:
                     with self.subTest(bad_hook=bad_hook):
                         with self.assertRaises(ConfigError) as cm:
-                            HookCommand.parse(bad_hook, "post_install", PackageTier.INSTALL, ctx)
+                            PackageHooks.from_dict({"post_install": bad_hook}, ctx=ctx, tier=PackageTier.INSTALL)
                         self.assertIn("must be a relative or valid absolute Path", str(cm.exception))
 
                         with self.assertRaises(ConfigError) as cm:
@@ -3952,7 +3975,11 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
 
                 # Backslash-rooted path in [hooks.windows] (use_posix=False) is also rejected
                 with self.assertRaises(ConfigError) as cm:
-                    HookCommand.parse("\\drift_hooks\\install.sh", "post_install", PackageTier.INSTALL, ctx, use_posix=False)
+                    PackageHooks.from_dict(
+                        {"windows": {"post_install": "\\drift_hooks\\install.sh"}},
+                        ctx=ctx,
+                        tier=PackageTier.INSTALL,
+                    )
                 self.assertIn("must be a relative or valid absolute Path", str(cm.exception))
 
                 with self.assertRaises(ConfigError) as cm:
@@ -4452,12 +4479,11 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
         )
 
         # 1. INTERNAL_SCRIPT with flags and quoted arguments
-        cmd_int = HookCommand.parse(
-            'drift_hooks/sub/setup.sh --mode "fast build" -v',
-            "post_install",
-            PackageTier.INSTALL,
-            ctx,
-        )
+        cmd_int = PackageHooks.from_dict(
+            {"post_install": 'drift_hooks/sub/setup.sh --mode "fast build" -v'},
+            ctx=ctx,
+            tier=PackageTier.INSTALL,
+        ).specs["post_install"].commands[0]
         self.assertEqual(cmd_int.kind, HookCommandKind.INTERNAL_SCRIPT)
         self.assertTrue(cmd_int.is_internal)
         self.assertEqual(cmd_int.args, ("--mode", "fast build", "-v"))
@@ -4478,12 +4504,11 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
 
         # 2. EXTERNAL_SCRIPT with arguments
         ext_bin = Path("/usr/local/bin/custom-tool").resolve()
-        cmd_ext = HookCommand.parse(
-            f"{ext_bin.as_posix()} --reload --port 8080",
-            "post_install",
-            PackageTier.INSTALL,
-            ctx,
-        )
+        cmd_ext = PackageHooks.from_dict(
+            {"post_install": f"{ext_bin.as_posix()} --reload --port 8080"},
+            ctx=ctx,
+            tier=PackageTier.INSTALL,
+        ).specs["post_install"].commands[0]
         self.assertEqual(cmd_ext.kind, HookCommandKind.EXTERNAL_SCRIPT)
         self.assertFalse(cmd_ext.is_internal)
         self.assertEqual(cmd_ext.args, ("--reload", "--port", "8080"))
@@ -4497,12 +4522,11 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
         self.assertEqual(cmd_ext.cwd, install_dir)
 
         # 3. SYSTEM_BINARY returns None for source_path / render_path / install_path / script_path
-        cmd_bin = HookCommand.parse(
-            "systemctl --user daemon-reload",
-            "post_install",
-            PackageTier.INSTALL,
-            ctx,
-        )
+        cmd_bin = PackageHooks.from_dict(
+            {"post_install": "systemctl --user daemon-reload"},
+            ctx=ctx,
+            tier=PackageTier.INSTALL,
+        ).specs["post_install"].commands[0]
         self.assertEqual(cmd_bin.kind, HookCommandKind.SYSTEM_BINARY)
         self.assertFalse(cmd_bin.is_internal)
         self.assertEqual(cmd_bin.binary_name, "systemctl")
@@ -4518,14 +4542,14 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
 
         # 4. Unclosed quote raises ConfigError
         with self.assertRaises(ConfigError) as cm:
-            HookCommand.parse("drift_hooks/a.sh 'unclosed", "post_install", PackageTier.SOURCE, ctx)
+            PackageHooks.from_dict({"post_install": "drift_hooks/a.sh 'unclosed"}, ctx=ctx, tier=PackageTier.SOURCE)
         self.assertIn("Invalid command syntax", str(cm.exception))
 
         # 5. Directory tokens ('~', '.', '..') raise ConfigError
         for dir_tok in ("~", ".", ".."):
             with self.subTest(dir_tok=dir_tok):
                 with self.assertRaises(ConfigError) as cm:
-                    HookCommand.parse(f"{dir_tok} --arg", "post_install", PackageTier.SOURCE, ctx)
+                    PackageHooks.from_dict({"post_install": f"{dir_tok} --arg"}, ctx=ctx, tier=PackageTier.SOURCE)
                 self.assertIn("hook command cannot be a directory", str(cm.exception))
 
     def test_hooks_unified_subtables_custom_tiers_and_policy_inheritance(self) -> None:
@@ -4831,13 +4855,17 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
             self.assertEqual(win_task_spec.commands[0].args, ("-File", r"C:\Tools\task.ps1", "arg with space"))
 
 
-    def test_hook_spec_parse_in_isolation(self) -> None:
-        """Verifies HookSpec.parse without the full PackageHooks table pipeline."""
+    def test_package_hooks_from_dict_spec_compilation(self) -> None:
+        """Verifies PackageHooks.from_dict compiles single/list commands, disabled sentinels, custom hooks, and tiers."""
         ws = WorkspaceConfig(Path("/workspace").resolve())
         ctx = PackageContext.create(package_name="my_pkg", workspace_config=ws)
 
-        # 1. Single string -> one command, timeout normalized to float, lifecycle (not custom)
-        spec = HookSpec.parse("post_install", "drift_hooks/a.sh --x", PackageTier.INSTALL, ctx, timeout=30, is_fatal=True)
+        # 1. Single string -> one command, int timeout normalized to float, lifecycle (not custom)
+        spec = PackageHooks.from_dict(
+            {"post_install": {"command": "drift_hooks/a.sh --x", "timeout": 30, "failure_is_fatal": True}},
+            ctx=ctx,
+            tier=PackageTier.INSTALL,
+        ).post_install
         assert spec is not None
         self.assertEqual(len(spec.commands), 1)
         self.assertIsInstance(spec.timeout, float)
@@ -4848,27 +4876,37 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
         self.assertEqual(spec.tier, PackageTier.INSTALL)
         self.assertTrue(all(cmd.tier == PackageTier.INSTALL for cmd in spec.commands))
 
-        # 2. List -> multiple commands; custom name -> is_custom
-        spec_list = HookSpec.parse("reload", ["drift_hooks/a.sh", "echo done"], PackageTier.SOURCE, ctx)
+        # 2. List -> multiple commands; custom table -> is_custom with DEFAULT_HOOK_TIMEOUT
+        spec_list = PackageHooks.from_dict(
+            {"custom": {"reload": ["drift_hooks/a.sh", "echo done"]}},
+            ctx=ctx,
+            tier=PackageTier.SOURCE,
+        ).get("reload")
         assert spec_list is not None
         self.assertEqual(len(spec_list.commands), 2)
         self.assertTrue(spec_list.is_custom)
         self.assertEqual(spec_list.timeout, DEFAULT_HOOK_TIMEOUT)
 
-        # 3. Unset / disabled / empty list -> None
+        # 3. Unset / disabled / empty list -> omitted from compiled specs
         for raw in (None, "", "  ", "disable", "DISABLED", []):
             with self.subTest(raw=raw):
-                self.assertIsNone(HookSpec.parse("post_install", raw, PackageTier.SOURCE, ctx))
+                self.assertIsNone(
+                    PackageHooks.from_dict({"post_install": raw}, ctx=ctx, tier=PackageTier.SOURCE).post_install
+                )
 
         # 4. Invalid raw values raise ConfigError with 1-based command numbering
         with self.assertRaises(ConfigError) as cm:
-            HookSpec.parse("post_install", ["drift_hooks/a.sh", 123], PackageTier.SOURCE, ctx)
+            PackageHooks.from_dict({"post_install": ["drift_hooks/a.sh", 123]}, ctx=ctx, tier=PackageTier.SOURCE)
         self.assertIn("Command #2 in hook 'post_install'", str(cm.exception))
         with self.assertRaises(ConfigError):
-            HookSpec.parse("post_install", 123, PackageTier.SOURCE, ctx)
+            PackageHooks.from_dict({"post_install": 123}, ctx=ctx, tier=PackageTier.SOURCE)
 
         # 5. post_render stays faithful to the requested tier (rebinding to RENDER happens at trigger time)
-        pr_spec = HookSpec.parse("post_render", "drift_hooks/pr.sh", PackageTier.SOURCE, ctx)
+        pr_spec = PackageHooks.from_dict(
+            {"post_render": "drift_hooks/pr.sh"},
+            ctx=ctx,
+            tier=PackageTier.SOURCE,
+        ).post_render
         assert pr_spec is not None
         self.assertEqual(pr_spec.tier, PackageTier.SOURCE)
         hooks = make_package_hooks({"post_render": "drift_hooks/pr.sh"}, package_name="my_pkg", workspace_config=ws)
@@ -5207,13 +5245,27 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
                 timeout=10.0, is_fatal=False, preflight_check=True, ctx=ctx,
             )
 
-        # 2. Invalid timeouts on otherwise valid specs are rejected directly on HookSpec
-        good = HookSpec.parse("prepare_source", "drift_hooks/a.sh", PackageTier.SOURCE, ctx)
-        assert good is not None
-        for bad_timeout in (0.0, -1.0, float("nan"), float("inf"), True, "10"):
+        # 2. Invalid timeouts (including raw int) are rejected on canonical HookSpec, while HookSpec.create normalizes int -> float
+        good = PackageHooks.from_dict(
+            {"prepare_source": "drift_hooks/a.sh"},
+            ctx=ctx,
+            tier=PackageTier.SOURCE,
+        ).specs["prepare_source"]
+        for bad_timeout in (0.0, -1.0, float("nan"), float("inf"), True, 10, "10"):
             with self.subTest(bad_timeout=bad_timeout):
                 with self.assertRaises(ConfigError):
                     _dc.replace(good, timeout=bad_timeout)  # type: ignore[arg-type]
+        created_from_int = HookSpec.create(
+            hook_name="prepare_source",
+            commands=good.commands,
+            tier=PackageTier.SOURCE,
+            timeout=60,
+            is_fatal=False,
+            preflight_check=True,
+            ctx=ctx,
+        )
+        self.assertIsInstance(created_from_int.timeout, float)
+        self.assertEqual(created_from_int.timeout, 60.0)
 
         # 3. Frozen: canonical MappingProxyType succeeds; raw dict on canonical __init__ fails; attribute assignment fails
         with self.assertRaises(ConfigError):
@@ -5243,8 +5295,11 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
 
         ws = WorkspaceConfig(Path("/workspace").resolve())
         ctx = PackageContext.create(package_name="p", workspace_config=ws)
-        spec = HookSpec.parse("post_install", "systemctl --user daemon-reload", PackageTier.SOURCE, ctx)
-        assert spec is not None
+        spec = PackageHooks.from_dict(
+            {"post_install": "systemctl --user daemon-reload"},
+            ctx=ctx,
+            tier=PackageTier.SOURCE,
+        ).specs["post_install"]
         cmd = spec.commands[0]
         self.assertEqual(cmd.kind, HookCommandKind.SYSTEM_BINARY)
         PackageHooks.create(specs={"post_install": spec}, ctx=ctx)  # valid as parsed
@@ -5257,9 +5312,12 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
 
         # Parser never yields SYSTEM_BINARY for tokens containing a separator
         # (backslashes survive tokenization only in Windows mode, use_posix=False)
-        for token, use_posix in (("drift_hooks/a.sh", True), ("drift_hooks\\a.sh", False)):
-            with self.subTest(token=token):
-                parsed = HookCommand.parse(token, "post_install", PackageTier.SOURCE, ctx, use_posix=use_posix)
+        for token, platform, hook_table in (
+            ("drift_hooks/a.sh", "linux", {"post_install": "drift_hooks/a.sh"}),
+            ("drift_hooks\\a.sh", "win32", {"windows": {"post_install": "drift_hooks\\a.sh"}}),
+        ):
+            with self.subTest(token=token), patch("sys.platform", platform):
+                parsed = PackageHooks.from_dict(hook_table, ctx=ctx, tier=PackageTier.SOURCE).specs["post_install"].commands[0]
                 self.assertNotEqual(parsed.kind, HookCommandKind.SYSTEM_BINARY)
 
     def test_preflight_payload_lookup_uses_dot_prefix_encoding_in_all_tiers(self) -> None:
@@ -5638,7 +5696,7 @@ class TestValidateOnConstruction(unittest.TestCase):
         with self.assertRaises(ConfigError):
             reg.overlay([RenderEngineOverride(name="brand_new_incomplete", input_file=Path("vars.json"))])
 
-        # 4. Two-pass idempotency on parse_render_engine_overrides + PackageConfig.with_workspace
+        # 4. Two-pass idempotency on parse_render_engine_overrides + PackageConfig.from_dict
         raw_overrides = {"mustache": {"input_file": "pkg_vars.json"}}
         ov1 = parse_render_engine_overrides(raw_overrides, base_dir=base_dir)
         ov2 = parse_render_engine_overrides(raw_overrides, base_dir=base_dir)
@@ -5649,7 +5707,7 @@ class TestValidateOnConstruction(unittest.TestCase):
             render_engine_configs=reg,
         )
         pkg1 = PackageConfig.from_dict({"render": raw_overrides}, package_name="pkg_a", workspace_config=ws)
-        pkg2 = pkg1.with_workspace(ws)
+        pkg2 = PackageConfig.from_dict({"render": raw_overrides}, package_name="pkg_a", workspace_config=ws)
         self.assertEqual(pkg1.render_engine_overrides, pkg2.render_engine_overrides)
         self.assertEqual(pkg1.get_render_engines(), pkg2.get_render_engines())
         self.assertEqual(pkg2.get_render_engines()["mustache"].input_file, (base_dir / "pkg_vars.json").resolve())
@@ -5860,9 +5918,11 @@ class TestValidateOnConstruction(unittest.TestCase):
                 target_dir=base / "target",
                 drift_root=base,
             )
-            src_spec = HookSpec.parse("post_install", "drift_hooks/post.sh", ctx=ctx_a, tier=PackageTier.SOURCE)
-            assert src_spec is not None
-            src_hooks = PackageHooks.create(specs={"post_install": src_spec}, ctx=ctx_a, tier=PackageTier.SOURCE)
+            src_hooks = PackageHooks.from_dict(
+                {"post_install": "drift_hooks/post.sh"},
+                ctx=ctx_a,
+                tier=PackageTier.SOURCE,
+            )
 
             with self.assertRaises(ConfigError) as cm_direct_desync:
                 PackageConfig(
@@ -5887,9 +5947,12 @@ class TestValidateOnConstruction(unittest.TestCase):
                 base / "install" / "sync_pkg" / ".drift" / "hooks" / "post.sh",
             )
 
-            # 4. with_workspace(..., tier=PackageTier.RENDER) rebinds both workspace paths and tier atomically
+            # 4. with_context(..., tier=PackageTier.RENDER) rebinds both workspace paths and tier atomically
             ws_other = WorkspaceConfig(drift_root=base / "other_ws")
-            pkg_rebound_render = pkg_install.with_workspace(ws_other, tier=PackageTier.RENDER)
+            pkg_rebound_render = pkg_install.with_context(
+                PackageContext.create(package_name="sync_pkg", workspace_config=ws_other),
+                tier=PackageTier.RENDER,
+            )
             self.assertEqual(pkg_rebound_render.tier, PackageTier.RENDER)
             self.assertEqual(pkg_rebound_render.hooks.tier, PackageTier.RENDER)
             self.assertIs(pkg_rebound_render.hooks.ctx, pkg_rebound_render.ctx)
@@ -6003,7 +6066,6 @@ class TestValidateOnConstruction(unittest.TestCase):
         self.assertIn("mutually exclusive", str(cm_mutex.exception))
 
         # 5. Identity short-circuiting on PackageContext and PackageConfig rebinding
-        self.assertIs(ctx.with_source_dir(ctx.source_dir), ctx)
         self.assertIs(ctx.with_render_dir(ctx.render_dir), ctx)
         self.assertIs(ctx.with_install_dir(ctx.install_dir), ctx)
         self.assertIs(pkg_valid_win.with_context(pkg_valid_win.ctx), pkg_valid_win)

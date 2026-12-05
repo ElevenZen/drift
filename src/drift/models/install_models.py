@@ -135,24 +135,26 @@ class PackageInstallContext:
             ),
             prefix="PackageInstallContext.",
         )
+        is_valid_source_dir_mask = self.source_dir_mask is None or (
+            isinstance(self.source_dir_mask, Path) and check_is_absolute_path(self.source_dir_mask)
+        )
         scalar_errs = (
             choose(
-                not self.pkg_name or not isinstance(self.pkg_name, str),
+                not (isinstance(self.pkg_name, str) and bool(self.pkg_name)),
                 "PackageInstallContext.pkg_name must be a non-empty string.",
                 None,
             ),
             *abs_errs,
             choose(
-                not isinstance(self.target_dir, Path) or check_is_partially_anchored_path(self.target_dir),
-                "PackageInstallContext.target_dir must be a relative or valid absolute Path.",
+                isinstance(self.target_dir, Path) and not check_is_partially_anchored_path(self.target_dir),
                 None,
+                "PackageInstallContext.target_dir must be a relative or valid absolute Path.",
             ),
             *check_field_types(self, (("install_method", InstallMethod),), prefix="PackageInstallContext."),
             choose(
-                self.source_dir_mask is not None
-                and (not isinstance(self.source_dir_mask, Path) or not check_is_absolute_path(self.source_dir_mask)),
-                "PackageInstallContext.source_dir_mask must be an absolute Path when set.",
+                is_valid_source_dir_mask,
                 None,
+                "PackageInstallContext.source_dir_mask must be an absolute Path when set.",
             ),
             *bool_errs,
         )

@@ -206,7 +206,8 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
 | **Render DAG & Merkle Cache** | [`render_dag.md`](internals/render_dag.md) | AST nodes, 3-phase compilation, `render_lock.json`, `RenderCache` |
 | **Folder Delivery Engine** | [`delivery_engine.md`](internals/delivery_engine.md) | `plan_folder_delivery`, `FileAction` algebra, collision guards |
 | **WAL, Rollback & GC** | [`rollback_and_wal.md`](internals/rollback_and_wal.md) | `state.toml`, `wal/actions.json` & `stash/`, `RollbackPolicy`, `drift gc` |
-| **Config, Hooks & Deps** | [`configuration_and_hooks.md`](internals/configuration_and_hooks.md) | Workspace/package TOML, engines, hooks, DAG, `.drift_ignore`, 3-state paths |
+| **Config, Hooks & Deps** | [`configuration_and_hooks.md`](internals/configuration_and_hooks.md) | Workspace/package TOML, engines, Python hooks, DAG, `.drift_ignore`, 3-state paths |
+| **Lifecycle & Custom Hooks** | [`lifecycle_hooks.md`](internals/lifecycle_hooks.md) | `[hooks]` cross-OS parser, `HookCommand`/`HookSpec`, pre-flight, `HookExecFlags`, execution engine |
 | **Drift Adoption & FCDs** | [`drift_adoption_and_fcd.md`](internals/drift_adoption_and_fcd.md) | `reverse-sync`, convergent drift, `drift adopt`, `fully_controlled_dirs` |
 | **3-Way Template De-Rendering (Math & Algos)** | [`template_adopt_derendering.md`](internals/template_adopt_derendering.md) | Orthogonal `T <-> R <-> H` matrix (`0.1`–`4.2`), hunk fission, token calculus |
 | **3-Way Template De-Rendering (Architecture)** | [`template_adopt_architecture.md`](internals/template_adopt_architecture.md) | `DiffUnit`, `AdoptPatch`, `SpliceSpan`, pure-Python Two-Step `diff3` pipeline |

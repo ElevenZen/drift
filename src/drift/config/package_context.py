@@ -19,7 +19,7 @@ Layers (ordered bottom-up by dependency):
         PackageContext
             - Resolved paths, render_engines, env_resolve, source_payload_subdir, enable_render
             - validate(), create(), source_payload_dir, override_env_keys, package_envs()
-            - tier_dir(tier), hooks_dir(tier), with_source_dir(), with_render_dir(), with_install_dir()
+            - tier_dir(tier), hooks_dir(tier), with_render_dir(), with_install_dir()
 ===============================================================================
 """
 
@@ -153,12 +153,6 @@ class PackageContext:
         """Context manager to activate package-specific environment variables and secrets in os.environ."""
         with self.env_resolve.impact.scope():
             yield
-
-    def with_source_dir(self, source_dir: Path) -> "PackageContext":
-        """Returns a cloned PackageContext with source_dir rebound to source_dir (or self when unchanged)."""
-        if source_dir == self.source_dir:
-            return self
-        return dataclasses.replace(self, source_dir=source_dir)
 
     def with_render_dir(self, render_dir: Path) -> "PackageContext":
         """Returns a cloned PackageContext with render_dir rebound to render_dir (or self when unchanged)."""

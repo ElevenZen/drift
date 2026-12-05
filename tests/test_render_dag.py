@@ -1185,7 +1185,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         self.assertIn("merkle_shared", ctx.result.updated_lockfile.payload_hashes)
         self.assertNotIn("stale_evicted", ctx.result.updated_lockfile.payload_hashes)
 
-        # 3. IndependentFileNode normalizes 0o755 via context.executable_src_paths before Merkle hashing
+        # 3. IndependentFileNode normalizes 0o755 via context.expected_executable_src_paths before Merkle hashing
         if sys.platform != "win32":
             src_hook = self.root / "src_hook.sh"
             src_hook.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -1199,7 +1199,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
                 bucket=RenderBucket.HOOKS,
                 cache=RenderCache(),
                 silent=True,
-                executable_src_paths=frozenset({src_hook}),
+                expected_executable_src_paths=frozenset({src_hook}),
             )
             exec_node.digest(ctx_exec)
             self.assertTrue(bool(src_hook.stat().st_mode & 0o111))

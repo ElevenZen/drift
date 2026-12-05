@@ -144,7 +144,7 @@ The AST is implemented in [`src/drift/render/render_dag.py`](../../src/drift/ren
   * **Destination (`dst_path`)**: Target path in `render/<pkg>/...`
   * **Source (`src_path`)**: Source asset in `src/<pkg>/...`
   * **Prerequisites (`depends_on`)**: `[IndependentFileNode(src_path)]`
-  * **Digestion Semantics**: Verifies cache match (and executable mode when `dst_path` is in `context.executable_dst_paths`); copies static file 1:1 to destination (applying POSIX `0o755` before hashing if `dst_path` is a configured hook); emits `CREATE_COPY` (if new) or `UPDATE_COPY` (if existing); computes Merkle hash and updates lockfile + `RenderCache` state.
+  * **Digestion Semantics**: Verifies cache match (and executable mode when `dst_path` is in `context.expected_executable_dst_paths`); copies static file 1:1 to destination (applying POSIX `0o755` before hashing if `dst_path` is a configured hook); emits `CREATE_COPY` (if new) or `UPDATE_COPY` (if existing); computes Merkle hash and updates lockfile + `RenderCache` state.
 
 * **`DirectoryNode`**
   * **Destination (`dst_path`)**: Target directory path in `render/<pkg>/dir`
@@ -156,7 +156,7 @@ The AST is implemented in [`src/drift/render/render_dag.py`](../../src/drift/ren
   * **Destination (`dst_path`)**: Stripped output path in `render/<pkg>/file`
   * **Source (`src_path`)**: Template source path in `src/<pkg>/file.<suffix>`
   * **Prerequisites (`depends_on`)**: `[I, T, V, E]` (optional input file node `I`, template node `T`, environment `JsonNode` `V`, engine `JsonNode` `E`)
-  * **Digestion Semantics**: Verifies cache match (and executable mode when `dst_path` is in `context.executable_dst_paths`); compiles template via `render_template_to_file` (preserving template mode bits, then applying `0o755` before hashing if `dst_path` is a configured hook); records child `input_node` active hashes in `NodeHashes.subtree_hashes`; emits `RENDER_ITEM`.
+  * **Digestion Semantics**: Verifies cache match (and executable mode when `dst_path` is in `context.expected_executable_dst_paths`); compiles template via `render_template_to_file` (preserving template mode bits, then applying `0o755` before hashing if `dst_path` is a configured hook); records child `input_node` active hashes in `NodeHashes.subtree_hashes`; emits `RENDER_ITEM`.
 
 * **`PackageConfigNode`**
   * **Destination (`dst_path`)**: `render/<pkg>/.drift/drift_package.toml`
@@ -198,7 +198,7 @@ The expansion pipeline relies on `ExpansionContext` to manage traversal state:
 * `render_engines`: Active `RenderEngineRegistry`.
 * `cache`: Process-level `RenderCache`.
 * `path_translation`: Dictionary mapping source path prefixes to destination path prefixes.
-* `executable_src_paths` & `executable_dst_paths`: `FrozenSet[Path]` sets of configured internal hook source paths (when `ensure_hooks_executable_in_src=True`) and destination paths in `render/<pkg>/.drift/hooks/`. During `create_node_for_file`, if either `check_missing_executable_mode(dst_path, ctx.executable_dst_paths)` or `check_missing_executable_mode(file_path, ctx.executable_src_paths)` is `True` on POSIX, `RenderCache` lookup is bypassed so a concrete `StaticFileNode` / `EngineOutputFileNode` re-digests and applies `0o755` instead of returning a stale `CachedNode`.
+* `expected_executable_src_paths` & `expected_executable_dst_paths`: `FrozenSet[Path]` sets of configured internal hook source paths (when `ensure_hooks_executable_in_src=True`) and destination paths in `render/<pkg>/.drift/hooks/`. During `create_node_for_file`, if either `check_missing_executable_mode(dst_path, ctx.expected_executable_dst_paths)` or `check_missing_executable_mode(file_path, ctx.expected_executable_src_paths)` is `True` on POSIX, `RenderCache` lookup is bypassed so a concrete `StaticFileNode` / `EngineOutputFileNode` re-digests and applies `0o755` instead of returning a stale `CachedNode`.
 * `node_refs`: Dictionary mapping translation-aware keys (`f"{to_node_key(src)}::{to_node_key(dst)}"`) to existing AST node instances, ensuring diamond deduplication without colliding across engine-input vs. payload path translations.
 * `collision_map`: Dictionary mapping `dst_path -> src_path` to detect output collisions.
 * `visiting_paths` (`Set[str]`) & `visiting_engines` (`List[str]`): Active recursion chains for cycle detection.
@@ -288,8 +288,8 @@ A single monolithic compilation pass cannot render a package because of strict c
 * **Compilation**: Translates scripts and templates from `src/<pkg>/drift_hooks/` (excluding `DEFAULT_JUNK_IGNORE_PATTERNS` junk) into `render/<pkg>/.drift/hooks/`.
 * **In-DAG Executable Permission Enforcement (`0o755` on POSIX)**:
   Because [`own_hash`](#1-low-level-disk-hash-own_hash) hashes `st_mode & 0o777`, mutating hook permissions *after* DAG digestion would desynchronize disk modes from `RenderCache` and `render_lock.json` (causing false `SKIP_IDENTICAL` dry-runs and spurious cache misses on the next run). Drift instead enforces both source and destination permissions uniformly inside `Node.digest()` **immediately before `compute_merkle_node_hash()`**:
-  1. **Leaf Source Normalization (`executable_src_paths` on `IndependentFileNode.digest`)**: When `settings.ensure_hooks_executable_in_src` is `True`, `render_hooks()` populates `executable_src_paths` with resolved source hook/template paths (`cmd.resolve_source_match().path`). During post-order digestion (when `context.dry_run` is `False`), leaf `IndependentFileNode.digest()` applies `0o755` (`ensure_executable_mode`) right before hashing the source file on disk (`create_node_for_file` also bypasses `RenderCache` if a configured source hook lost `+x`). When `ensure_hooks_executable_in_src` is `False`, `executable_src_paths` is empty and `src/` files remain untouched.
-  2. **Output Destination Enforcement (`executable_dst_paths` on `StaticFileNode` / `EngineOutputFileNode.digest`)**: `render_hooks()` passes `executable_dsts = frozenset(cmd.render_path for cmd in hooks.internal_commands)` into both `build_phase2_hooks_dag()` (`ExpansionContext.executable_dst_paths`) and `DigestionContext.executable_dst_paths`:
+  1. **Leaf Source Normalization (`expected_executable_src_paths` on `IndependentFileNode.digest`)**: When `settings.ensure_hooks_executable_in_src` is `True`, `render_hooks()` populates `expected_executable_src_paths` with resolved source hook/template paths (`cmd.resolve_source_match().path`). During post-order digestion (when `context.dry_run` is `False`), leaf `IndependentFileNode.digest()` applies `0o755` (`ensure_executable_mode`) right before hashing the source file on disk (`create_node_for_file` also bypasses `RenderCache` if a configured source hook lost `+x`). When `ensure_hooks_executable_in_src` is `False`, `expected_executable_src_paths` is empty and `src/` files remain untouched.
+  2. **Output Destination Enforcement (`expected_executable_dst_paths` on `StaticFileNode` / `EngineOutputFileNode.digest`)**: `render_hooks()` passes `expected_executable_dsts = frozenset(cmd.render_path for cmd in hooks.internal_commands)` into both `build_phase2_hooks_dag()` (`ExpansionContext.expected_executable_dst_paths`) and `DigestionContext.expected_executable_dst_paths`:
      * During `StaticFileNode.digest()` and `EngineOutputFileNode.digest()`, `_apply_executable_mode_if_configured()` sets `0o755` on configured destination hooks **immediately after writing/copying and before `compute_merkle_node_hash()`**, while unconfigured helper files in `drift_hooks/` preserve their original modes.
      * During cache lookup (`create_node_for_file` for `RenderCache` and `check_and_apply_cache` for `RenderLockfile`), `check_missing_executable_mode()` checks whether a configured hook on disk lacks executable bits (`not (st_mode & 0o111)`). If missing (for example, when an existing `0o644` helper in `drift_hooks/` is newly added to `[hooks]`), caches force a miss so the node re-digests, plans `UPDATE_COPY` / `RENDER_ITEM` accurately in `--dry-run`, applies `0o755` in live mode, and persists the `0o755` Merkle hash.
 * **Pruning & Lockfile**: Obsolete hook scripts in `render/<pkg>/.drift/hooks/` are pruned (`DELETE_ITEM`), and `hook_hashes` in `.drift/render_lock.json` is updated.
@@ -337,11 +337,11 @@ This guarantees that all input nodes, templates, environment JSON nodes, and eng
 ### 6.2 Digestion Flow & Cache Verification
 During `node.digest(context)`:
 1. **Cache & Executable Mode Verification (`check_and_apply_cache`)**:
-   * Returns `False` immediately if `context.force` is `True` or if `check_missing_executable_mode(target_path, context.executable_dst_paths)` detects a configured hook script missing POSIX executable bits (`0o111`).
+   * Returns `False` immediately if `context.force` is `True` or if `check_missing_executable_mode(target_path, context.expected_executable_dst_paths)` detects a configured hook script missing POSIX executable bits (`0o111`).
    * Otherwise checks `context.lockfile.check_lockfile_matches(...)` to verify the destination exists on disk and its candidate Merkle hash matches the recorded bucket hash.
    * On hit: skips disk writes, attaches `subtree_hashes` (`collect_node_subtree_hashes(node)`), appends `target_path` to `skipped_paths`, emits `SKIP_IDENTICAL`, records the hash in `active_hashes`, and updates `RenderCache`.
 2. **Execution on Miss**:
-   * Executes the physical operation when `context.dry_run` is `False` (compiling template, copying static file, or creating directory + `.drift_keep`), and applies `0o755` via `_apply_executable_mode_if_configured` if `dst_path` is in `context.executable_dst_paths`.
+   * Executes the physical operation when `context.dry_run` is `False` (compiling template, copying static file, or creating directory + `.drift_keep`), and applies `0o755` via `_apply_executable_mode_if_configured` if `dst_path` is in `context.expected_executable_dst_paths`.
    * Emits the corresponding `FileAction` (`CREATE_COPY`, `UPDATE_COPY`, `RENDER_ITEM`, `WRITE_CONFIG`, `ENSURE_DIR`).
    * Computes the post-permission disk `own_hash` and `merkle_hash` (attaching `subtree_hashes` for `EngineOutputFileNode`), appends `dst_path` to `rendered_paths`, and registers the hash in `active_hashes` and `RenderCache`.
 
@@ -425,7 +425,7 @@ The Render DAG is completely decoupled from direct host output through [`FileAct
 When `drift render --dry-run` (or `drift plan`) is invoked:
 1. Phase 1 (`compile_package_config_from_source_dir(..., dry_run=True)`) compiles config templates inside an ephemeral directory pre-seeded from `render/<pkg>/.drift/` and rebases actions back to `render/<pkg>/`.
 2. `context.dry_run = True` is propagated through Phase 2 and Phase 3 `DigestionContext`s (and `handle_driftignore_file`).
-3. DAG construction, `executable_src_paths` / `executable_dst_paths` permission-miss detection, path translation, collision detection, and topological sorting execute normally without touching `src/` or `render/`.
+3. DAG construction, `expected_executable_src_paths` / `expected_executable_dst_paths` permission-miss detection, path translation, collision detection, and topological sorting execute normally without touching `src/` or `render/`.
 4. Node digestion, `.drift_ignore` inspection, and `final_lockfile` comparison record exact planned `FileAction`s (including `WRITE_CONFIG`, hook `CREATE_COPY`/`UPDATE_COPY`/`RENDER_ITEM`, and `WRITE_CACHE`).
 
 ### 8.4 Functional Metrics Derivation
@@ -442,7 +442,7 @@ When `drift render --dry-run` (or `drift plan`) is invoked:
        * Builds `PackageConfigNode` & expands `UnknownPathNode`s (using a pre-seeded ephemeral `.drift/` directory and rebasing actions when `dry_run=True`)
        * `digest_render_dag()` $\to$ merges TOMLs, runs `drift_package.py`, stitches envs, writes `.drift/drift_package.toml` (`WRITE_CONFIG` / `SKIP_IDENTICAL`), updates `config_hashes`
     2. **Phase 2 (`render_hooks` & `evaluate_requirements`)**:
-       * `build_phase2_hooks_dag(..., executable_src_paths=..., executable_dst_paths=...)` & `digest_render_dag()` compile `drift_hooks/` into `.drift/hooks/` (applying `0o755` inside `IndependentFileNode.digest` when `settings.ensure_hooks_executable_in_src=True` and inside `StaticFileNode`/`EngineOutputFileNode.digest` via `executable_dst_paths` right before Merkle hashing, pruning obsolete hooks, updating `hook_hashes`)
+       * `build_phase2_hooks_dag(..., expected_executable_src_paths=..., expected_executable_dst_paths=...)` & `digest_render_dag()` compile `drift_hooks/` into `.drift/hooks/` (applying `0o755` inside `IndependentFileNode.digest` when `settings.ensure_hooks_executable_in_src=True` and inside `StaticFileNode`/`EngineOutputFileNode.digest` via `expected_executable_dst_paths` right before Merkle hashing, pruning obsolete hooks, updating `hook_hashes`)
        * `evaluate_requirements()` checks declarative host facts & runs `probe` hook (returns `SKIPPED` if unmet)
     3. **Pre-Flight `prepare_source`, Phase 3 (`_execute_phase3_payload`) & Unified Action Merge**:
        * Runs `_trigger_prepare_source_with_notice()` (and invalidates `render_cache` + re-runs Phase 1 and Phase 2 when `prepare_source` succeeds)

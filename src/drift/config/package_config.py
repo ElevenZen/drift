@@ -22,10 +22,8 @@ Pipeline Architecture:
 
     3. Tier Loading, Immutable Rebinding & Runtime Helpers (PackageConfig)
        ├─ Tier loaders: `from_tier()`, `compile_from_source_dir()`, `from_source_dir()`,
-       │    `from_render_dir()`, `from_install_dir()`, `from_rendered_file()`.
-       ├─ Immutable rebinding & guards: `with_context()`, `with_env_resolve()`,
-       │    `with_source_dir()`, `with_render_dir()`, `with_install_dir()`,
-       │    `with_workspace()`, `assert_matches_workspace()`.
+       │    `from_render_dir()`, `from_install_dir()`.
+       ├─ Immutable rebinding: `with_context()`.
        └─ Runtime queries: `get_install_method()` (Windows symlink privilege check),
             `get_drift_package_facts()`, `evaluate_requirements()`, `package_envs()`.
 
@@ -48,10 +46,8 @@ Layers (ordered bottom-up by dependency):
         PackageConfig
             - validate(), create(), default(), from_dict()
             - from_tier(), compile_from_source_dir(), from_source_dir(),
-              from_render_dir(), from_install_dir(), from_rendered_file()
-            - with_context(), with_env_resolve(), with_source_dir(),
-              with_render_dir(), with_install_dir(), with_workspace(),
-              assert_matches_workspace()
+              from_render_dir(), from_install_dir()
+            - with_context()
             - get_install_method(), get_target_directory(), get_source_directory_to_render(),
               get_render_engines(), is_package_config_file(), get_drift_package_facts(),
               evaluate_requirements(), package_envs()
@@ -273,11 +269,11 @@ class PackageDependencies:
             )
             raise ConfigError("\n".join(errors))
 
-        has_non_dep = any(not isinstance(d, PackageDependency) for d in self.items)
+        all_deps = all(isinstance(d, PackageDependency) for d in self.items)
         items_type_err = choose(
-            has_non_dep,
-            "PackageDependencies.items must be a tuple of PackageDependency instances.",
+            all_deps,
             None,
+            "PackageDependencies.items must be a tuple of PackageDependency instances.",
         )
         valid_items: Tuple[PackageDependency, ...] = tuple(
             d for d in self.items if isinstance(d, PackageDependency)
@@ -832,68 +828,6 @@ class PackageConfig(AlwaysTruthy):
             tier=target_tier,
         )
 
-    def with_env_resolve(self, env_resolve: EnvResolve) -> "PackageConfig":
-        """Returns a cloned PackageConfig with its PackageContext's env_resolve rebound (or self when unchanged)."""
-        if env_resolve == self.ctx.env_resolve:
-            return self
-        return self.with_context(replace(self.ctx, env_resolve=env_resolve))
-
-    def with_source_dir(self, source_dir: Path) -> "PackageConfig":
-        """Returns a cloned PackageConfig with ctx.source_dir rebound to source_dir."""
-        return self.with_context(self.ctx.with_source_dir(source_dir))
-
-    def with_render_dir(self, render_dir: Path) -> "PackageConfig":
-        """Returns a cloned PackageConfig with ctx.render_dir rebound to render_dir."""
-        return self.with_context(self.ctx.with_render_dir(render_dir))
-
-    def with_install_dir(self, install_dir: Path) -> "PackageConfig":
-        """Returns a cloned PackageConfig with ctx.install_dir rebound to install_dir."""
-        return self.with_context(self.ctx.with_install_dir(install_dir))
-
-    def with_workspace(
-        self,
-        workspace_config: "WorkspaceConfig",
-        tier: Optional[PackageTier] = None,
-    ) -> "PackageConfig":
-        """Returns a cloned PackageConfig rebound to the given workspace_config's paths, engines, and envs."""
-        effective_engines = workspace_config.render_engine_configs.overlay(self.render_engine_overrides)
-        resolved_env = resolve_env_configs(
-            current_layer=self.env_resolve.current,
-            lower_layer=workspace_config.env_resolve.effective,
-            package_facts=self.get_drift_package_facts(workspace_config, check_symlink=False),
-        )
-        new_ctx = PackageContext.create(
-            package_name=self.name,
-            workspace_config=workspace_config,
-            target_dir_override=self.package.target_directory,
-            render_engines_override=effective_engines,
-            env_resolve=resolved_env,
-            source_payload_subdir=self.package.source_directory,
-            enable_render=self.package.enable_render,
-        )
-        return self.with_context(new_ctx, tier=tier)
-
-    def assert_matches_workspace(self, workspace_config: "WorkspaceConfig") -> None:
-        """Asserts that this PackageConfig's PackageContext directories match workspace_config."""
-        expected_source = workspace_config.source_path / self.name
-        expected_render = workspace_config.render_path / self.name
-        expected_install = workspace_config.install_path / self.name
-        if self.tier == PackageTier.SOURCE and self.ctx.source_dir != expected_source:
-            raise ValueError(
-                f"PackageConfig '{self.name}' source_dir '{self.ctx.source_dir.as_posix()}' "
-                f"does not match workspace source_path '{expected_source.as_posix()}'."
-            )
-        if self.tier in (PackageTier.SOURCE, PackageTier.RENDER) and self.ctx.render_dir != expected_render:
-            raise ValueError(
-                f"PackageConfig '{self.name}' render_dir '{self.ctx.render_dir.as_posix()}' "
-                f"does not match workspace render_path '{expected_render.as_posix()}'."
-            )
-        if self.tier == PackageTier.INSTALL and self.ctx.install_dir != expected_install:
-            raise ValueError(
-                f"PackageConfig '{self.name}' install_dir '{self.ctx.install_dir.as_posix()}' "
-                f"does not match workspace install_path '{expected_install.as_posix()}'."
-            )
-
     def validate(self) -> None:
         """Validates canonical PackageConfig invariants:
         - `package`, `ctx`, `tier`, `hooks`, and `requirements` must match their canonical domain types.
@@ -1263,21 +1197,4 @@ class PackageConfig(AlwaysTruthy):
         return load_package_config_for_install(
             package_dir=package_dir,
             workspace_config=workspace_config,
-        )
-
-    @classmethod
-    def from_rendered_file(
-        cls,
-        package_toml_path: Path,
-        package_name: str,
-        workspace_config: "WorkspaceConfig",
-        tier: PackageTier = PackageTier.RENDER,
-    ) -> "PackageConfig":
-        """Loads package configuration directly from a rendered drift_package.toml file."""
-        from .package_loader import load_package_config_rendered
-        return load_package_config_rendered(
-            package_toml_path=package_toml_path,
-            package_name=package_name,
-            workspace_config=workspace_config,
-            tier=tier,
         )

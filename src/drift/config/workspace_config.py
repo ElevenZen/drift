@@ -28,9 +28,9 @@ Pipeline Architecture:
     3. Package Discovery, Enablement & Fact Projection (WorkspaceConfig)
        ├─ get_package_names_from_dir / get_package_names_with_config_file_from_dir /
        │    get_package_names_from_source_dir + is_package_enabled ->
-       │    filter_{source,render,install,custom_dir,given}_packages_by_target.
-       └─ get_default_install_method() (Windows symlink demotion / privilege guard),
-            fetch_secrets(), and `get_drift_package_facts()`.
+       │    filter_{source,render,install,given}_packages_by_target.
+       └─ get_default_install_method() (Windows symlink demotion / privilege guard)
+            and `get_drift_package_facts()`.
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -52,7 +52,7 @@ Layers (ordered bottom-up by dependency):
 
     Layer 3: Top-Level Workspace Model Container
         WorkspaceConfig
-            - validate(), from_dict(), from_workspace_dir(), fetch_secrets()
+            - validate(), from_dict(), from_workspace_dir()
             - Properties: source_path, render_path, install_path, backup_path,
               default_target_path, git_user_name, git_user_email
             - Method & sandbox helpers: get_default_install_method(),
@@ -61,8 +61,7 @@ Layers (ordered bottom-up by dependency):
               check_dir_has_package_config(), get_package_names_with_config_file_from_dir(),
               get_package_names_from_source_dir(), is_package_enabled(),
               filter_source_packages_by_target(), filter_render_packages_by_target(),
-              filter_install_packages_by_target(), filter_custom_dir_packages_by_target(),
-              filter_given_packages_by_target()
+              filter_install_packages_by_target(), filter_given_packages_by_target()
 ===============================================================================
 """
 
@@ -593,10 +592,6 @@ class WorkspaceConfig(AlwaysTruthy):
         if errors:
             raise ConfigError("\n".join(errors))
 
-    def fetch_secrets(self) -> Dict[str, str]:
-        """Fetches and decrypts workspace secrets using this workspace's drift_root and secrets config."""
-        return fetch_workspace_secrets(self.drift_root, self.secrets)
-
     @property
     def source_path(self) -> Path:
         """Returns the absolute path to source directory."""
@@ -796,23 +791,6 @@ class WorkspaceConfig(AlwaysTruthy):
             available_packages=discovered,
             target_packages=target_packages,
             error_context_dir=self.install_path,
-            missing_ok=missing_ok,
-        )
-
-    def filter_custom_dir_packages_by_target(
-        self,
-        custom_dir: Path,
-        target_packages: Optional[Sequence[str]] = None,
-        missing_ok: bool = False,
-    ) -> List[str]:
-        """Discovers packages in the given directory containing a literal drift_package.toml,
-        filtering by target packages if provided.
-        """
-        discovered = self.get_package_names_with_config_file_from_dir(custom_dir)
-        return self.filter_given_packages_by_target(
-            available_packages=discovered,
-            target_packages=target_packages,
-            error_context_dir=custom_dir,
             missing_ok=missing_ok,
         )
 

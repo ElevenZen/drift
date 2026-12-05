@@ -10,7 +10,7 @@ Pipeline Architecture:
          key when inside package_render_dir (or absolute POSIX otherwise).
        - hash_file_disk hashes (path_key, mode_oct, content) and
          hash_directory_disk hashes (DIR, path_key, mode_oct) with SHA-256;
-         hash_bytes and hash_text hash raw payloads.
+         hash_text hashes raw text payloads.
        - format_hash_log shortens hashes and hash collections for readable logs.
 
     2. Node & Merkle Hash Assembly
@@ -25,7 +25,6 @@ Layers (ordered bottom-up by dependency):
     Layer 1: Log Formatting, Path Key Normalization & Low-Level Disk/Byte Hashes
         format_hash_log(hash_val, length) -> str
         resolve_hash_path_key(path, package_render_dir) -> str
-        hash_bytes(data) -> str
         hash_text(text) -> str
         hash_file_disk(file_path, package_render_dir) -> Optional[str]
         hash_directory_disk(dir_path, package_render_dir) -> Optional[str]
@@ -79,11 +78,6 @@ def resolve_hash_path_key(path: Path, package_render_dir: Optional[Path] = None)
     if package_render_dir is not None:
         return to_relative_posix(path.resolve(), package_render_dir.resolve())
     return path.resolve().as_posix()
-
-
-def hash_bytes(data: bytes) -> str:
-    """Computes a deterministic SHA-256 hex digest over raw bytes."""
-    return hashlib.sha256(data).hexdigest()
 
 
 def hash_text(text: str) -> str:

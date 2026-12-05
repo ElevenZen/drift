@@ -521,6 +521,8 @@ def _dry_run_skip_hook_spec(spec: HookSpec, exec_flags: HookExecFlags) -> HookRe
 
 def _build_hook_runtime_envs(spec: HookSpec, exec_flags: HookExecFlags) -> Dict[str, str]:
     """Constructs Tier 2.5 (filtered non-interactive defaults) and Tier 2 (runtime hook facts) env vars."""
+    # Filter out Tier 2.5 external non-interactive defaults overridden by effective [env.override] keys
+    # (DEFAULT_HOOK_COMMON_ENVS are always injected unconditionally below).
     ext_envs = branch(
         exec_flags.inject_non_interactive_envs,
         lambda: dict(star_filter(
@@ -676,6 +678,10 @@ def execute_hook_spec(
 
     env_ctx = branch(exec_flags.load_envs, spec.ctx.package_envs, nullcontext)
     with env_ctx:
+        # Hooks not in DRY_RUN_ENABLED_HOOKS (probe, prepare_source) skip execution in dry_run,
+        # running preflight checks on all INTERNAL_SCRIPT commands (and EXTERNAL_SCRIPT/SYSTEM_BINARY
+        # commands when spec.preflight_check=True) before returning SKIPPED or handling failure.
+        # Preflight runs inside env_ctx so PATH-based SYSTEM_BINARY lookups reflect package envs.
         if exec_flags.dry_run and spec.hook_name not in DRY_RUN_ENABLED_HOOKS:
             return _dry_run_skip_hook_spec(spec, exec_flags=exec_flags)
 
@@ -788,7 +794,7 @@ def compile_source_hook_spec(
             lambda cmd: _bind_compiled_source_command(cmd, hooks.ctx),
             source_spec.commands,
         ))
-    return source_spec.with_overrides(commands=compiled_cmds)
+    return source_spec.with_commands(compiled_cmds)
 
 
 def execute_source_hook_spec(

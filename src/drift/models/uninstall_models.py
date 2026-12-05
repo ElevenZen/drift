@@ -276,10 +276,6 @@ class UninstallResult(SerializableModel):
     def __len__(self):
         return len([p.package for p in self.packages if p.status == "SUCCESS"])
 
-    @property
-    def uninstalled_packages(self) -> List[str]:
-        return [p.package for p in self.packages if p.status == "SUCCESS"]
-
     def format_text(self, verbose: bool = False) -> str:
         """Formats the uninstallation/detachment results or simulation plan for terminal output."""
         if not self.packages:

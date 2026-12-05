@@ -8,7 +8,7 @@ Layer 2: Pipeline Orchestration
     - render_hooks(hooks, render_cache, settings, ...) -> DigestionResult
 
 Layer 1: DAG Construction & Path Translation
-    - build_phase2_hooks_dag(pkg_ctx, render_cache, executable_src_paths, executable_dst_paths) -> PackageHooksNode
+    - build_phase2_hooks_dag(pkg_ctx, render_cache, expected_executable_src_paths, expected_executable_dst_paths) -> PackageHooksNode
 ===============================================================================
 """
 
@@ -45,8 +45,8 @@ logger = logging.getLogger(__name__)
 def build_phase2_hooks_dag(
     pkg_ctx: "PackageContext",
     render_cache: "RenderCache",
-    executable_src_paths: FrozenSet[Path] = frozenset(),
-    executable_dst_paths: FrozenSet[Path] = frozenset(),
+    expected_executable_src_paths: FrozenSet[Path] = frozenset(),
+    expected_executable_dst_paths: FrozenSet[Path] = frozenset(),
 ) -> PackageHooksNode:
     """Constructs and expands the Phase 2 AST Merkle DAG for all files and directories in drift_hooks/."""
     pkg_name = pkg_ctx.package_name
@@ -69,8 +69,8 @@ def build_phase2_hooks_dag(
         pkg_ctx=pkg_ctx,
         render_cache=render_cache,
         path_translation={hooks_src_dir: dst_prefix},
-        executable_src_paths=executable_src_paths,
-        executable_dst_paths=executable_dst_paths,
+        expected_executable_src_paths=expected_executable_src_paths,
+        expected_executable_dst_paths=expected_executable_dst_paths,
     )
 
 
@@ -84,15 +84,15 @@ def render_hooks(
 ) -> DigestionResult:
     """Renders all lifecycle & custom hooks in src/<pkg>/drift_hooks into <pkg_render_dir>/.drift/hooks.
 
-    Passes `executable_src_paths` (when `settings.ensure_hooks_executable_in_src` is True) and
-    `executable_dst_paths` into the Phase 2 Merkle DAG so `IndependentFileNode.digest` and
+    Passes `expected_executable_src_paths` (when `settings.ensure_hooks_executable_in_src` is True) and
+    `expected_executable_dst_paths` into the Phase 2 Merkle DAG so `IndependentFileNode.digest` and
     `StaticFileNode` / `EngineOutputFileNode.digest` apply `0o755` immediately before Merkle hashing,
     prunes obsolete hook files, and updates `lockfile.hook_hashes`.
     """
     pkg_ctx = hooks.ctx
     eff_cache = branch(no_cache, RenderCache, lambda: render_cache)
 
-    executable_srcs: FrozenSet[Path] = branch(
+    expected_executable_srcs: FrozenSet[Path] = branch(
         settings.ensure_hooks_executable_in_src,
         lambda: frozenset(
             filter(
@@ -105,14 +105,14 @@ def render_hooks(
         ),
         frozenset,
     )
-    executable_dsts: FrozenSet[Path] = frozenset(
+    expected_executable_dsts: FrozenSet[Path] = frozenset(
         filter(None, map(lambda cmd: cmd.render_path, hooks.internal_commands))
     )
     hooks_root = build_phase2_hooks_dag(
         pkg_ctx=pkg_ctx,
         render_cache=eff_cache,
-        executable_src_paths=executable_srcs,
-        executable_dst_paths=executable_dsts,
+        expected_executable_src_paths=expected_executable_srcs,
+        expected_executable_dst_paths=expected_executable_dsts,
     )
 
     lockfile = RenderLockfile.load_from_dir(pkg_ctx.render_dir)
@@ -127,8 +127,8 @@ def render_hooks(
         force=no_cache,
         dry_run=dry_run,
         silent=silent,
-        executable_src_paths=executable_srcs,
-        executable_dst_paths=executable_dsts,
+        expected_executable_src_paths=expected_executable_srcs,
+        expected_executable_dst_paths=expected_executable_dsts,
     )
 
     with pkg_ctx.package_envs():

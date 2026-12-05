@@ -430,12 +430,6 @@ class WorkspaceHealthReport:
         """Returns True only if overall_status is GOOD."""
         return self.is_healthy()
 
-    def get_check(self, name: str) -> Optional[CheckResult]:
-        for c in self.checks:
-            if c.name == name:
-                return c
-        return None
-
     def format_diagnostic_summary(self) -> str:
         lines = []
         for c in self.checks:

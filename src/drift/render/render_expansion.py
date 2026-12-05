@@ -8,8 +8,8 @@ Pipeline Architecture:
     1. Package DAG Construction (build_package_dag)
        - Wraps discovered items as UnknownPathNode children of root_cls,
          constructs env_node from pkg_ctx.env_resolve.impact.restricted_env(),
-         initializes ExpansionContext (including executable_src_paths and
-         executable_dst_paths), and calls expand_node_dependencies.
+         initializes ExpansionContext (including expected_executable_src_paths and
+         expected_executable_dst_paths), and calls expand_node_dependencies.
 
     2. Recursive Dependency & Engine Input Expansion
        - expand_node_dependencies replaces UnknownPathNode entries via
@@ -44,7 +44,7 @@ Layers (ordered bottom-up by dependency):
         expand_node_dependencies(root, ctx) -> None
 
     Layer 3: Package DAG Builder Entry Point
-        build_package_dag(root_cls, items, pkg_ctx, render_cache, path_translation, executable_src_paths, executable_dst_paths) -> _RootNodeT
+        build_package_dag(root_cls, items, pkg_ctx, render_cache, path_translation, expected_executable_src_paths, expected_executable_dst_paths) -> _RootNodeT
 ===============================================================================
 """
 
@@ -104,8 +104,8 @@ class ExpansionContext:
     render_engines: "RenderEngineRegistry"
     cache: RenderCache
     path_translation: Dict[Path, Path] = field(default_factory=dict)
-    executable_src_paths: FrozenSet[Path] = field(default_factory=frozenset)
-    executable_dst_paths: FrozenSet[Path] = field(default_factory=frozenset)
+    expected_executable_src_paths: FrozenSet[Path] = field(default_factory=frozenset)
+    expected_executable_dst_paths: FrozenSet[Path] = field(default_factory=frozenset)
     node_refs: Dict[str, Node] = field(default_factory=dict)
     collision_map: Dict[Path, Path] = field(default_factory=dict)
     visiting_paths: Set[str] = field(default_factory=set)
@@ -170,8 +170,8 @@ class ExpansionContext:
             render_engines=self.render_engines,
             cache=self.cache,
             path_translation=self.get_engine_input_translation_rules(),
-            executable_src_paths=self.executable_src_paths,
-            executable_dst_paths=self.executable_dst_paths,
+            expected_executable_src_paths=self.expected_executable_src_paths,
+            expected_executable_dst_paths=self.expected_executable_dst_paths,
             node_refs=self.node_refs,
             collision_map=self.collision_map,
             visiting_paths=self.visiting_paths,
@@ -270,9 +270,10 @@ def create_node_for_file(file_path: Path, ctx: ExpansionContext) -> Node:
     ctx.collision_map[dst_path] = file_path
 
     # 5. Check process-level running cache for the translated dst_path (bypassing if configured hook lacks +x)
-    has_missing_exec_bit = check_missing_executable_mode(
-        dst_path, ctx.executable_dst_paths
-    ) or check_missing_executable_mode(file_path, ctx.executable_src_paths)
+    has_missing_exec_bit = (
+        check_missing_executable_mode(dst_path, ctx.expected_executable_dst_paths)
+        or check_missing_executable_mode(file_path, ctx.expected_executable_src_paths)
+    )
     cached_hashes = branch(
         has_missing_exec_bit,
         lambda: None,
@@ -361,8 +362,8 @@ def build_package_dag(
     pkg_ctx: "PackageContext",
     render_cache: RenderCache,
     path_translation: Dict[Path, Path],
-    executable_src_paths: FrozenSet[Path] = frozenset(),
-    executable_dst_paths: FrozenSet[Path] = frozenset(),
+    expected_executable_src_paths: FrozenSet[Path] = frozenset(),
+    expected_executable_dst_paths: FrozenSet[Path] = frozenset(),
 ) -> _RootNodeT:
     """Constructs and expands a package-scoped AST Merkle DAG (Phase 2 Hooks or Phase 3 Payload).
 
@@ -385,8 +386,8 @@ def build_package_dag(
         render_engines=pkg_ctx.render_engines,
         cache=render_cache,
         path_translation=path_translation,
-        executable_src_paths=executable_src_paths,
-        executable_dst_paths=executable_dst_paths,
+        expected_executable_src_paths=expected_executable_src_paths,
+        expected_executable_dst_paths=expected_executable_dst_paths,
         drift_root=pkg_ctx.drift_root,
         package_render_dir=pkg_ctx.render_dir,
         package_src_dir=pkg_ctx.source_dir,

@@ -36,7 +36,7 @@ Layers (ordered bottom-up by dependency):
 
     Layer 3: Regex Ignore Engine
         DriftIgnore (load_from_dir, strip_comments, match_path, filter_deployable_files,
-        set_ignore_keep_file, with_ignore_keep_file)
+        with_ignore_keep_file)
 ===============================================================================
 """
 
@@ -169,10 +169,6 @@ class DriftIgnore(IgnoreHandler):
                 self.set_with_slash.append(pattern)
             else:
                 self.set_without_slash.append(pattern)
-
-    def set_ignore_keep_file(self, ignore: bool) -> None:
-        """Sets whether DRIFT_KEEP_FILE_NAME is ignored by match_path in-place."""
-        self.ignore_keep_file = ignore
 
     def with_ignore_keep_file(self, ignore: bool) -> "DriftIgnore":
         """Returns a new DriftIgnore instance with ignore_keep_file set to the given boolean."""

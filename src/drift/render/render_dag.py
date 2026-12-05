@@ -16,8 +16,8 @@ Pipeline Architecture:
          CachedNode preserves child lockfile hashes across warm cache hits.
 
     2. Polymorphic Leaf Artifact Digestion
-       - IndependentFileNode: enforces 0o755 on executable_src_paths (non-dry-run)
-         and computes its Merkle hash.
+       - IndependentFileNode: enforces 0o755 on expected_executable_src_paths
+         (non-dry-run) and computes its Merkle hash.
        - StaticFileNode / EngineOutputFileNode: checks lockfile cache via
          check_and_apply_cache, copies static files or compiles templates via
          render_template_to_file inside context.template_env_scope(), applies
@@ -45,7 +45,7 @@ Pipeline Architecture:
 Layers (ordered bottom-up by dependency):
     Layer 1: Logging, Executable Permission & Subtree Hash Helpers
         _log_digested_action(action, context) -> None
-        check_missing_executable_mode(path, executable_paths) -> bool
+        check_missing_executable_mode(path, expected_executable_paths) -> bool
         ensure_executable_mode(path, label) -> None
         _apply_executable_mode_if_configured(dst_path, context) -> None
         collect_node_subtree_hashes(node) -> Tuple[str, ...]
@@ -99,9 +99,9 @@ def _log_digested_action(action: FileAction, context: "DigestionContext") -> Non
         logger.info(line)
 
 
-def check_missing_executable_mode(path: Path, executable_paths: FrozenSet[Path]) -> bool:
-    """Returns True on POSIX when path is in executable_paths and exists without executable bits."""
-    if sys.platform == "win32" or path not in executable_paths or not path.is_file():
+def check_missing_executable_mode(path: Path, expected_executable_paths: FrozenSet[Path]) -> bool:
+    """Returns True on POSIX when path is in expected_executable_paths and exists without executable bits."""
+    if sys.platform == "win32" or path not in expected_executable_paths or not path.is_file():
         return False
     try:
         return not bool(path.stat().st_mode & 0o111)
@@ -109,7 +109,7 @@ def check_missing_executable_mode(path: Path, executable_paths: FrozenSet[Path])
         return False
 
 
-def ensure_executable_mode(path: Path, label: str = "rendered") -> None:
+def ensure_executable_mode(path: Path, label: str) -> None:
     """Ensures a regular file has 0o755 executable bits on POSIX if missing."""
     if sys.platform == "win32" or not path.is_file():
         return
@@ -123,7 +123,7 @@ def ensure_executable_mode(path: Path, label: str = "rendered") -> None:
 
 def _apply_executable_mode_if_configured(dst_path: Path, context: "DigestionContext") -> None:
     """Ensures 0o755 executable bits on POSIX before hashing when dst_path is a configured hook."""
-    if dst_path in context.executable_dst_paths:
+    if dst_path in context.expected_executable_dst_paths:
         ensure_executable_mode(dst_path, label="rendered")
 
 
@@ -241,7 +241,7 @@ class IndependentFileNode(FileNode[Path]):
         super().__init__(dst_path=src_path, src_path=src_path)
 
     def digest(self, context: "DigestionContext") -> None:
-        if not context.dry_run and self.src_path in context.executable_src_paths:
+        if not context.dry_run and self.src_path in context.expected_executable_src_paths:
             ensure_executable_mode(self.src_path, label="source")
         super().digest(context)
 

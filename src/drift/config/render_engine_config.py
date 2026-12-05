@@ -156,11 +156,12 @@ def _check_engine_suffix(suffix: Any, allow_empty: bool = False) -> Optional[str
 
 def _check_engine_command(render_command: Any, allow_empty: bool = False) -> Optional[str]:
     """Returns an error message if render_command token tuple structure is invalid."""
-    if (
-        not isinstance(render_command, tuple)
-        or (not allow_empty and not render_command)
-        or not all(isinstance(token, str) and bool(token) for token in render_command)
-    ):
+    is_valid = (
+        isinstance(render_command, tuple)
+        and (allow_empty or bool(render_command))
+        and all(isinstance(token, str) and bool(token) for token in render_command)
+    )
+    if not is_valid:
         return "render_command must be a non-empty list of strings."
     return None
 
@@ -245,10 +246,6 @@ class RenderEngineOverride(AlwaysTruthy):
         """Builds a RenderEngineOverride instance from a parsed package [render.<name>] TOML dictionary."""
         parsed = _parse_engine_dict_fields(name, config_dict, base_dir=base_dir, known_keys=cls.KNOWN_KEYS)
         return cls(name=name, **parsed)
-
-    def copy(self) -> "RenderEngineOverride":
-        """Returns self (RenderEngineOverride is deeply immutable)."""
-        return self
 
     def to_config(self) -> "RenderEngineConfig":
         """Promotes this override into a complete RenderEngineConfig (validating full completeness)."""
@@ -362,10 +359,6 @@ class RenderEngineConfig(AlwaysTruthy):
         """Builds a RenderEngineConfig instance from a parsed [render.<name>] TOML dictionary."""
         parsed = _parse_engine_dict_fields(name, config_dict, base_dir=base_dir, known_keys=cls.KNOWN_KEYS)
         return cls(name=name, **parsed)
-
-    def copy(self) -> "RenderEngineConfig":
-        """Returns self (RenderEngineConfig is deeply immutable)."""
-        return self
 
     def patch(self, override: RenderEngineOverride) -> "RenderEngineConfig":
         """Creates a new RenderEngineConfig by applying non-empty RenderEngineOverride fields onto this config."""
@@ -499,9 +492,6 @@ class RenderEngineRegistry(AlwaysTruthy, Mapping[str, RenderEngineConfig]):
             return dict(self._engines) == dict(other)
         return False
 
-    def copy(self) -> "RenderEngineRegistry":
-        return self
-
     def overlay(
         self,
         overrides: Sequence[RenderEngineOverride] = (),
@@ -548,7 +538,7 @@ class RenderEngineRegistry(AlwaysTruthy, Mapping[str, RenderEngineConfig]):
             lambda name, engine: branch(
                 name in override_map,
                 lambda: capture_config_error(lambda: engine.patch(override_map[name])),
-                lambda: (engine.copy(), None),
+                lambda: (engine, None),
             ),
             self._engines.items(),
         )

@@ -16,23 +16,24 @@ Pipeline Architecture:
             strips disabled keywords.
 
     2. Command Classification & Tier Binding
-       ├─ HookCommand.from_tokens / HookCommand.parse: classifies pre-split or raw
-       │    commands into HookCommandKind (INTERNAL_SCRIPT, EXTERNAL_SCRIPT,
-       │    SYSTEM_BINARY) and binds PackageContext, PackageTier, and default cwd.
+       ├─ HookCommand.from_tokens: classifies pre-split commands into
+       │    HookCommandKind (INTERNAL_SCRIPT, EXTERNAL_SCRIPT, SYSTEM_BINARY)
+       │    and binds PackageContext, PackageTier, and default cwd.
        └─ parse_hook_commands_from_tokens: maps pre-tokenized commands into
             HookCommands while aggregating all classification errors in one pass.
 
     3. Self-Validating Atomic Domain Models
        ├─ HookCommand: frozen dataclass validated in __post_init__ via validate().
        └─ HookSpec: frozen dataclass validated in __post_init__ via validate(),
-            constructed via HookSpec.create or HookSpec.parse.
+            constructed via HookSpec.create, with immutable transforms
+            with_context / with_overrides(tier, cwd) / with_timeout / with_commands.
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
     Layer 1: Scalar Parsers, Tokenization & Path Containment Helpers
         TokenizedRawCommand, _parse_single_timeout, _strip_outer_quotes,
         _split_hook_command_tokens, _format_drift_hooks_isolation_error,
-        _check_is_invalid_internal_relpath, _raw_hook_item_to_str,
+        _is_valid_internal_relpath, _raw_hook_item_to_str,
         _validate_raw_hook_value, _normalize_raw_hook_commands
 
     Layer 2: HookCommandKind & HookCommand
@@ -57,11 +58,9 @@ import shlex
 from typing import Any, FrozenSet, Optional, Sequence, Tuple, Union
 
 from ..core.constants import (
-    DEFAULT_HOOK_TIMEOUT,
     DRIFT_HOOKS_DIR_NAME,
     INSTALLATION_HOOK_NAMES,
     LIFECYCLE_HOOK_DEFAULT_TIERS,
-    LIFECYCLE_HOOK_NAMES,
     PackageTier,
 )
 from ..core.exceptions import ConfigError
@@ -86,7 +85,6 @@ from .render_engine_config import RenderSourceMatch
 
 TokenizedRawCommand = Tuple[str, Tuple[str, ...]]
 
-_LIFECYCLE_HOOK_NAME_SET: FrozenSet[str] = frozenset(LIFECYCLE_HOOK_NAMES)
 _INSTALLATION_HOOK_NAME_SET: FrozenSet[str] = frozenset(INSTALLATION_HOOK_NAMES)
 _DISABLED_HOOK_KEYWORDS: FrozenSet[str] = frozenset({"", "disable", "disabled"})
 _DISABLED_TIMEOUT_STRINGS: FrozenSet[str] = frozenset({"false", "none", "disable"})
@@ -192,9 +190,9 @@ def _format_drift_hooks_isolation_error(
     )
 
 
-def _check_is_invalid_internal_relpath(relpath: Any) -> bool:
-    """Returns True if internal_script_relpath is missing, non-relative, dot, or escapes drift_hooks/."""
-    return not isinstance(relpath, Path) or not check_is_confined_relative_path(relpath, allow_dot=False)
+def _is_valid_internal_relpath(relpath: Any) -> bool:
+    """Returns True if internal_script_relpath is a relative Path confined inside drift_hooks/ (not '.')."""
+    return isinstance(relpath, Path) and check_is_confined_relative_path(relpath, allow_dot=False)
 
 
 def _raw_hook_item_to_str(item: Union[str, Path]) -> str:
@@ -347,31 +345,25 @@ class HookCommand:
             ),
             lambda: None,
         )
-        is_invalid_internal = self.kind == HookCommandKind.INTERNAL_SCRIPT and (
-            _check_is_invalid_internal_relpath(self.internal_script_relpath)
-            or (
-                ctx_ok
-                and tier_ok
-                and (not isinstance(self.script_path, Path) or not check_is_absolute_path(self.script_path))
-            )
+        is_valid_internal = _is_valid_internal_relpath(self.internal_script_relpath) and (
+            not (ctx_ok and tier_ok)
+            or (isinstance(self.script_path, Path) and check_is_absolute_path(self.script_path))
         )
-        is_invalid_external = self.kind == HookCommandKind.EXTERNAL_SCRIPT and (
-            not isinstance(self.external_path, Path) or not check_is_absolute_path(self.external_path)
-        )
-        is_invalid_binary = self.kind == HookCommandKind.SYSTEM_BINARY and (
-            not isinstance(self.binary_name, str)
-            or not self.binary_name
-            or check_has_path_separator(self.binary_name)
+        is_valid_external = isinstance(self.external_path, Path) and check_is_absolute_path(self.external_path)
+        is_valid_binary = (
+            isinstance(self.binary_name, str)
+            and bool(self.binary_name)
+            and not check_has_path_separator(self.binary_name)
         )
         target_err = branch(
-            is_invalid_internal,
+            self.kind == HookCommandKind.INTERNAL_SCRIPT and not is_valid_internal,
             lambda: (
                 f"HookCommand internal_script_relpath must be a relative Path inside "
                 f"'{DRIFT_HOOKS_DIR_NAME}/' and script_path must be absolute for package '{pkg_name}'."
             ),
-            is_invalid_external,
+            self.kind == HookCommandKind.EXTERNAL_SCRIPT and not is_valid_external,
             lambda: f"HookCommand external_path must be an absolute Path for package '{pkg_name}'.",
-            is_invalid_binary,
+            self.kind == HookCommandKind.SYSTEM_BINARY and not is_valid_binary,
             lambda: (
                 f"HookCommand binary_name must be a non-empty bare command name without path "
                 f"separators for package '{pkg_name}', got {self.binary_name!r}."
@@ -627,32 +619,6 @@ class HookCommand:
             binary_name=exe_token,
         )
 
-    @classmethod
-    def parse(
-        cls,
-        raw_cmd: str,
-        hook_name: str,
-        tier: PackageTier,
-        ctx: PackageContext,
-        use_posix: bool = True,
-        is_custom: bool = False,
-    ) -> "HookCommand":
-        """Tokenizes and classifies a single hook command string, binding it to `(ctx, tier)`."""
-        tokens = _split_hook_command_tokens(
-            raw_cmd=raw_cmd,
-            hook_name=hook_name,
-            package_name=ctx.package_name,
-            use_posix=use_posix,
-        )
-        return cls.from_tokens(
-            raw_cmd=raw_cmd,
-            tokens=tokens,
-            hook_name=hook_name,
-            tier=tier,
-            ctx=ctx,
-            is_custom=is_custom,
-        )
-
 
 def _build_internal_hook_command(
     raw_cmd: str,
@@ -695,8 +661,7 @@ def parse_hook_commands_from_tokens(
     is_custom: bool = False,
 ) -> Tuple[HookCommand, ...]:
     """Classifies pre-tokenized `(raw_cmd, tokens)` pairs into HookCommands, collecting all errors in one pass."""
-    parsed_cmds, cmd_errs = partition_config_outcomes(
-        starmap(
+    parsed_cmds, cmd_errs = partition_config_outcomes(starmap(
             lambda raw_c, tokens: capture_config_error(
                 lambda: HookCommand.from_tokens(
                     raw_cmd=raw_c,
@@ -708,8 +673,7 @@ def parse_hook_commands_from_tokens(
                 )
             ),
             tokenized_cmds,
-        )
-    )
+        ))
     if cmd_errs:
         raise ConfigError("\n".join(cmd_errs))
     return parsed_cmds
@@ -741,7 +705,7 @@ class HookSpec(AlwaysTruthy):
         - `ctx` must be a `PackageContext`, `hook_name` a non-empty `str`, and `tier` / `default_tier`
           `PackageTier` instances (with built-in lifecycle hooks matching `LIFECYCLE_HOOK_DEFAULT_TIERS`).
         - `is_fatal`, `preflight_check`, and `is_custom` must be strict `bool` instances, and `timeout`
-          must be `None` or a positive finite `int | float` (rejecting `bool`).
+          must be `None` or a positive finite `float`.
         - `commands` must be a non-empty `Tuple[HookCommand, ...]` where every command shares `self.ctx`.
         Collects all independent violations and raises ConfigError.
         """
@@ -796,19 +760,16 @@ class HookSpec(AlwaysTruthy):
             lambda: f"Hook '{label_name}' must contain at least one command for package '{pkg_name}'.",
             lambda: None,
         )
-        is_invalid_timeout = self.timeout is not None and (
-            isinstance(self.timeout, bool)
-            or not isinstance(self.timeout, (int, float))
-            or not math.isfinite(self.timeout)
-            or self.timeout <= 0
+        is_valid_timeout = self.timeout is None or (
+            isinstance(self.timeout, float) and math.isfinite(self.timeout) and self.timeout > 0
         )
         timeout_err = branch(
-            is_invalid_timeout,
-            lambda: (
-                f"timeout for hook '{label_name}' must be a positive number or None "
-                f"(use false, -1, or one of 'false'/'none'/'disable' to disable) for package '{pkg_name}'."
-            ),
+            is_valid_timeout,
             lambda: None,
+            lambda: (
+                f"timeout for hook '{label_name}' must be a positive finite float or None "
+                f"for package '{pkg_name}'."
+            ),
         )
 
         def _check_cmd(cmd: Any) -> Optional[str]:
@@ -850,7 +811,7 @@ class HookSpec(AlwaysTruthy):
         is_custom: bool = False,
         default_tier: Optional[PackageTier] = None,
     ) -> "HookSpec":
-        """Constructs a canonical HookSpec, resolving default_tier from hook_name/is_custom when omitted."""
+        """Constructs a canonical HookSpec, normalizing non-bool int timeout to float and resolving default_tier when omitted."""
         resolved_default = when_none(
             default_tier,
             lambda: choose(
@@ -859,81 +820,21 @@ class HookSpec(AlwaysTruthy):
                 LIFECYCLE_HOOK_DEFAULT_TIERS.get(hook_name, PackageTier.INSTALL),
             ),
         )
+        resolved_timeout: Optional[float] = branch(
+            type(timeout) is int,
+            lambda: float(timeout),  # type: ignore[arg-type]
+            lambda: timeout,
+        )
         return cls(
             hook_name=hook_name,
             commands=tuple(commands),
             tier=tier,
-            timeout=timeout,
+            timeout=resolved_timeout,
             is_fatal=is_fatal,
             preflight_check=preflight_check,
             ctx=ctx,
             is_custom=is_custom,
             default_tier=resolved_default,
-        )
-
-    @classmethod
-    def parse(
-        cls,
-        hook_name: str,
-        raw_commands: Any,
-        tier: PackageTier,
-        ctx: PackageContext,
-        timeout: Union[float, int, str, bool, None] = DEFAULT_HOOK_TIMEOUT,
-        is_fatal: Optional[bool] = None,
-        is_custom: Optional[bool] = None,
-    ) -> Optional["HookSpec"]:
-        """Parses a raw hook command value (string or list of strings) into a HookSpec, or None when unset/disabled.
-
-        Defaults `is_fatal` (when omitted) to `True` for installation lifecycle hooks (`INSTALLATION_HOOK_NAMES`)
-        and `False` otherwise, delegating `default_tier` resolution to `HookSpec.create`.
-        """
-        eff_timeout: Optional[float] = branch(
-            timeout is None,
-            lambda: None,
-            lambda: _parse_single_timeout(timeout, f"timeout for hook '{hook_name}'", ctx.package_name),
-        )
-        if is_fatal is not None and not isinstance(is_fatal, bool):
-            raise ConfigError(
-                f"is_fatal for hook '{hook_name}' must be a boolean for package '{ctx.package_name}', "
-                f"got {type(is_fatal).__name__}."
-            )
-        eff_is_custom = when_none(is_custom, hook_name not in _LIFECYCLE_HOOK_NAME_SET)
-        eff_is_fatal = when_none(
-            is_fatal,
-            not eff_is_custom and hook_name in _INSTALLATION_HOOK_NAME_SET,
-        )
-
-        _validate_raw_hook_value(hook_name, raw_commands, ctx.package_name)
-        raw_cmds = _normalize_raw_hook_commands(raw_commands)
-        if not raw_cmds:
-            return None
-
-        parsed_cmds, cmd_errs = partition_config_outcomes(
-            map(
-                lambda raw_c: capture_config_error(
-                    lambda: HookCommand.parse(
-                        raw_cmd=raw_c,
-                        hook_name=hook_name,
-                        tier=tier,
-                        ctx=ctx,
-                        use_posix=True,
-                        is_custom=eff_is_custom,
-                    )
-                ),
-                raw_cmds,
-            )
-        )
-        if cmd_errs:
-            raise ConfigError("\n".join(cmd_errs))
-        return cls.create(
-            hook_name=hook_name,
-            commands=parsed_cmds,
-            tier=tier,
-            timeout=eff_timeout,
-            is_fatal=eff_is_fatal,
-            preflight_check=True,
-            ctx=ctx,
-            is_custom=eff_is_custom,
         )
 
     def with_context(self, new_ctx: PackageContext, tier: Optional[PackageTier] = None) -> "HookSpec":
@@ -952,27 +853,12 @@ class HookSpec(AlwaysTruthy):
         self,
         tier: Optional[PackageTier] = None,
         cwd: Optional[Path] = None,
-        timeout: Optional[Union[float, int, str, bool]] = None,
-        commands: Optional[Sequence[HookCommand]] = None,
     ) -> "HookSpec":
-        """Returns an immutable clone of this HookSpec with tier, cwd, timeout, or command updates (or self when unchanged).
-
-        Passing `timeout=None` leaves `self.timeout` unchanged; passing `False`, `-1`, or
-        `'false'`/`'none'`/`'disable'` disables the timeout (`spec.timeout = None`).
-        """
+        """Returns an immutable clone of this HookSpec with tier and/or cwd updates (or self when unchanged)."""
         if cwd is not None and not check_is_absolute_path(cwd):
             raise ValueError(f"Working directory '{cwd.as_posix()}' must be absolute.")
-        if timeout is None:
-            eff_timeout = self.timeout
-        else:
-            try:
-                eff_timeout = _parse_single_timeout(timeout, "Hook timeout", self.ctx.package_name)
-            except ConfigError as exc:
-                raise ValueError(str(exc)) from exc
         target_tier = when_none(tier, self.tier)
         base_cmds = branch(
-            commands is not None,
-            lambda: tuple(commands),  # type: ignore[arg-type]
             target_tier != self.tier,
             lambda: tuple(map(lambda cmd: cmd.for_tier(target_tier), self.commands)),
             lambda: self.commands,
@@ -982,14 +868,28 @@ class HookSpec(AlwaysTruthy):
             lambda: tuple(map(lambda cmd: cmd.with_overrides(cwd=cwd), base_cmds)),
             lambda: base_cmds,
         )
-        if target_tier == self.tier and eff_timeout == self.timeout and eff_cmds == self.commands:
+        if target_tier == self.tier and eff_cmds == self.commands:
             return self
         return dataclasses.replace(
             self,
             tier=target_tier,
-            timeout=eff_timeout,
             commands=eff_cmds,
         )
+
+    def with_timeout(self, timeout: Optional[float]) -> "HookSpec":
+        """Returns an immutable clone of this HookSpec with an updated canonical timeout (`None` disables timeout), or self when unchanged."""
+        if timeout is None and self.timeout is None:
+            return self
+        if isinstance(timeout, float) and timeout == self.timeout:
+            return self
+        return dataclasses.replace(self, timeout=timeout)
+
+    def with_commands(self, commands: Sequence[HookCommand]) -> "HookSpec":
+        """Returns an immutable clone of this HookSpec with replaced commands (or self when unchanged)."""
+        eff_cmds = tuple(commands)
+        if eff_cmds == self.commands:
+            return self
+        return dataclasses.replace(self, commands=eff_cmds)
 
     @property
     def pkg_tier_dir(self) -> Path:

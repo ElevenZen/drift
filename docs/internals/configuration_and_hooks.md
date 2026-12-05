@@ -191,12 +191,14 @@ command = "drift_hooks/build.sh"
 3. **`drift_package.toml -> enable_install`**: Controls whether compiled files in `render/` are staged to `install/` and deployed to the host (`false` isolates the package strictly inside the `render/` sandbox, even under `--force`).
 
 ### 3.5 Tier-Aware Lifecycle & Custom Hooks (`PackageContext`, `HookCommand`, `HookSpec`, `PackageHooks`)
+> For the full parsing, cross-OS overlay algebra, pre-flight payload timeline, source-tier template compilation, interpreter dispatch, and execution engine specification, see [`lifecycle_hooks.md`](lifecycle_hooks.md).
+
 * **4-Step `PackageConfig.from_dict` Ingestion Order**:
   1. Parses `PackageSectionConfig` (resolving default `target_directory` from `workspace_config.default_target_path` when omitted).
   2. Parses `render_engine_overrides` (`RenderEngineOverride`) and computes `effective_engines`.
   3. Parses `requirements` and `env_resolve` (extracting `override_env_keys = frozenset(env_resolve.effective.override.keys())`).
   4. Builds `PackageContext.create(...)` (target directory, effective render engines, `env_resolve`, `source_payload_subdir`, `enable_render`) and parses `PackageHooks.from_dict(hooks_data, ctx=ctx, tier=tier)`.
-* **Command Classification (`HookCommandKind`, `HookCommand.parse`, & `HookCommand.from_tokens`)**:
+* **Command Classification (`HookCommandKind` & `HookCommand.from_tokens`)**:
   * Each hook accepts either a single command string or a `List[str]` of sequential commands parsed with `shlex.split(raw_cmd, posix=True)` under `[hooks]` / `[hooks.custom]` and `posix=False` under `[hooks.windows]` / `[hooks.windows.custom]`.
   * **`INTERNAL_SCRIPT`**: Relative path under `drift_hooks/<sub_rel>` (or an absolute path inside `src/<pkg>/drift_hooks/`). Stores `internal_script_relpath: Path` and resolves `source_path`, `render_path`, `install_path`, and `script_path` dynamically via `PackageContext`.
   * **`EXTERNAL_SCRIPT`**: Absolute path outside `src/<pkg>/drift_hooks/` (or `~/...` expanded at ingestion). Relative paths outside `drift_hooks/` containing path separators raise `ConfigError`.

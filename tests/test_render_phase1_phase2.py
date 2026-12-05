@@ -561,7 +561,7 @@ def configure_package(context):
                 )
 
     def test_render_sandbox_and_package_context_rebinding(self) -> None:
-        """Verifies WorkspaceConfig.with_render_sandbox and PackageConfig.with_workspace/with_render_dir
+        """Verifies WorkspaceConfig.with_render_sandbox and PackageConfig.with_context
         redirect Phase 1, Phase 2, and Phase 3 outputs into an isolated directory without polluting
         the canonical render/ folder or workspace render_cache.
         """
@@ -624,21 +624,14 @@ def configure_package(context):
             self.assertTrue(res2.is_success)
             self.assertEqual(res2.status, "UP_TO_DATE")
 
-            # 3. PackageContext rebinding via with_workspace, with_render_dir, with_install_dir, and assert_matches_workspace
+            # 3. PackageContext rebinding via with_context + PackageContext.with_render_dir
             pkg_cfg = PackageConfig.from_source_dir(pkg_dir, self.workspace_config, dry_run=True)
             self.assertIs(pkg_cfg.ctx, pkg_cfg.hooks.ctx)
             self.assertEqual(pkg_cfg.get_source_directory_to_render(), pkg_dir)
             self.assertEqual(pkg_cfg.get_render_engines(), pkg_cfg.ctx.render_engines)
-            pkg_cfg.assert_matches_workspace(self.workspace_config)
-            with self.assertRaises(ValueError):
-                pkg_cfg.assert_matches_workspace(sandbox_ws)
-
-            rebound_ws_cfg = pkg_cfg.with_workspace(sandbox_ws)
-            rebound_ws_cfg.assert_matches_workspace(sandbox_ws)
-            self.assertIs(rebound_ws_cfg.ctx, rebound_ws_cfg.hooks.ctx)
 
             override_dir_2 = Path(tmp_override).resolve() / "override_pkg_2"
-            rebound_dir_cfg = pkg_cfg.with_render_dir(override_dir_2)
+            rebound_dir_cfg = pkg_cfg.with_context(pkg_cfg.ctx.with_render_dir(override_dir_2))
             self.assertEqual(rebound_dir_cfg.ctx.render_dir, override_dir_2)
             self.assertIs(rebound_dir_cfg.ctx, rebound_dir_cfg.hooks.ctx)
             with rebound_dir_cfg.package_envs():
@@ -671,19 +664,15 @@ def configure_package(context):
                 self.assertTrue((ephemeral_render_dir / "config.txt").is_file())
             self.assertFalse(ephemeral_render_dir.exists())
 
-            # 5. INSTALL tier with_install_dir and assert_matches_workspace
+            # 5. INSTALL tier rebinding via with_context + PackageContext.with_install_dir
             sandbox_install_base = Path(tmp_override).resolve() / "sandbox_install"
-            sandbox_install_ws = self.workspace_config.with_install_sandbox(sandbox_install_base)
             install_tier_cfg = PackageConfig.from_render_dir(override_dir, sandbox_ws)
             install_rebound = install_tier_cfg.with_context(
-                install_tier_cfg.ctx, tier=PackageTier.INSTALL
-            ).with_install_dir(sandbox_install_base / "override_pkg")
+                install_tier_cfg.ctx.with_install_dir(sandbox_install_base / "override_pkg"),
+                tier=PackageTier.INSTALL,
+            )
             self.assertEqual(install_rebound.ctx.install_dir, sandbox_install_base / "override_pkg")
             self.assertEqual(install_rebound.hooks.pkg_tier_dir, sandbox_install_base / "override_pkg")
-            with self.assertRaises(ValueError):
-                install_rebound.assert_matches_workspace(sandbox_ws)
-            install_ws_aligned = install_rebound.with_workspace(sandbox_install_ws)
-            install_ws_aligned.assert_matches_workspace(sandbox_install_ws)
 
     def test_render_hooks_and_compile_source_hook_spec_no_cache_cold_warm_force(self) -> None:
         """Verifies two-pass cold/warm caching and no_cache=True force recompilation for hook rendering."""
@@ -986,14 +975,14 @@ def configure_package(context):
         self.assertIn("drift_package.envst.toml", str(cm_multi.exception))
         self.assertIn("drift_package.alt.toml", str(cm_multi.exception))
 
-    def test_executable_src_paths_warm_cache_bypass_and_ambient_env_isolation_and_dynamic_config_two_pass(self) -> None:
-        """Verifies executable_src_paths warm-cache bypass, ambient shell noise immunity vs [env.fallback] invalidation, and prepare_source mutating drift_package.local.toml across 2 passes."""
+    def test_expected_executable_src_paths_warm_cache_bypass_and_ambient_env_isolation_and_dynamic_config_two_pass(self) -> None:
+        """Verifies expected_executable_src_paths warm-cache bypass, ambient shell noise immunity vs [env.fallback] invalidation, and prepare_source mutating drift_package.local.toml across 2 passes."""
         import sys
         from drift.core.file_action import FileActionType
         from drift.render.render_hooks import render_hooks
         from drift.utils.env_utils import env_scope
 
-        # 1. executable_src_paths bypasses warm RenderCache when ensure_hooks_executable_in_src=True
+        # 1. expected_executable_src_paths bypasses warm RenderCache when ensure_hooks_executable_in_src=True
         if sys.platform != "win32":
             pkg_exec = self.src_dir / "pkg_exec_src"
             (pkg_exec / "drift_hooks").mkdir(parents=True, exist_ok=True)
@@ -1007,7 +996,7 @@ def configure_package(context):
             render_hooks(cfg1.hooks, self.workspace_config.render_cache, self.workspace_config.settings, silent=True)
             self.assertFalse(bool(src_sh.stat().st_mode & 0o111))
 
-            # Promote helper.sh into [hooks] while warm in RenderCache -> executable_src_paths forces chmod 0o755!
+            # Promote helper.sh into [hooks] while warm in RenderCache -> expected_executable_src_paths forces chmod 0o755!
             (pkg_exec / PACKAGE_CONFIG_FILE_NAME).write_text(
                 '[package]\nname = "pkg_exec_src"\n[hooks]\npost_install = "drift_hooks/helper.sh"\n',
                 encoding="utf-8",

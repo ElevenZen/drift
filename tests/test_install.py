@@ -4666,8 +4666,10 @@ class TestFolderDeliveryActionLogging(unittest.TestCase):
         canonical_base = ws_root / "install"
 
         ws_rebase = WorkspaceConfig(ws_root)
-        pkg_a = PackageConfig.default("pkg_a", ws_rebase).with_install_dir(staged_base / "pkg_a")
-        pkg_b = PackageConfig.default("pkg_b", ws_rebase).with_install_dir(staged_base / "pkg_b")
+        pkg_a_base = PackageConfig.default("pkg_a", ws_rebase)
+        pkg_b_base = PackageConfig.default("pkg_b", ws_rebase)
+        pkg_a = pkg_a_base.with_context(pkg_a_base.ctx.with_install_dir(staged_base / "pkg_a"))
+        pkg_b = pkg_b_base.with_context(pkg_b_base.ctx.with_install_dir(staged_base / "pkg_b"))
 
         ctx_a = PackageInstallContext(
             pkg_name="pkg_a",

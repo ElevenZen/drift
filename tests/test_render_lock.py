@@ -20,7 +20,6 @@ from drift.render.render_dag import (
     CachedNode,
 )
 from drift.render.render_hasher import (
-    hash_bytes,
     hash_text,
     hash_file_disk,
     hash_directory_disk,
@@ -52,11 +51,11 @@ class TestRenderHasher(unittest.TestCase):
         # Collections
         self.assertEqual(format_hash_log([full_hash, full_hash]), "[e3b0c44298, e3b0c44298]")
 
-    def test_hash_bytes_and_text(self) -> None:
-        """Validates basic SHA-256 computation over bytes and strings."""
-        data = b"hello drift incremental render"
+    def test_hash_text(self) -> None:
+        """Validates deterministic SHA-256 computation over UTF-8 text."""
+        import hashlib
         text = "hello drift incremental render"
-        self.assertEqual(hash_bytes(data), hash_text(text))
+        self.assertEqual(hash_text(text), hashlib.sha256(text.encode("utf-8")).hexdigest())
         self.assertEqual(len(hash_text(text)), 64)
 
     def test_hash_file_disk_missing(self) -> None:

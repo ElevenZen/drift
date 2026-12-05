@@ -37,7 +37,7 @@ Layers (ordered bottom-up by dependency):
     Layer 2: Digestion Models, Cache Application & Scoped Pruning
         DigestionResult (actions, rendered_paths, skipped_paths, pruned_paths,
         updated_lockfile, active_paths, rebase)
-        DigestionContext (execution flags, template_env_scope, hash helpers,
+        DigestionContext (execution flags, template_env_scope, hash_file,
         log_action, save_lockfile, add_active_hash)
         check_and_apply_cache(node, target_path, context) -> bool
         _prune_obsolete_entries(candidates, active_set, stop_dir, context) -> List[Path]
@@ -160,13 +160,14 @@ class DigestionContext:
     force: bool = False
     dry_run: bool = False
     silent: bool = False
-    executable_src_paths: FrozenSet[Path] = field(default_factory=frozenset)
-    executable_dst_paths: FrozenSet[Path] = field(default_factory=frozenset)
+    expected_executable_src_paths: FrozenSet[Path] = field(default_factory=frozenset)
+    expected_executable_dst_paths: FrozenSet[Path] = field(default_factory=frozenset)
     env_impact: Optional["EnvImpact"] = None
 
     # Result container mutated during traversal (all paths relative to drift_root)
     result: DigestionResult = field(default_factory=DigestionResult)
-    # Active hashes set accumulated for lockfile synchronization
+    # Active Merkle hashes accumulated during this phase; the phase root container node
+    # (PackageConfigNode / PackageHooksNode / PackagePayloadNode) flushes them into its corresponding RenderBucket.
     active_hashes: Set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
@@ -191,11 +192,6 @@ class DigestionContext:
         """Computes file hash on disk, using package-relative path if within package render directory."""
         from .render_hasher import hash_file_disk
         return hash_file_disk(file_path, package_render_dir=self.absolute_package_render_dir)
-
-    def hash_directory(self, dir_path: Path) -> Optional[str]:
-        """Computes directory hash on disk, using package-relative path if within package render directory."""
-        from .render_hasher import hash_directory_disk
-        return hash_directory_disk(dir_path, package_render_dir=self.absolute_package_render_dir)
 
     def log_action(self, action: FileAction) -> None:
         """Logs action line using logger.debug when silent=True, or logger.info otherwise."""
@@ -229,7 +225,7 @@ def check_and_apply_cache(
         logger.debug(f"[Cache] Force bypass (context.force=True) for '{target_path}'.")
         return False
 
-    if check_missing_executable_mode(target_path, context.executable_dst_paths):
+    if check_missing_executable_mode(target_path, context.expected_executable_dst_paths):
         logger.debug(f"[Cache] Executable permission missing for configured hook '{target_path}'; forcing update.")
         return False
 

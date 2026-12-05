@@ -39,7 +39,7 @@ Every configuration and context class (`SettingsConfig`, `SecretsConfig`, `Works
 2. **Permissive Programmatic Factory (`@classmethod def create(...)`)**:
    - Coerces ergonomic caller inputs (`str -> Path`, `~` expansion, `"."` / `""` $\to$ `None`, `Sequence -> Tuple`, `Mapping -> MappingProxyType`, `"system"` codec $\to$ locale encoding, child `hooks` `(ctx, tier)` alignment) into canonical types and delegates to `cls(...)`.
 3. **Pure Structural `validate(self) -> None`**:
-   - **Zero side effects**: Must **never** mutate `self`, touch the filesystem (`exists()` / `is_file()`), or emit `logger.warning(...)` (otherwise every `replace(obj, ...)` or `.with_workspace(...)` re-logs warnings or fails in unit tests!).
+   - **Zero side effects**: Must **never** mutate `self`, touch the filesystem (`exists()` / `is_file()`), or emit `logger.warning(...)` (otherwise every `replace(obj, ...)` or `.with_context(...)` re-logs warnings or fails in unit tests!).
    - **Check field types first**: Before calling `.anchor`, `.items()`, or `.ctx` on fields, check `isinstance(...)` (including `isinstance(self.specs, MappingProxyType)` and `isinstance(self.items, tuple)`) so malformed programmatic construction or `replace(...)` raises `ConfigError` cleanly instead of `AttributeError`.
    - **Aggregate errors functionally & document concrete invariants (`SML005`)**: Collect all structural violations in one pure functional pass (`tuple(filter(None, chain(...)))`, `map`, `starmap` — no procedural `for`-loops, `.append()`, or multi-clause comprehensions) and raise `ConfigError("\n".join(errors))` rather than failing one field at a time. Every `validate(self)` docstring must state the concrete field invariants it enforces (never leave a generic `"Pure structural validation of X."` placeholder).
 4. **Ingestion-Only Rules (`from_dict` / `parse_*`)**:
@@ -54,7 +54,7 @@ Never pass a parent aggregate (`pkg_config: PackageConfig`) into a child compone
 - Extract a single frozen, validated shared leaf context (`PackageContext`) in a lower module layer holding **required** `package_name`, `source_dir`, `render_dir`, `install_dir`, `target_dir`, and `drift_root`, plus `render_engines`, `env_resolve`, `source_payload_subdir`, and `enable_render`.
 - **Workspace Tier Paths vs Host `target_dir`**: `WorkspaceConfig.validate()` and `PackageContext.validate()` enforce `check_is_absolute_path(p)` on all workspace-owned paths (`source_dir`, `render_dir`, `install_dir`, `drift_root`), while validating `target_dir` as a non-partially-anchored `Path` (matching `PackageSectionConfig.target_directory` so `assert_packages_target_dirs_valid` can aggregate `check_is_absolute_path(target_dir)` + outside-`drift_root` errors strictly across `enable_install = true` packages).
 - Both `PackageConfig` and `PackageHooks` hold required `ctx: PackageContext` and `tier: PackageTier` (`PackageConfig` delegates `.env_resolve` and `.pkg_tier_dir` via `@property`, and `PackageConfig.default(package_name, workspace_config, tier=...)` requires `workspace_config`).
-- **Parent-Child Alignment Invariant**: `PackageConfig.validate()` enforces `self.hooks.ctx == self.ctx` and `self.hooks.tier == self.tier`, `PackageConfig.create(...)` aligns `hooks` on programmatic construction, and `PackageConfig.with_context(new_ctx, tier=None)` / `.with_workspace(ws, tier=None)` rebind both atomically.
+- **Parent-Child Alignment Invariant**: `PackageConfig.validate()` enforces `self.hooks.ctx == self.ctx` and `self.hooks.tier == self.tier`, `PackageConfig.create(...)` aligns `hooks` on programmatic construction, and `PackageConfig.with_context(new_ctx, tier=None)` rebinds both atomically.
 
 ---
 
@@ -90,17 +90,17 @@ fval = float(val)
 if not math.isfinite(fval) or fval <= 0:
     raise ConfigError(...)
 ```
-Enforce this identically in **both** `from_dict()` ingestion **and** programmatic `.with_overrides(timeout=...)` methods.
+Enforce this identically in **both** `from_dict()` ingestion **and** programmatic `.with_timeout(...)` / `.validate()` methods.
 
 ---
 
-## Pattern 7: Identity-Preserving Immutable Rebinding (`with_context` / `with_overrides` / `with_workspace`) & Equality Fidelity
+## Pattern 7: Identity-Preserving Immutable Rebinding (`with_context` / `with_overrides` / `with_timeout`) & Equality Fidelity
 
-Never mutate domain configs in place (no `compute_effective_envs()` mutators). Expose pure rebinding methods (`with_context`, `with_overrides`, `with_workspace`) that:
+Never mutate domain configs in place (no `compute_effective_envs()` mutators). Expose pure rebinding methods (`with_context`, `with_overrides`, `with_timeout`, `with_commands`) that:
 1. Validate any overridden field values (e.g., timeout, `PackageTier`).
 2. **Short-circuit with `if ...: return self`** when resolved fields equal current fields to avoid redundant tree-wide allocations and re-validations.
 3. **Never Mark Semantic Fields `compare=False`**: If a field feeds a `@property` or `@cached_property` (such as `EnvResolve.all_facts` feeding `EnvResolve.impact`), it **must** remain `compare=True` (the default). Marking it `compare=False` causes `new_ctx == self.ctx` in `with_context()` to return `True` and silently discard updated state!
-4. Propagate both `ctx` and `tier` down to child specs/commands without double-rebinding (`HookSpec.parse` should build `HookCommand`s directly at the target `tier`, not default to `SOURCE` and immediately allocate a second copy via `.for_tier(tier)`).
+4. Propagate both `ctx` and `tier` down to child specs/commands without double-rebinding (`compile_hook_specs_from_dict` / `parse_hook_commands_from_tokens` should build `HookCommand`s directly at the target `tier`, not default to `SOURCE` and immediately allocate a second copy via `.for_tier(tier)`).
 
 ---
 
@@ -124,7 +124,7 @@ Internal Python APIs (`PackageConfig.from_tier`, `run_primitive_trigger_hook`, `
 ## Pattern 10: Explicit Intent Flags (`will_install_payload`), Zero Cross-Tier Fallback & Probe Isolation
 
 1. **Explicit Intent Booleans Over Tier Guessing**: Never infer operational intent indirectly from `hooks.tier == PackageTier.INSTALL` (e.g., `drift health` and `drift hooks` also inspect `INSTALL` without deploying new payload files!). Pass an explicit flag (`will_install_payload: bool = False`) and gate payload-satisfied external script exemptions on `will_install_payload and metadata.package.enable_install`.
-2. **Fail-Fast Compiled Tier Loading & Zero Cross-Tier / Legacy Root Fallbacks**: Compiled tiers (`render/<pkg>/`, `install/<pkg>/`) store config strictly at `.drift/drift_package.toml` (`check_has_compiled_package_config` — never fall back to root `drift_package.toml` or coerce via `with_workspace()`). Load staged/rendered tiers unconditionally via `PackageConfig.from_tier()` / `PackageConfig.from_install_dir()` (using `assert_package_tier_has_config` for tier readiness). In `drift hook`, when `--from` is omitted for a custom hook, inspect `PackageTier.INSTALL` to read `spec.default_tier` and dispatch strictly to that tier without silently falling back to `src/`.
+2. **Fail-Fast Compiled Tier Loading & Zero Cross-Tier / Legacy Root Fallbacks**: Compiled tiers (`render/<pkg>/`, `install/<pkg>/`) store config strictly at `.drift/drift_package.toml` (`check_has_compiled_package_config` — never fall back to root `drift_package.toml` or coerce across workspaces). Load staged/rendered tiers unconditionally via `PackageConfig.from_tier()` / `PackageConfig.from_install_dir()` (using `assert_package_tier_has_config` for tier readiness). In `drift hook`, when `--from` is omitted for a custom hook, inspect `PackageTier.INSTALL` to read `spec.default_tier` and dispatch strictly to that tier without silently falling back to `src/`.
 3. **Dry-Run Probe Isolation & Post-Hook Config Reloading**: Never reuse a `PackageConfig` loaded with `dry_run=True` (which isolates template compilation from `render/<pkg>/.drift/`) to execute a `dry_run=False` action (reload with `dry_run=False` once `trigger_hook` resolves `PackageTier.SOURCE`), and re-run dynamic config compilation (`render_hooks`) after `prepare_source` mutates `src/<pkg>/` (`source_may_change`).
 
 ---
@@ -150,7 +150,7 @@ Internal Python APIs (`PackageConfig.from_tier`, `run_primitive_trigger_hook`, `
 - [ ] Zero `object.__setattr__` and zero manual `def __init__` on `@dataclass(frozen=True)`: does `__post_init__` call **only** pure `self.validate()`, with normalization in `@classmethod def create(...)` / `from_dict(...)` and derived values in methods or `@cached_property`?
 - [ ] Are partial override schemas (`*Override`) separated from complete configs (`*Config`), with `Sequence[Item] = ()` public boundaries and `MappingProxyType` internal registries?
 - [ ] Are resolved path fields required (no `default_factory=Path` $\to$ `Path(".")` sentinels), with `check_is_absolute_path(p)` enforced on workspace tier paths (`source_dir`, `render_dir`, `install_dir`, `drift_root`) and `metadata={"serialize": False}` on leaf plan `drift_root` fields (and `.resolve()` used on synthetic `Path("/...")` fixtures in unit tests)?
-- [ ] Are all semantic fields kept `compare=True` so `.with_context()` / `.with_workspace()` equality short-circuits never drop updated state?
+- [ ] Are all semantic fields kept `compare=True` so `.with_context()` / `.with_overrides()` equality short-circuits never drop updated state?
 - [ ] Are `[hooks.windows]` / `[hooks.windows.custom]` validated on **every** OS using `posix=False` token splitting and `PureWindowsPath`, and do numeric parsers reject `bool` and non-finite floats?
 - [ ] Are compiled tier configs loaded strictly from `.drift/drift_package.toml` with zero cross-tier or legacy root fallbacks, and are `dry_run=True` probes isolated from live runs?
 - [ ] Do domain methods live on their owning model/registry (zero duplicate suffix/rebase/`env_ctx` helpers in callers), are all enum dispatchers exhaustive with explicit `ConfigError` fallbacks, and do field/`validate()` orders match the default `.toml` templates?

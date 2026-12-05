@@ -446,19 +446,14 @@ def _parse_hook_entry_dict(
         lambda: (None, None),
     )
 
-    sub_errors = tuple(
-        filter(
-            None,
-            (
-                tier_forbidden_err,
-                fatal_forbidden_err,
-                unknown_key_err,
-                cmd_err,
-                *policy_errs,
-                tier_val_err,
-            ),
-        )
-    )
+    sub_errors = tuple(filter(None, (
+        tier_forbidden_err,
+        fatal_forbidden_err,
+        unknown_key_err,
+        cmd_err,
+        *policy_errs,
+        tier_val_err,
+    )))
     if sub_errors:
         raise ConfigError("\n".join(sub_errors))
 
