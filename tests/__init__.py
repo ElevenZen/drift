@@ -44,11 +44,12 @@ def _patch_windows_git_bash_for_tests() -> None:
             break
 
     if paths_to_prepend:
-        current_path = os.environ.get("PATH", "")
-        current_lower = current_path.lower()
-        new_paths = [p for p in paths_to_prepend if p.lower() not in current_lower]
-        if new_paths:
-            os.environ["PATH"] = f"{os.pathsep.join(new_paths)}{os.pathsep}{current_path}"
+        current_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        prepend_norm = {os.path.normcase(os.path.normpath(p)) for p in paths_to_prepend}
+        remaining = [
+            p for p in current_entries if os.path.normcase(os.path.normpath(p)) not in prepend_norm
+        ]
+        os.environ["PATH"] = os.pathsep.join([*paths_to_prepend, *remaining])
 
 
 def _patch_no_symlink_for_tests() -> None:

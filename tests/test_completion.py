@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Optional
 from unittest.mock import patch
 
 from drift.cli.argparse_backend import run_argparse_cli
@@ -26,6 +27,34 @@ from drift.cli.completion import (
 from drift.cli.schema import SHELLS, build_completion_schema
 from drift.core.exceptions import ConfigError
 from drift.utils.file_inspect import check_can_symlink
+
+
+def _resolve_live_shell(shell: str) -> Optional[str]:
+    """Resolves a live shell binary on PATH and verifies it runs (ignoring broken Windows WSL stubs).
+
+    On Windows, passing bare shell names like ``["bash", ...]`` to ``subprocess.run`` lets
+    ``CreateProcessW`` search the parent Win32 PATH before Python's updated ``os.environ["PATH"]``,
+    hitting the unconfigured ``C:\\Windows\\System32\\bash.exe`` WSL launcher stub (which exits 1
+    with empty stderr). Returning the full resolved executable path ensures ``CreateProcessW``
+    launches the exact runnable shell (e.g. Git Bash) or skips cleanly when only a stub exists.
+    """
+    exe = shutil.which(shell)
+    if not exe:
+        return None
+    try:
+        probe = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if probe.returncode != 0:
+        return None
+    return exe
 
 
 def _create_completion_test_workspace(base_dir: Path, name: str = "my workspace") -> Path:
@@ -276,10 +305,38 @@ class TestCompletionGenerators(unittest.TestCase):
         with self.assertRaises(ValueError):
             generate_completion_script("")
 
+    def test_resolve_live_shell_rejects_broken_stub(self) -> None:
+        """Verifies _resolve_live_shell skips broken stubs (e.g. Windows System32\\bash.exe WSL stub)."""
+        with patch("shutil.which", return_value=None):
+            self.assertIsNone(_resolve_live_shell("bash"))
+
+        stub_res = subprocess.CompletedProcess(
+            args=["C:/Windows/System32/bash.exe", "--version"],
+            returncode=1,
+            stdout="Windows Subsystem for Linux has no installed distributions.",
+            stderr="",
+        )
+        with patch("shutil.which", return_value="C:/Windows/System32/bash.exe"), patch(
+            "subprocess.run", return_value=stub_res
+        ):
+            self.assertIsNone(_resolve_live_shell("bash"))
+
+        ok_res = subprocess.CompletedProcess(
+            args=["C:/Program Files/Git/bin/bash.exe", "--version"],
+            returncode=0,
+            stdout="GNU bash, version 5.2.0",
+            stderr="",
+        )
+        with patch("shutil.which", return_value="C:/Program Files/Git/bin/bash.exe"), patch(
+            "subprocess.run", return_value=ok_res
+        ):
+            self.assertEqual(_resolve_live_shell("bash"), "C:/Program Files/Git/bin/bash.exe")
+
     def test_live_bash_completion_execution(self) -> None:
         """Live-tests Bash completion under bash --norc --noprofile (Bash 3.2 + set -u + dotglob)."""
-        if not shutil.which("bash"):
-            self.skipTest("bash not installed")
+        bash_exe = _resolve_live_shell("bash")
+        if not bash_exe:
+            self.skipTest("working bash not installed")
 
         script = generate_completion_script("bash", self.schema)
         with tempfile.TemporaryDirectory() as td:
@@ -289,8 +346,18 @@ class TestCompletionGenerators(unittest.TestCase):
             with open(bfile, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(script)
 
-            syntax = subprocess.run(["bash", "-n", bfile], capture_output=True, text=True)
-            self.assertEqual(syntax.returncode, 0, f"bash -n failed: {syntax.stderr}")
+            syntax = subprocess.run(
+                [bash_exe, "-n", bfile.as_posix()],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(
+                syntax.returncode,
+                0,
+                f"bash -n ({bash_exe}) failed: stderr={syntax.stderr!r} stdout={syntax.stdout!r}",
+            )
 
             marker_file = td_path / "pwned_marker"
             wsp = ws.as_posix()
@@ -408,11 +475,17 @@ _drift_completion
 printf "INJ_COUNT:%d\\n" "${{#COMPREPLY[@]}}"
 """
             res = subprocess.run(
-                ["bash", "--norc", "--noprofile", "-c", bash_driver],
+                [bash_exe, "--norc", "--noprofile", "-c", bash_driver],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
-            self.assertEqual(res.returncode, 0, f"Bash driver failed: {res.stderr}")
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"Bash driver ({bash_exe}) failed: stderr={res.stderr!r} stdout={res.stdout!r}",
+            )
             self.assertFalse(marker_file.exists(), "Command injection executed during Bash completion!")
 
             out = dict(line.split(":", 1) for line in res.stdout.splitlines() if ":" in line)
@@ -443,14 +516,15 @@ printf "INJ_COUNT:%d\\n" "${{#COMPREPLY[@]}}"
 
     def test_live_zsh_completion_execution(self) -> None:
         """Live-tests Zsh completion under extendedglob + NO_UNSET + GLOB_DOTS (matching real compsys)."""
-        if not shutil.which("zsh"):
-            self.skipTest("zsh not installed")
+        zsh_exe = _resolve_live_shell("zsh")
+        if not zsh_exe:
+            self.skipTest("working zsh not installed")
 
         script = generate_completion_script("zsh", self.schema)
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td).resolve()
             ws = _create_completion_test_workspace(td_path)
-            ws_colon = _create_completion_test_workspace(td_path, name="ws:colon")
+            ws_colon = _create_completion_test_workspace(td_path, name="ws:colon") if os.name != "nt" else None
             if check_can_symlink():
                 sym_target = td_path / "ext_pkg_target"
                 sym_target.mkdir()
@@ -460,34 +534,54 @@ printf "INJ_COUNT:%d\\n" "${{#COMPREPLY[@]}}"
             with open(zfile, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(script)
 
-            syntax = subprocess.run(["zsh", "-n", zfile], capture_output=True, text=True)
-            self.assertEqual(syntax.returncode, 0, f"zsh -n failed: {syntax.stderr}")
+            syntax = subprocess.run(
+                [zsh_exe, "-n", zfile.as_posix()],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(
+                syntax.returncode,
+                0,
+                f"zsh -n ({zsh_exe}) failed: stderr={syntax.stderr!r} stdout={syntax.stdout!r}",
+            )
 
             wsp = ws.as_posix()
-            wsp_colon_escaped = ws_colon.as_posix().replace(":", r"\:")
+            if ws_colon is not None:
+                wsp_colon_escaped = ws_colon.as_posix().replace(":", r"\:")
+                colon_line = f'print -r -- "ROOT_COLON:$(_drift_find_workspace_root {wsp_colon_escaped!r})"\n'
+            else:
+                colon_line = ""
             zsh_driver = f"""
 HOME={td_path.as_posix()!r}
 compdef() {{ print -r -- "COMPDEF:$*"; }}
 eval "$(cat {zfile.as_posix()!r})"
 print -r -- "ROOT:$(_drift_find_workspace_root {wsp!r})"
 print -r -- "ROOT_TILDE:$(_drift_find_workspace_root '~/my workspace')"
-print -r -- "ROOT_COLON:$(_drift_find_workspace_root {wsp_colon_escaped!r})"
-print -r -- "SRC:$(_drift_collect_dir_packages "$(_drift_ws_dir "{wsp}" source_directory src)" | tr "\\n" ",")"
+{colon_line}print -r -- "SRC:$(_drift_collect_dir_packages "$(_drift_ws_dir "{wsp}" source_directory src)" | tr "\\n" ",")"
 print -r -- "STATE:$(_drift_collect_state_packages "{wsp}/install" | tr "\\n" ",")"
 print -r -- "HOOK_INST:$(_drift_scan_custom_hooks_file "{wsp}/install/pkg_inst/.drift/drift_package.toml" | tr "\\n" ",")"
 print -r -- "HOOK_TMPL:$(_drift_scan_custom_hooks_file "{wsp}/custom_src/tmpl_pkg/drift_package.envst.toml" | tr "\\n" ",")"
 """
             res = subprocess.run(
-                ["zsh", "-f", "-u", "-o", "extendedglob", "-o", "GLOB_DOTS", "-c", zsh_driver],
+                [zsh_exe, "-f", "-u", "-o", "extendedglob", "-o", "GLOB_DOTS", "-c", zsh_driver],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
-            self.assertEqual(res.returncode, 0, f"Zsh driver failed: {res.stderr}")
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"Zsh driver ({zsh_exe}) failed: stderr={res.stderr!r} stdout={res.stdout!r}",
+            )
             out = dict(line.split(":", 1) for line in res.stdout.splitlines() if ":" in line)
             self.assertEqual(out["COMPDEF"], "_drift drift")
             self.assertEqual(out["ROOT"], wsp)
             self.assertEqual(out["ROOT_TILDE"], wsp)
-            self.assertEqual(out["ROOT_COLON"], ws_colon.as_posix())
+            if ws_colon is not None:
+                self.assertEqual(out["ROOT_COLON"], ws_colon.as_posix())
             expected_src = {"pkg_src", "tmpl_pkg"} | ({"pkg_sym"} if check_can_symlink() else set())
             self.assertEqual({x for x in out["SRC"].split(",") if x}, expected_src)
             self.assertEqual({x for x in out["STATE"].split(",") if x}, {"pkg_orphan", "dotted.pkg"})
@@ -496,21 +590,33 @@ print -r -- "HOOK_TMPL:$(_drift_scan_custom_hooks_file "{wsp}/custom_src/tmpl_pk
 
     def test_live_fish_completion_execution(self) -> None:
         """Live-tests Fish script parsing & completion if fish is installed."""
-        if not shutil.which("fish"):
-            self.skipTest("fish not installed")
+        fish_exe = _resolve_live_shell("fish")
+        if not fish_exe:
+            self.skipTest("working fish not installed")
 
         script = generate_completion_script("fish", self.schema)
         with tempfile.TemporaryDirectory() as td:
             ffile = Path(td) / "drift.fish"
             with open(ffile, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(script)
-            syntax = subprocess.run(["fish", "-n", ffile], capture_output=True, text=True)
-            self.assertEqual(syntax.returncode, 0, f"fish -n failed: {syntax.stderr}")
+            syntax = subprocess.run(
+                [fish_exe, "-n", ffile.as_posix()],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(
+                syntax.returncode,
+                0,
+                f"fish -n ({fish_exe}) failed: stderr={syntax.stderr!r} stdout={syntax.stdout!r}",
+            )
 
     def test_live_nushell_completion_execution(self) -> None:
         """Live-tests Nushell sourcing, --help pass-through, ide-complete, embedded quotes, and dynamic completers."""
-        if not shutil.which("nu"):
-            self.skipTest("nu not installed")
+        nu_exe = _resolve_live_shell("nu")
+        if not nu_exe:
+            self.skipTest("working nu not installed")
 
         script = generate_completion_script("nu", self.schema)
         with tempfile.TemporaryDirectory() as td:
@@ -542,8 +648,18 @@ print ({{
   hook_auto_fallback: (nu-complete drift-hooks 'drift -C "{wsp}" hook tmpl_pkg ' | get value),
 }} | to json -r)
 """
-            res = subprocess.run(["nu", "--no-config-file", "-c", nu_driver], capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, f"Nushell driver failed: {res.stderr}")
+            res = subprocess.run(
+                [nu_exe, "--no-config-file", "-c", nu_driver],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"Nushell driver ({nu_exe}) failed: stderr={res.stderr!r} stdout={res.stdout!r}",
+            )
             data = json.loads(res.stdout.strip())
             self.assertEqual(set(data["src"]), {"pkg_src", "tmpl_pkg"})
             self.assertEqual(set(data["src_eq_quote"]), {"pkg_src", "tmpl_pkg"})
@@ -566,11 +682,17 @@ print ({{
             probe_src = f"source {nu_file.as_posix()!r}\ndrift deploy --rollback "
             probe.write_text(probe_src, encoding="utf-8")
             ide = subprocess.run(
-                ["nu", "--no-config-file", "--ide-complete", str(len(probe_src)), probe],
+                [nu_exe, "--no-config-file", "--ide-complete", str(len(probe_src)), probe.as_posix()],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
-            self.assertEqual(ide.returncode, 0, f"nu --ide-complete failed: {ide.stderr}")
+            self.assertEqual(
+                ide.returncode,
+                0,
+                f"nu --ide-complete ({nu_exe}) failed: stderr={ide.stderr!r} stdout={ide.stdout!r}",
+            )
             ide_data = json.loads(ide.stdout)
             self.assertEqual(set(ide_data["completions"]), {"auto", "always", "yes", "never", "no"})
 
@@ -583,7 +705,7 @@ print ({{
                 fake_drift.chmod(0o755)
                 hp = subprocess.run(
                     [
-                        "nu",
+                        nu_exe,
                         "--no-config-file",
                         "-c",
                         f"$env.PATH = ($env.PATH | prepend {bin_dir.as_posix()!r}); "
@@ -591,6 +713,8 @@ print ({{
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
                 self.assertEqual(hp.returncode, 0, f"Help pass-through failed: {hp.stderr}")
                 self.assertIn("REAL_DRIFT:--help", hp.stdout)
