@@ -1259,6 +1259,84 @@ fi
             prepare_uninstall_packages(self.workspace_config, [pkg_self_del])
         self.assertIn("deleted before 'post_uninstall' runs", str(cm_self.exception))
 
+    def test_uninstall_context_install_method_fallback_windows_and_live_config(self) -> None:
+        """Verifies PackageUninstallContext falls back cleanly when state.toml omits install_method, including Windows demotion."""
+        from unittest.mock import patch
+        from drift.config.package_config import PackageConfig
+        from drift.config.workspace_config import SettingsConfig, WorkspaceConfig, WorkspaceSectionConfig
+        from drift.core.constants import PackageTier
+
+        ws_win_no_sym = WorkspaceConfig(
+            drift_root=self.drift_root,
+            workspace=WorkspaceSectionConfig(default_install_method=InstallMethod.SYMLINK),
+            settings=SettingsConfig(enable_symlink_on_windows=False),
+        )
+        ws_win_sym = WorkspaceConfig(
+            drift_root=self.drift_root,
+            workspace=WorkspaceSectionConfig(default_install_method=InstallMethod.SYMLINK),
+            settings=SettingsConfig(enable_symlink_on_windows=True),
+        )
+        omitted_state = PackageState(
+            state="installed",
+            target_directory=self.system_target_dir,
+            install_method=None,
+        )
+
+        # 1. Missing install dir + omitted install_method -> falls back to workspace_config.get_default_install_method(check_symlink=False)
+        with patch("sys.platform", "win32"):
+            ghost_cfg = PackageConfig.default("ghost_win", ws_win_no_sym, tier=PackageTier.INSTALL)
+            ctx_ghost_demoted = PackageUninstallContext.from_package_state(
+                workspace_config=ws_win_no_sym,
+                pkg="ghost_win",
+                pkg_state=omitted_state,
+                pkg_config=ghost_cfg,
+            )
+            self.assertEqual(ctx_ghost_demoted.install_method, InstallMethod.COPY)
+
+            # With enable_symlink_on_windows=True, check_symlink=False does not fail without privileges
+            ghost_cfg_sym = PackageConfig.default("ghost_win_sym", ws_win_sym, tier=PackageTier.INSTALL)
+            with patch("drift.config.workspace_config.check_can_symlink", return_value=False):
+                ctx_ghost_sym = PackageUninstallContext.from_package_state(
+                    workspace_config=ws_win_sym,
+                    pkg="ghost_win_sym",
+                    pkg_state=omitted_state,
+                    pkg_config=ghost_cfg_sym,
+                )
+            self.assertEqual(ctx_ghost_sym.install_method, InstallMethod.SYMLINK)
+
+        # 2. Live install dir + omitted install_method -> falls back to pkg_config.get_install_method(check_symlink=False)
+        live_pkg = "live_copy_pkg"
+        (self.install_dir / live_pkg).mkdir(parents=True, exist_ok=True)
+        live_cfg = PackageConfig.from_dict(
+            {"package": {"name": live_pkg, "install_method": "copy"}},
+            package_name=live_pkg,
+            workspace_config=ws_win_sym,
+            tier=PackageTier.INSTALL,
+        )
+        with patch("sys.platform", "linux"):
+            ctx_live = PackageUninstallContext.from_package_state(
+                workspace_config=ws_win_sym,
+                pkg=live_pkg,
+                pkg_state=omitted_state,
+                pkg_config=live_cfg,
+            )
+        self.assertEqual(ctx_live.install_method, InstallMethod.COPY)
+
+        # 3. Recorded state.toml install_method always takes precedence over config fallback
+        recorded_state = PackageState(
+            state="installed",
+            target_directory=self.system_target_dir,
+            install_method=InstallMethod.SYMLINK,
+        )
+        with patch("sys.platform", "win32"):
+            ctx_recorded = PackageUninstallContext.from_package_state(
+                workspace_config=ws_win_no_sym,
+                pkg=live_pkg,
+                pkg_state=recorded_state,
+                pkg_config=live_cfg,
+            )
+        self.assertEqual(ctx_recorded.install_method, InstallMethod.SYMLINK)
+
 
 if __name__ == "__main__":
     unittest.main()

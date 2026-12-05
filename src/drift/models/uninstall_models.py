@@ -99,7 +99,14 @@ class PackageUninstallContext:
             has_live_config, lambda: pkg_config.package.sudo,
             lambda: False,
         )
-        install_method = when_none(pkg_state.install_method, InstallMethod.DEFAULT)
+        install_method: InstallMethod = when_none(
+            pkg_state.install_method,
+            lambda: branch(
+                has_live_config,
+                lambda: pkg_config.get_install_method(check_symlink=False),
+                lambda: workspace_config.get_default_install_method(check_symlink=False),
+            ),
+        )
         hooks = branch(
             has_live_config,
             lambda: branch(

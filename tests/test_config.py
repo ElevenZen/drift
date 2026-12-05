@@ -2770,7 +2770,10 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
 
                 # Tier 2: Package facts are loaded
                 self.assertEqual(os.environ.get("drift_package_name"), "demo_pkg")
-                self.assertEqual(os.environ.get("drift_package_install_method"), "symlink")
+                self.assertEqual(
+                    os.environ.get("drift_package_install_method"),
+                    "copy" if sys.platform == "win32" else "symlink",
+                )
 
                 # Tier 2: System facts take precedence over Tier 3 ambient context across all platforms
                 cached_sys_facts = get_cached_system_facts()
