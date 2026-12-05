@@ -1,5 +1,103 @@
-from dataclasses import replace
-from itertools import starmap
+"""Composite Deployment Pipeline Orchestrator (`drift deploy`).
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Pre-flight Guards & Pipeline Dispatch:
+        execute_deploy_pipeline(workspace_config, packages_to_deploy=(), options=None) [Layer 3]
+            - Verifies render/ and install/ Git commit readiness (assert_repo_can_commit)
+            - Discovers source targets (workspace_config.filter_source_packages_by_target)
+              and enforces disabled-package guard when targets are explicit
+              (assert_target_packages_enabled)
+            - If targets are non-empty:
+                * Pre-flight midway transaction check (assert_no_midway_deploy_state [Layer 1])
+                * Purges redundant WAL backups (purge_redundant_wal_folders)
+                * Runs interleaved 5-step deployment (execute_sequential_compile_and_apply [Layer 3])
+            - Optional Garbage Collection (when options.gc):
+                * run_primitive_9_purge_workspace_garbage
+            - Otherwise inspects remaining disabled-but-installed packages
+              (check_disabled_installed_packages [Layer 1]) and logs hint
+              (format_disabled_installed_packages_hint [Layer 1])
+            - Logs summary (format_deploy_summary [Layer 1])
+            -> Returns DeployResult(status="SUCCESS", ...)
+
+    2. Interleaved 5-Step Compile, Sentinel Audit, Pre-flight & Apply:
+        execute_sequential_compile_and_apply(workspace_config, target_pkgs, options=None) [Layer 3]
+            - Step 1 (Render): execute_render_step [Layer 2]
+                * Compiles source templates (run_primitive_2_render_packages)
+                * Filters out requirement-skipped packages (status == "SKIPPED");
+                  exits early if no active targets remain
+            - Step 2 (Render-Commit): execute_render_commit_step [Layer 2]
+                * Commits sandbox output to render/ (run_primitive_3_commit_render_repo)
+            - Drift Sentinel (after Render so convergent host edits auto-resolve against render/):
+                check_and_prevent_system_drifts [Layer 2]
+                * Midway state check (assert_no_midway_deploy_state [Layer 1])
+                * Silent reverse-sync (run_primitive_1_reverse_sync)
+                * Auto-resolves convergent drifts (resolve_and_commit_converged_drifts)
+                * Inspects remaining divergent drift via get_git_status_porcelain:
+                  raises DriftDetectedError when force=False, or commits a drift snapshot
+                  via run_primitive_6_commit_install_repo when force=True
+            - Step 3a (Stage Pre-flight, Read-Only): prepare_staging_step [Layer 2]
+                * Runs prepare_stage_packages; exits early if no packages are install-enabled
+            - Target Selection: resolve_packages_to_install [Layer 1]
+                * Selects enabled targets matching reinstall=True, stage deltas, or non-'installed' state
+            - Step 4a (Install Pre-flight, Read-Only against render/ sandbox):
+                prepare_physical_install_step [Layer 2]
+                * Runs prepare_install against workspace_config.with_install_sandbox(render_path)
+                  with run_hooks_when_unchanged=True before any install/ mutation
+                * Rebases InstallPlan back to canonical install/ (raw_plan.rebase_install_dir)
+            - Step 3b (Physical Stage, State-Mutating): execute_staging_step [Layer 2]
+                * Mirrors render/ -> install/ (execute_stage_packages)
+                * On failure: prints print_emergency_recovery_card [Layer 1] and raises MidwayCrashError
+            - Step 4b (Physical Install, State-Mutating): execute_physical_install_step [Layer 2]
+                * Delivers install/ -> host (execute_install)
+                * Error routing:
+                    - Non-fatal HookExecutionError (not e.is_fatal): commits deployed state via
+                      run_primitive_6_commit_install_repo and raises RuntimeError
+                    - Auto-rolled-back exception (e.auto_rolled_back): logs completion and raises RuntimeError
+                    - All other failures: prints print_emergency_recovery_card [Layer 1]
+                      and raises MidwayCrashError
+            - Step 5 (Install-Commit): execute_install_commit_step [Layer 2]
+                * Commits deployed state to install/ (run_primitive_6_commit_install_repo)
+            -> Returns (installed_packages, completed_steps)
+
+    3. Public Primitive Entry Point & Structured Failure Classification:
+        run_primitive_deploy_pipeline(workspace_config, packages_to_deploy=(), options=None) [Layer 4]
+            - Executes execute_deploy_pipeline [Layer 3]
+            - Catches exceptions, unwraps underlying DriftError cause (preserving MidwayCrashError),
+              and maps DriftDetectedError, MidwayCrashError/MidwayTransactionError (requires_rollback=True),
+              PackageDisabledError, MissingDependencyError, SafeguardError, and generic errors
+              into DeployFailure with NextActionType, recommended_command, and exit_code
+            -> Returns DeployResult(status="SUCCESS" | "ABORTED_DRIFT" | "FAILED", ...)
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Safety Guards, Diagnostics & Formatting Helpers
+        assert_no_midway_deploy_state
+        print_emergency_recovery_card
+        resolve_packages_to_install
+        check_disabled_installed_packages
+        format_deploy_summary
+        format_disabled_installed_packages_hint
+    Layer 2: Sentinel Audit & Atomic Pipeline Step Executors
+        check_and_prevent_system_drifts
+        execute_render_step
+        execute_render_commit_step
+        prepare_staging_step
+        execute_staging_step
+        prepare_physical_install_step
+        execute_physical_install_step
+        execute_install_commit_step
+    Layer 3: Interleaved Compile-and-Apply & Pipeline Orchestration
+        execute_sequential_compile_and_apply
+        execute_deploy_pipeline
+    Layer 4: Public Primitive Entry Point & Error Routing
+        run_primitive_deploy_pipeline
+===============================================================================
+"""
+
 import shlex
 import sys
 import logging
@@ -22,7 +120,6 @@ from .stage_repo import (
     StagePlan,
 )
 from .install_repo import (
-    run_primitive_5_install,
     prepare_install,
     execute_install,
     InstallPlan,
@@ -44,9 +141,9 @@ from ..core.exceptions import (
     is_logged,
     mark_logged,
 )
-from ..core.constants import STATE_REGISTRY_FILE_NAME, ExitCode, RollbackPolicy
+from ..core.constants import STATE_REGISTRY_FILE_NAME, ExitCode
 from ..core.state_registry import load_state_registry
-from ..utils.func_utils import branch, choose, star_filter, when_none, when_not_none
+from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..models import (
     NextActionType,
     DeployOptions,

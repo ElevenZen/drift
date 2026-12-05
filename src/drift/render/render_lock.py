@@ -4,23 +4,33 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 1: RenderLockfile Model & Atomic IO
-    - RenderBucket enum (CONFIG, HOOKS, PAYLOAD)
-    - RenderLockfile dataclass
-        - config_hashes: Set[str]
-        - hook_hashes: Set[str]
-        - payload_hashes: Set[str]
-        - load_from_dir(package_render_dir) -> RenderLockfile
-        - to_json_text() -> str
-        - save_to_dir(package_render_dir) -> None
-        - get_bucket_hashes(bucket) -> Set[str]
-        - update_bucket_hashes(bucket, hashes) -> RenderLockfile
-        - update_config_hashes(hashes) -> RenderLockfile
-        - update_hook_hashes(hashes) -> RenderLockfile
-        - update_payload_hashes(hashes) -> RenderLockfile
-        - check_lockfile_matches(bucket, node, drift_root) -> Optional[NodeHashes]
-        - contains_hash(hash_str) -> bool
-        - get_all_hashes() -> Set[str]
+Pipeline Architecture:
+    1. Persistence & Atomic IO (RenderLockfile.load_from_dir / save_to_dir)
+       - Loads <package_render_dir>/.drift/render_lock.json into three isolated
+         buckets (config_hashes, hook_hashes, payload_hashes), falling back to
+         an empty RenderLockfile when missing or malformed.
+       - Serializes deterministically via to_json_text() (sorted hash lists)
+         and writes atomically via temp file + os.replace, skipping disk writes
+         when existing content is identical.
+
+    2. Bucket Updates & Merkle Cache Matching
+       - get_bucket_hashes and update_bucket_hashes (delegating to
+         update_config_hashes / update_hook_hashes / update_payload_hashes)
+         isolate Phase 1, Phase 2, and Phase 3 active hash sets.
+       - check_lockfile_matches(bucket, node, drift_root, package_render_dir)
+         hashes FileNode or DirectoryNode on disk relative to package_render_dir,
+         combines resolved dependency hashes into a candidate Merkle hash, and
+         returns NodeHashes on bucket membership hit (or None on miss).
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Bucket Enum & Lockfile Model
+        RenderBucket (CONFIG, HOOKS, PAYLOAD)
+        RenderLockfile (config_hashes, hook_hashes, payload_hashes;
+        load_from_dir, to_json_text, save_to_dir, get_bucket_hashes,
+        update_bucket_hashes, update_config_hashes, update_hook_hashes,
+        update_payload_hashes, check_lockfile_matches(bucket, node, drift_root,
+        package_render_dir), contains_hash, get_all_hashes)
 ===============================================================================
 """
 

@@ -4,49 +4,76 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 4: Scoped Activation Context Managers
-    env_scope(envs, overwrite, env_keep, mask_values)
-        load_env_settings -> update_env_dict(os.environ, ...) [Layer 2]
-        yield
-        unload_env_settings -> restore_env_dict(os.environ, ...) [Layer 2]
+Pipeline Architecture:
+    1. Parsing & 6-Tier Resolution:
+         parse_env_dict / read_plain_secrets_file / parse_env_file -> EnvConfig
+           -> resolve_env_configs(current_layer, lower_layer, package_facts)
+                - Seeds in-memory base from os.environ + system/package facts
+                - Per tier (secrets -> fallback -> default -> override):
+                    * update_env_dict(scratch_base, ...) [Layer 1]
+                    * resolve_env_references(raw_env, base_env, error_cls) [Layer 1]
+                        -> topological_sort_env(raw_env, error_cls)
+                             -> _extract_var_refs() + topological_sort()
+                        -> python_envsubst(template_content, error_cls, env)
+                - Returns EnvResolve.create(current, effective, all_facts)
+                    -> lazy cached EnvResolve.impact -> build_env_impact() -> EnvImpact
+           -> interpolate_config_dict(data, env, exclude_keys, error_cls)
+                -> recursive python_envsubst() over dicts, lists, tuples, and strings
 
-Layer 3: Configuration Resolution & Interpolation Pipeline
-    resolve_env_configs(current_layer, lower_layer, package_facts)
-        topological_sort_env [Layer 1] (builds reference graph and invokes topological_sort)
-        resolve_env_references [Layer 1] (per-tier DAG expansion)
-        -> EnvResolve(current, effective, all_facts)
+    2. Scoped Environment Activation:
+         EnvImpact.scope(target_env=os.environ)
+           -> two-phase update_env_dict(target_env, ...) [Layer 1]
+              (defaults overwrite=False, overrides overwrite=True)
+           -> yield
+           -> restore_env_dict(target_env, ...) [Layer 1] (reverse order)
 
-    interpolate_config_dict(data, env, exclude_keys, error_cls)
-        python_envsubst [Layer 1] (recursive dict/list/str traversal)
+         env_scope(envs, overwrite, env_keep, mask_values)
+           -> load_env_settings -> update_env_dict(os.environ, ...) [Layer 1]
+           -> yield
+           -> unload_env_settings -> restore_env_dict(os.environ, ...) [Layer 1]
 
-Layer 2: os.environ Mutation Primitives
-    load_env_settings(envs, overwrite, env_keep, mask_values) -> EnvSnapshot
-        update_env_dict(os.environ, ...) [Layer 1]
-    unload_env_settings(original_envs, mask_values)
-        restore_env_dict(os.environ, ...) [Layer 1]
+Layers (ordered bottom-up by dependency):
+    Layer 1: Mapping Manipulation, Parsing, Reference DAG & Substitution Primitives
+        - Types & Constants:
+            * EnvInput, EnvSnapshot, ENV_SUBTABLE_NAMES, ENV_VAR_PATTERN
+        - Mapping Manipulation (mutates caller-supplied target mapping in-place;
+          used on both scratch dicts and os.environ):
+            * update_env_dict(target, source, overwrite, env_keep, mask_values) -> (target, EnvSnapshot)
+            * restore_env_dict(target, original_envs, mask_values) -> None
+            * merge_kvpairs(mappings) -> Dict[str, str]
+            * get_env_path_value(env_map) -> str (case-insensitive PATH on Windows)
+        - Parsing & Plaintext Secret Readers:
+            * _extract_env_subtable(table_name, table_data, context_desc) -> (Dict[str, str], Tuple[str, ...])
+            * parse_env_text(content, strict, source_desc) -> Dict[str, str]
+            * read_plain_secrets_file(file_path, required) -> Dict[str, str]
+            * parse_env_file(file_path) -> Dict[str, str]
+        - Reference Extraction, Kahn's DAG Sort & Substitution:
+            * _extract_var_refs(value) -> Set[str]
+            * topological_sort(graph, error_cls, cycle_msg_prefix) -> List[T]
+            * topological_sort_env(raw_env, error_cls) -> List[str]
+            * python_envsubst(template_content, error_cls, env) -> str
+            * resolve_env_references(raw_env, base_env, error_cls) -> Dict[str, str]
 
-Layer 1: Pure Functional Primitives (no os.environ mutation)
-    Data Structures:
-        EnvConfig(override, secrets, default, fallback)
-        EnvImpact(overrides, defaults, secret_keys)
-        EnvResolve(current, effective, all_facts)
-        EnvSnapshot = Dict[str, Optional[str]]
+    Layer 2: Environment Models & os.environ Mutation Wrappers
+        - Data Structures & Builders:
+            * EnvConfig(override, secrets, default, fallback) -- to_env_dict()
+            * EnvImpact(overrides, defaults, secret_keys) -- declared_keys, full_env(),
+              restricted_env(), and two-phase scope(target_env=os.environ)
+            * build_env_impact(effective, all_facts) -> EnvImpact
+            * EnvResolve(current, effective, all_facts) -- create(), cached impact,
+              build_impact(), secret_keys
+            * parse_env_dict(env_data, context_desc) -> EnvConfig
+        - os.environ Mutation Wrappers:
+            * load_env_settings(envs, overwrite, env_keep, mask_values) -> EnvSnapshot
+              (calls update_env_dict(os.environ, ...) [Layer 1])
+            * unload_env_settings(original_envs, mask_values) -> None
+              (calls restore_env_dict(os.environ, ...) [Layer 1])
 
-    Parsing & Validation:
-        parse_env_dict(env_data, context_desc) -> EnvConfig
-        parse_env_text(content) -> Dict[str, str]
-        parse_env_file(file_path) -> Dict[str, str]
-        merge_kvpairs(mappings) -> Dict[str, str]
-
-    Reference Resolution:
-        topological_sort(graph, error_cls, cycle_msg_prefix) -> List[T]
-        topological_sort_env(raw_env, error_cls) -> List[str]
-        resolve_env_references(raw_env, base_env, error_cls) -> Dict[str, str]
-        python_envsubst(template_content, error_cls, env) -> str
-
-    Dict Manipulation:
-        update_env_dict(target, source, overwrite, env_keep, mask_values) -> (target, EnvSnapshot)
-        restore_env_dict(target, original_envs, mask_values) -> None
+    Layer 3: Resolution, Interpolation & Scoped Activation Pipelines
+        - resolve_env_configs(current_layer, lower_layer, package_facts) -> EnvResolve
+        - interpolate_config_dict(data, env, exclude_keys, error_cls) -> Any
+        - env_scope(envs, overwrite, env_keep, mask_values) -> Iterator[None]
+===============================================================================
 """
 
 import os
@@ -76,7 +103,7 @@ from typing import (
     TypeVar,
 )
 
-from ..core.exceptions import ConfigError, DriftError, RenderError
+from ..core.exceptions import ConfigError, DriftError
 from ..core.mixins import AlwaysTruthy
 from .func_utils import branch, star_filter
 from .host_facts import get_cached_system_facts

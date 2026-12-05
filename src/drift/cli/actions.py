@@ -4,54 +4,75 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-This module is the shared action layer invoked by both the Typer CLI backend
-(src/drift/cli/typer_app.py) and the plain CLI backend. Each execute_* function
-is a thin orchestration wrapper that:
-  1. Optionally validates the workspace via assert_workspace_healthy().
-  2. Loads WorkspaceConfig via load_workspace_config_default().
-  3. Delegates to the corresponding primitive entry point (P1–P17).
-  4. Handles JSON output and exit codes.
+This module is the shared action layer invoked from both CLI backends
+(`src/drift/cli/typer_backend.py` and `src/drift/cli/argparse_backend.py`) via
+the unified handler table (`src/drift/cli/cli_handlers.py` `CLI_HANDLERS`).
 
--------------------------------------------------------------------------------
-Actions Classified by Workspace Dependency
--------------------------------------------------------------------------------
+Pipeline Architecture:
+    typer_backend.py / argparse_backend.py
+      -> cli_handlers.py (CLI_HANDLERS)
+      -> actions.py (execute_*)
+           1. Prepares CLI environment via prepare_cli_environment(drift_root)
+              (check_sudo_and_root + init_system_facts; skipped by static/stub commands).
+           2. Optionally validates workspace health via assert_workspace_healthy().
+           3. Loads WorkspaceConfig via load_workspace_config_default()
+              (execute_packages_enable calls WorkspaceConfig.from_workspace_dir(..., quiet=True)
+              to suppress noisy "no packages enabled" warnings while enabling packages).
+           4. Delegates to the corresponding primitive entry point (P1-P17).
+           5. Formats JSON, text, or unified-diff output (print_unified_diff) and
+              translates failure/drift statuses into exit codes (build_deploy_failure_error).
 
-Requires a healthy workspace (calls assert_workspace_healthy):
-  execute_render          -> P2  run_primitive_2_render_packages
-  execute_render_commit   -> P3  run_primitive_3_commit_render_repo
-  execute_stage           -> P4  run_primitive_4_stage_render_to_install
-  execute_apply           -> P5  run_primitive_5_install
-  execute_install_commit  -> P6  run_primitive_6_commit_install_repo
-  execute_uninstall       -> P7  run_primitive_7_uninstall_packages
-  execute_rollback        -> P8  run_primitive_8_rollback_recovery
-  execute_gc              -> P9  run_primitive_9_purge_workspace_garbage
-  execute_new_package     -> P10 run_primitive_10_create_new_package
-  execute_add             -> P11 run_primitive_11_add_resources
-  execute_packages_enable ->     run_primitive_packages_enable (drift enable / disable)
-  execute_deploy          ->     run_primitive_deploy_pipeline
-  execute_plan            -> P17 preview_deploy
-  execute_adopt           ->     run_primitive_adopt_drifts
-  execute_diff            -> P15 run_primitive_15_workspace_diff
-  execute_status          -> P16 run_primitive_status
-  execute_reverse_sync    -> P1  run_primitive_1_reverse_sync
-  execute_hook            ->     run_primitive_trigger_hook  (dispatches across source/render/install)
+Layers (ordered bottom-up by dependency):
+    Layer 1: Environment Guards, Diff Formatting & Failure Builders
+        - is_directory_owned_by_root(path) -> bool:
+          True if path (or nearest existing ancestor) is owned by UID 0
+        - check_sudo_and_root(drift_root) -> None:
+          Blocks sudo/root misuse on user-owned workspaces (uses is_directory_owned_by_root)
+        - prepare_cli_environment(drift_root) -> None:
+          Runs check_sudo_and_root(drift_root) and init_system_facts()
+        - load_workspace_config_default(drift_root) -> WorkspaceConfig:
+          Loads WorkspaceConfig.from_workspace_dir(drift_root)
+        - assert_workspace_healthy(drift_root, command_name) -> None:
+          Raises ConfigError on uninitialized (NOT_FOUND) or BROKEN workspaces
+        - _style_unified_diff_line(line, escape) -> str:
+          Applies Rich prefix styles (`+++`/`---`, `+`, `-`, `@@`) to a diff line
+        - print_unified_diff(diff, use_rich) -> None:
+          Prints Rich-colored unified diffs with plain-text fallback
+        - build_deploy_failure_error(res) -> DriftError:
+          Converts a failed DeployResult into a DriftError preserving failure.exit_code
 
-Does NOT require a healthy workspace (bypasses assert_workspace_healthy):
-  execute_init            ->     init_drift_workspace       (creates the workspace)
-  execute_repair          -> P14 run_primitive_14_repair_workspace (fixes a broken workspace)
-  execute_clone           ->     run_primitive_clone        (no local workspace yet)
-  execute_health          -> P12 run_primitive_health_checks (reports runtime & package health problems)
-  execute_help            ->     print_help_document        (static docs, no workspace)
-  execute_complete        ->     render_completion_script / install_completion_scripts (no workspace)
-  execute_install_stub    ->     didactic 404 guidance stub (no workspace)
+    Layer 2: Action Executors (25 execute_* functions)
+        Requires a healthy workspace (calls prepare_cli_environment + assert_workspace_healthy):
+            - execute_render          -> P2  run_primitive_2_render_packages
+            - execute_render_commit   -> P3  run_primitive_3_commit_render_repo
+            - execute_stage           -> P4  run_primitive_4_stage_render_to_install
+            - execute_apply           -> P5  run_primitive_5_install
+            - execute_install_commit  -> P6  run_primitive_6_commit_install_repo
+            - execute_uninstall       -> P7  run_primitive_7_uninstall_packages
+            - execute_rollback        -> P8  run_primitive_8_rollback_recovery
+            - execute_gc              -> P9  run_primitive_9_purge_workspace_garbage
+            - execute_new_package     -> P10 run_primitive_10_create_new_package
+            - execute_add             -> P11 run_primitive_11_add_resources
+            - execute_packages_enable ->     run_primitive_packages_enable
+                                             (loads WorkspaceConfig.from_workspace_dir(..., quiet=True);
+                                             renders --dry-run diffs via print_unified_diff)
+            - execute_deploy          ->     run_primitive_deploy_pipeline
+                                             (raises build_deploy_failure_error on non-JSON failure)
+            - execute_plan            -> P17 preview_deploy
+            - execute_adopt           ->     run_primitive_adopt_drifts
+            - execute_diff            -> P15 run_primitive_15_workspace_diff
+            - execute_status          -> P16 run_primitive_status
+            - execute_reverse_sync    -> P1  run_primitive_1_reverse_sync
+            - execute_hook            ->     run_primitive_trigger_hook (dispatches across source/render/install)
 
--------------------------------------------------------------------------------
-Workspace Guard Helpers
--------------------------------------------------------------------------------
-  check_sudo_and_root(drift_root)    -- Blocks sudo/root misuse on user workspaces.
-  assert_workspace_healthy(drift_root, command_name)
-                                     -- Raises ConfigError on is_uninitialized() (NOT_FOUND) or BROKEN.
-  load_workspace_config_default(drift_root) -> WorkspaceConfig
+        Bypasses assert_workspace_healthy:
+            - execute_init            ->     init_drift_workspace (creates workspace; calls prepare_cli_environment)
+            - execute_repair          -> P14 run_primitive_14_repair_workspace (fixes broken workspace; calls prepare_cli_environment)
+            - execute_clone           ->     run_primitive_clone (no local workspace yet; calls prepare_cli_environment)
+            - execute_health          -> P12 run_primitive_health_checks (reports runtime & package health; calls prepare_cli_environment)
+            - execute_help            ->     print_help_document (static docs, no workspace)
+            - execute_complete        ->     render_completion_script / install_completion_scripts (no workspace)
+            - execute_install_stub    ->     didactic 404 guidance stub (no workspace)
 ===============================================================================
 """
 
@@ -60,42 +81,17 @@ import os
 import getpass
 import logging
 from pathlib import Path
-from typing import Optional, List, Union, Any, Sequence
+from typing import Optional, Any, Sequence
 
-from ..core.constants import CONFIG_DIR_NAME, WORKSPACE_CONFIG_FILE_NAME, ExitCode, InstallMethod, PackageTier, RollbackPolicy
-from ..core.exceptions import DriftError, ConfigError, DriftDetectedError, RenderError, InstallCollisionError
+from ..core.constants import ExitCode, InstallMethod, PackageTier, RollbackPolicy
+from ..core.exceptions import DriftError, ConfigError
 from ..utils.func_utils import branch
 from ..utils.host_facts import init_system_facts
 from ..config.workspace_config import WorkspaceConfig
 from ..primitives.workspace_init import init_drift_workspace
 from ..models import (
-    SerializableModel,
-    StatusResult,
-    PackageStatus,
-    DeployResult,
-    DeployFailure,
-    NextActionType,
     WorkspaceDiffType,
-    UninstallResult,
-    GcResult,
-    AdoptResult,
-    PackageAdoptResult,
-    NewPackageResult,
     PackageEnableResult,
-    AddResourceResult,
-    RollbackResult,
-    RepairResult,
-    RepairCheckDetail,
-    RenderResult,
-    ReverseSyncResult,
-    DiffResult,
-    PackageDiffDetail,
-    FileDiffDetail,
-    PackageHealthStatus,
-    PackageHealthResult,
-    HealthResult,
-    CloneResult,
-    HookResult,
 )
 
 logger = logging.getLogger(__name__)

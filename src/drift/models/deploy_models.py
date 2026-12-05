@@ -17,7 +17,7 @@ from ..core.file_action import (
 )
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
-from ..utils.func_utils import branch, choose, partition, when_none, when_not_none
+from ..utils.func_utils import branch, choose, partition, when_not_none
 from .install_models import PackageInstallPlan, PackageInstallResult
 from .render_models import PackageRenderResult
 from .reverse_sync_models import PackageReverseSyncPlan

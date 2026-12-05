@@ -1,7 +1,73 @@
-"""Configuration dictionary and value manipulation utilities for Drift.
+"""Layered configuration ingestion, coercion, and multi-error validation toolkit for Drift.
 
-Provides helpers for safely accessing, traversing, setting, validating, and coercing
-configuration mappings and values across Drift packages and workspace configs.
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Provides pure functional primitives for parsing TOML tables, suggesting
+canonical keys for typos/legacy names, validating scalar/boolean/command/3-state
+path fields, and aggregating all independent `ConfigError` violations in a
+single pass rather than short-circuiting on the first failure.
+
+Pipeline Architecture:
+    Raw TOML text / parsed config Mapping
+      -> parse_config_toml(content, source_path, is_rendered_template)
+           -> parse_toml() + format_toml_parse_error() -> ConfigError on syntax errors
+      -> load_known_table_fields(data, field_parsers, known_keys, ...)
+           - Captures unknown-key errors via capture_config_error(validate_known_keys)
+               -> suggest_closest_key() (_COMMON_KEY_SYNONYMS + difflib)
+           - Evaluates every field parser independently via capture_config_error():
+               * get_nested_from / parse_bool_value / parse_string_or_list_field
+               * parse_command_tokens (shlex.split)
+               * parse_config_path / parse_optional_config_path / resolve_path_within_base_dir
+           - Partitions outcomes via partition_config_outcomes()
+           - Joins all unknown-key and per-field errors into one ConfigError
+      -> Frozen dataclass validate() invariants:
+           * check_bool_fields / check_field_types / check_duplicate_keys
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: Key Suggestions, Outcome Combinators & Dataclass Validation Primitives
+        - _COMMON_KEY_SYNONYMS: Mapping of common typos/plural variants to canonical keys
+        - suggest_closest_key(unknown_key, known_keys) -> Optional[str]:
+          Synonym lookup followed by difflib fuzzy match (cutoff=0.6)
+        - capture_config_error(fn) -> Tuple[Optional[T], Optional[str]]:
+          Captures ConfigError into a (value, err) outcome tuple
+        - partition_config_outcomes(outcomes) -> Tuple[Tuple[T, ...], Tuple[str, ...]]:
+          Splits (value, err) outcomes into valid values and error messages
+        - check_bool_fields(obj, field_names, context, prefix) -> Tuple[str, ...]:
+          Checks strict bool attributes on a dataclass, returning all violations
+        - check_field_types(obj, field_specs, context, allow_none, prefix) -> Tuple[str, ...]:
+          Checks typed attributes (rejecting bool for int/float), returning all violations
+        - check_duplicate_keys(items, key_fn, format_err) -> Tuple[str, ...]:
+          Reports all duplicate keys across an iterable via Counter
+
+    Layer 2: Scalar, Boolean, Command, 3-State Path & TOML Parsers
+        - get_nested_from(data, keys, default, required, is_table, context) -> Any:
+          Traverses dotted or sequence key paths with presence/table guards
+        - validate_known_keys(data, known_keys, context, message_prefix, suffix) -> None:
+          Aggregates all unknown keys and attaches suggest_closest_key hints
+        - parse_bool_value(val, default, strict, context) -> bool:
+          Coerces bool/numeric/string flags with optional strict ConfigError rejection
+        - parse_string_or_list_field(raw_val, field_name, *, context, suffix) -> Tuple[str, ...]:
+          Normalizes optional scalar str or list/tuple of non-empty strings
+        - parse_command_tokens(raw_cmd, field_name, context) -> List[str]:
+          Tokenizes command string (shlex.split posix=True) or validates string sequence
+        - parse_config_path(raw_val, field_name, default, expand, context) -> Path:
+          Coerces str/Path with optional ~/$VAR expansion via expand_path
+        - resolve_path_within_base_dir(path, base_dir, field_name, context) -> Path:
+          Rejects partially anchored paths and enforces strict containment inside base_dir
+        - parse_optional_config_path(raw_val, field_name, expand, dot_as_none,
+          base_dir, must_be_inside_base, context) -> Optional[Path]:
+          Composes parse_config_path, Path(".") filtering, 3-state checks, and base_dir resolution
+        - parse_config_toml(content, source_path, *, is_rendered_template) -> dict:
+          Parses TOML and wraps ValueError into ConfigError with backslash-escape hints
+
+    Layer 3: Multi-Error Table Aggregation
+        - load_known_table_fields(data, field_parsers, *, known_keys, context,
+          message_prefix, suffix) -> Dict[str, Any]:
+          Runs validate_known_keys and all field_parsers in one pass, raising a
+          single joined ConfigError on any violations
+===============================================================================
 """
 
 from collections import Counter

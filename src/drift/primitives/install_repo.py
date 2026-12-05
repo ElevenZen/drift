@@ -6,74 +6,86 @@ Architecture & Call Chain Overview
 
 Pipeline Architecture:
     1. Pre-flight Preparation & Assertion (Read-Only):
-        prepare_install(workspace_config, target_pkgs, options) [Layer 4]
+        prepare_install(workspace_config, target_pkgs=(), options=None) [Layer 3]
+            - Loads StateRegistry from (install_path_mask or install_path) / state.toml
+              and resolves hook flags via opts.get_hook_flags
             - Package Discovery & Selection (filter_install_packages_by_target)
-            - Metadata Resolution (PackageConfig.from_install_dir)
-            - Pre-flight Readiness (assert_packages_install_ready [Layer 4])
+            - Metadata Resolution (PackageConfig.from_install_dir) & enable_install filter
+            - Pre-flight Readiness (assert_packages_install_ready [Layer 3], full_universe_deps=None):
                 * assert_packages_install_dirs_exist
                 * assert_packages_not_in_midway_state (if not force)
                 * assert_packages_target_dirs_valid (absolute & outside drift_root)
                 * assert_packages_target_dirs_writable
-                * assert_packages_hooks_exist (lifecycle hooks)
-                * assert_no_cross_package_conflicts [from package_assertions]
-                * assert_no_cyclic_package_dependencies [from package_assertions]
-            - Universe Construction & Topological Ordering (resolve_package_install_order)
+                * assert_packages_hooks_exist (lifecycle hooks when not hook_flags.no_hooks)
+                * assert_no_cross_package_conflicts
+                * assert_no_cyclic_package_dependencies (when full_universe_deps is provided)
+            - Universe Construction & Topological Ordering (resolve_target_package_order)
             - Autonomous Context Construction (PackageInstallContext.from_package)
-            - Declarative Plan Compilation (plan_package_install)
+            - Declarative Plan Compilation (plan_package_install [Layer 1] with target_migrated_from)
             - Skip Partitioning (partition splits packages_install_order and skipped_packages via plan.can_skip)
-            -> Returns InstallPlan(state_registry, options, packages_install_order, skipped_packages, contexts, package_plans)
+            -> Returns InstallPlan(state_registry, packages_install_order, options, contexts, package_plans, skipped_packages)
 
-    2. Single-Package Installation Execution:
-        execute_install(workspace_config, plan: InstallPlan) [Layer 4]
-            - If dry_run -> compiles inspectable result summaries (packages_install_order followed by skipped_packages)
-            - Checks privilege escalation (assert_can_escalate only if non-skipped package requires sudo)
-            - Resolves hook flags once per batch (HookExecFlags.resolve)
+    2. Batch & Single-Package Installation Execution:
+        execute_install(workspace_config, plan: InstallPlan) [Layer 3]
+            - If dry_run -> compiles inspectable PackageInstallResult summaries
+              (packages_install_order followed by skipped_packages)
+            - Checks privilege escalation (assert_can_escalate only if a non-skipped package requires sudo)
+            - Resolves hook flags (opts.get_hook_flags) and rollback policy (opts.resolve_rollback_policy)
             - Iterates over plan.packages_install_order in strict topological sequence:
-                execute_package_install [Layer 2]
-                    * execute_package_install_impl [Layer 2]
-                        - state_registry.set_package_state("installing") & save
-                        - trigger pre_install / pre_update hook (load_envs-gated via PackageHooks.trigger)
-                        - state_registry.sync_deployed_files & save
-                        - execute_package_actions (applies FileAction items deterministically)
-                        - trigger post_install / post_update hook (load_envs-gated via PackageHooks.trigger)
-                        - update_state_registry_post_install ("installed") & save
+                execute_package_install [Layer 2] (standalone single-pkg entry: install_one_package [Layer 2])
+                    * Skips cleanly when plan.can_skip is True
+                    * execute_package_install_impl [Layer 2]:
+                        - clear_package_wal & state_registry.set_package_state("installing") & save
+                        - trigger_pre_install / trigger_pre_update (non-fatal HookExecutionError reverts
+                          state_registry to removed/installed without rollback and re-raises)
+                        - state_registry.sync_deployed_files & save (pre-delivery crash manifest)
+                        - execute_package_actions [Layer 1] (clear_package_wal -> execute_delivery_actions)
+                        - trigger_post_install / trigger_post_update (non-fatal HookExecutionError still
+                          finalizes state via update_state_registry_post_install in finally and re-raises)
+                        - update_state_registry_post_install [Layer 1] ("installed") & save
+                * On exception: wraps subprocess.CalledProcessError via _wrap_subcommand_error [Layer 3];
+                  if fatal and _should_trigger_auto_rollback [Layer 3] is True, invokes
+                  _trigger_batch_auto_rollback [Layer 3] (run_primitive_8_rollback_recovery) before re-raising
             - Appends SKIPPED results for plan.skipped_packages at the end
             -> Returns Aggregated InstallResult
 
     3. Public Composite Primitive Entry Points:
-        run_primitive_5_install(workspace_config, target_pkgs, options) [Layer 3]
-            = prepare_install >> execute_install
-        run_primitive_6_commit_install_repo(workspace_config, commit_message, target_pkgs) [Layer 3]
-            commit_repo_changes (commits state repository changes in install/)
+        run_primitive_5_install(workspace_config, target_pkgs=(), options=None) [Layer 4]
+            = prepare_install [Layer 3] >> execute_install [Layer 3]
+        run_primitive_6_commit_install_repo(workspace_config, commit_message, target_pkgs=()) [Layer 4]
+            - Stages & commits changes in install/ via commit_repo_changes
+            - Cleans obsolete WAL backups via purge_redundant_wal_folders
+            -> Returns bool (True if committed, False if repository was clean)
 
-    4. Declarative Per-Path Install Planner (plan_package_install):
-        Pure read-only pre-install audit inspecting candidate paths shallowest to deepest:
-        - Canonical Target Boundary: Verifies target_dir.resolve() does not point into drift_root.resolve().
-        - Ancestor Directory Guard: Deduplicates intermediate target directory checks; detects files or internal
-          symlinks blocking required directories, planning BACKUP_OVERWRITE and ENSURE_DIR.
-        - Leaf File State Machine: Inspects each deployable file against host state:
-            * CREATE_SYMLINK / CREATE_COPY: Target missing on host.
-            * SKIP_IDENTICAL: Existing symlink/copy already matches expected source/content.
-            * UPDATE_COPY: Existing managed copy has changed content.
-            * BACKUP_OVERWRITE: Pre-existing physical file, foreign symlink, or internal symlink collision.
-        - Orphan Reconciliation: Identifies historical files no longer in deployable set, planning
-          BACKUP_PRUNE.
+    4. Declarative Per-Package Install Planner (plan_package_install [Layer 1]):
+        Pure read-only planner compiling a deterministic PackageInstallPlan:
+        - Lifecycle Hook Selection: filters (pre_install, post_install) or (pre_update, post_update)
+          against configured context.hooks.
+        - Target Migration (target_migrated_from): emits migration INFO_MESSAGE, plans removals from
+          the previous target directory via plan_file_removals, and resets active_deployed_files.
+        - Folder Delivery Delegation: delegates per-path host delivery and orphan pruning to
+          plan_folder_delivery(context.delivery_context, deployable_files, active_deployed_files).
+        - Skip Eligibility: sets can_skip=True only when reinstall, run_hooks_when_unchanged,
+          is_first_time, has_pending_state, target_migrated_from, and mutating actions are all absent.
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
-    Layer 1: Context & Action Compilation
-        PackageInstallContext
+    Layer 1: Planning, Action Execution & State Registry Updates
         plan_package_install
         execute_package_actions
         update_state_registry_post_install
-    Layer 2: Single-Package Pipeline & Pre-flight Validation
+    Layer 2: Single-Package Installation Pipeline
         execute_package_install_impl
         execute_package_install
         install_one_package
+    Layer 3: Batch Pre-flight Validation, Auto-Rollback & Sub-stages
         assert_packages_install_ready
         prepare_install
+        _should_trigger_auto_rollback
+        _wrap_subcommand_error
+        _trigger_batch_auto_rollback
         execute_install
-    Layer 3: Public Primitive Entry Points
+    Layer 4: Public Primitive Entry Points
         run_primitive_5_install
         run_primitive_6_commit_install_repo
 ===============================================================================
@@ -81,15 +93,10 @@ Layers (ordered bottom-up by dependency):
 
 from __future__ import annotations
 
-import os
-import sys
-import re
 import logging
 import subprocess
 import datetime
 import shlex
-import collections
-import itertools
 from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Mapping, Iterable
@@ -98,24 +105,15 @@ from ..config.workspace_config import WorkspaceConfig
 from ..config.package_config import (
     PackageConfig,
     PackageDependencies,
-    PackageSectionConfig,
 )
 from ..core.constants import (
     InstallMethod,
-    BackupSubfolder,
     RollbackPolicy,
 )
 from ..core.exceptions import (
-    ConfigError,
-    InstallCollisionError,
-    CrossPackageCollisionError,
-    HookMissingError,
-    PackageInstallDirMissingError,
-    TargetPermissionError,
     HookExecutionError,
     mark_logged,
 )
-from ..core.ignore import DriftIgnore
 from ..hooks.lifecycle_hooks import HookExecFlags
 from ..core.state_registry import load_state_registry, StateRegistry
 from .package_assertions import (
@@ -126,26 +124,21 @@ from .package_assertions import (
     assert_packages_target_dirs_writable,
     assert_no_cross_package_conflicts,
     assert_no_cyclic_package_dependencies,
-    resolve_package_install_order,
     resolve_target_package_order,
 )
-from ..utils.process_utils import run_command, assert_can_escalate
+from ..utils.process_utils import assert_can_escalate
 from ..utils.func_utils import choose, partition
 from ..core.file_action import (
-    FileActionExecutionContext,
     FileActionType,
     FileAction,
     NormalFileAction,
-    NO_CHANGE_ACTION_TYPES,
     is_mutating_action,
     clear_package_wal,
     execute_delivery_actions,
 )
 from ..core.folder_delivery import (
-    DeliveryInspectionContext,
     plan_folder_delivery,
     plan_file_removals,
-    assert_target_dir_outside_drift_root,
 )
 from ..models import (
     InstallOptions,
@@ -160,7 +153,7 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
-# Layer 1: Context & Action Compilation
+# Layer 1: Planning, Action Execution & State Registry Updates
 # =============================================================================
 
 def plan_package_install(
@@ -282,7 +275,7 @@ def update_state_registry_post_install(
 
 
 # =============================================================================
-# Layer 2: Single-Package Pipeline & Pre-flight Validation
+# Layer 2: Single-Package Installation Pipeline
 # =============================================================================
 
 def execute_package_install_impl(
@@ -465,6 +458,10 @@ def install_one_package(
         options=opts,
     )
 
+
+# =============================================================================
+# Layer 3: Batch Pre-flight Validation, Auto-Rollback & Sub-stages
+# =============================================================================
 
 def assert_packages_install_ready(
     workspace_config: WorkspaceConfig,
@@ -797,7 +794,7 @@ def execute_install(
 
 
 # =============================================================================
-# Layer 5: Public Primitive Entry Points
+# Layer 4: Public Primitive Entry Points
 # =============================================================================
 
 def run_primitive_5_install(

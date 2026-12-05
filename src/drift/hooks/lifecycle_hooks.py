@@ -6,16 +6,25 @@ Architecture & Call Chain Overview
 
 Pipeline Architecture:
     1. Source-Tier Compilation & Execution (execute_source_hook_spec -> compile_source_hook_spec)
-       ├─ Validates source hook files (static or template) in src/<pkg>/drift_hooks/.
-       ├─ Enters hooks.render_sandbox(enabled=exec_flags.dry_run) to isolate dry-run compilation.
-       ├─ Compiles drift_hooks/ via render_hooks() into hooks.ctx.render_dir/.drift/hooks/.
-       ├─ Rebinds INTERNAL_SCRIPT HookCommands to their compiled paths via _bind_compiled_source_command().
-       └─ Delegates to execute_hook_spec() inside hooks.ctx.package_envs().
+       ├─ Rebinds `spec` to source context (`_rebind_spec_to_source_context`) and
+       │    short-circuits immediately when `exec_flags.no_hooks` is True.
+       ├─ Enters conditional `hooks.ctx.package_envs()` when `exec_flags.load_envs` is True.
+       ├─ Short-circuits dry-run via `_dry_run_skip_hook_spec` for hooks not in
+       │    `DRY_RUN_ENABLED_HOOKS`.
+       ├─ Enters `hooks.render_sandbox(enabled=exec_flags.dry_run, render_cache=render_cache)`
+       │    to isolate dry-run compilation.
+       ├─ Calls `compile_source_hook_spec`: validates internal source hook files via
+       │    `assert_valid_hook_file`, renders `drift_hooks/` via `render_hooks()`, and
+       │    rebinds `INTERNAL_SCRIPT` commands via `_bind_compiled_source_command`.
+       └─ Delegates to `execute_hook_spec(compiled_spec, flags=exec_flags.with_overrides(load_envs=False))`.
 
     2. Modular Spec Execution (execute_hook_spec)
-       ├─ Stage 1: Fast-path no_hooks & dry-run gating (_dry_run_skip_hook_spec).
+       ├─ Stage 1: Fast-path `no_hooks` skip -> conditional `spec.ctx.package_envs()`
+       │           when `exec_flags.load_envs` is True -> dry-run gating
+       │           (`_dry_run_skip_hook_spec` for non-`DRY_RUN_ENABLED_HOOKS`).
        ├─ Stage 2: Builds Tier 2.5 (filtered non-interactive defaults) & Tier 2
-       │           (drift_hook, drift_hook_name, drift_hook_tier) runtime envs (_build_hook_runtime_envs).
+       │           (`drift_hook`, `drift_non_interactive`, `drift_hook_name`,
+       │           `drift_hook_tier`) runtime envs via `_build_hook_runtime_envs`.
        ├─ Stage 3: Executes HookCommands sequentially under a shared timeout countdown
        │           (_execute_single_hook_command -> resolve_execution_command -> execute_hook_command).
        └─ Stage 4: Assembles HookResult(steps=...) or handles terminal step failure (_handle_hook_spec_failure).
@@ -23,8 +32,9 @@ Pipeline Architecture:
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
     Layer 1: Execution Control Flags, Interpreter Dispatch & JIT Command Resolution
-        HookExecFlags, resolve_options_hook_flags
-        build_hook_execution_command_win32, build_hook_execution_command_posix, build_hook_execution_command
+        _default_hook_output_encoding, HookExecFlags, resolve_options_hook_flags
+        build_hook_execution_command_win32, _parse_shebang_args,
+        build_hook_execution_command_posix, build_hook_execution_command
         execute_hook_command, assert_valid_hook_file, resolve_execution_command
 
     Layer 2: Failure Diagnostics & Modular Spec Runner

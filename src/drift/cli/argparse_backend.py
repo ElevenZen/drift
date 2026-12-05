@@ -1,6 +1,56 @@
+"""Zero-dependency standard-library `argparse` CLI backend compiled from `CompletionSchema`.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Compiles a stdlib `argparse.ArgumentParser` directly from the same declarative
+`CompletionSchema` used by `typer_backend.py` and shell completion generators,
+ensuring full flag and subcommand parity when Typer/Rich is unavailable or
+bypassed.
+
+Pipeline Architecture:
+    run_argparse_cli(argv)
+      -> configure_utf8_streams()
+      -> make_parser()
+           -> build_completion_schema()
+           -> generate_argparse_parser(schema)  [2-stage dynamic synthesis]
+                Stage 1: Attach schema.global_options to root ArgumentParser
+                         via _add_option_to_parser()
+                Stage 2: Register subparsers for schema.commands:
+                           - Positionals with inferred nargs (+, *, ?)
+                           - Command options grouped by opt.mutex_group into
+                             cmd_parser.add_mutually_exclusive_group()
+                           - Non-colliding movable global flags attached with
+                             default_override=argparse.SUPPRESS so subcommand
+                             parsing preserves root-level global flags
+      -> parser.parse_args(argv)
+      -> Optional DEBUG logging on --verbose / --trace
+      -> Build DriftCLIContext(use_rich=False, ...)
+      -> Strip global option keys and dispatch CLI_HANDLERS[args.command](cli_ctx, **kwargs)
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: Option Registration Helper
+        - _add_option_to_parser(target_parser, opt, default_override):
+          Translates OptionSpec into target_parser.add_argument() (dest, action,
+          default/SUPPRESS override, type, required)
+
+    Layer 2: 2-Stage Dynamic Parser Synthesis
+        - generate_argparse_parser(schema) -> argparse.ArgumentParser:
+          Builds root global options, subparsers, positionals, mutex groups, and
+          SUPPRESS-defaulted movable global options
+        - make_parser() -> argparse.ArgumentParser:
+          Convenience wrapper compiling build_completion_schema() into a parser
+
+    Layer 3: CLI Execution & Dispatch Entry Point
+        - run_argparse_cli(argv=None) -> None:
+          Configures UTF-8 streams, parses argv, initializes DriftCLIContext,
+          and dispatches to CLI_HANDLERS (printing help on missing/unknown command)
+===============================================================================
+"""
+
 import argparse
-from typing import Optional, List, Dict, Any
-from pathlib import Path
+from typing import Dict, Any
 
 from ..core.constants import configure_utf8_streams
 from .schema import (
@@ -10,31 +60,6 @@ from .schema import (
     is_movable_global_option,
 )
 from .cli_handlers import DriftCLIContext, CLI_HANDLERS
-from .actions import (
-    execute_render,
-    execute_init,
-    execute_stage,
-    execute_render_commit,
-    execute_apply,
-    execute_install_commit,
-    execute_reverse_sync,
-    execute_new_package,
-    execute_uninstall,
-    execute_status,
-    execute_gc,
-    execute_diff,
-    execute_add,
-    execute_adopt,
-    execute_rollback,
-    execute_deploy,
-    execute_plan,
-    execute_repair,
-    execute_health,
-    execute_clone,
-    execute_help,
-    execute_hook,
-    execute_complete,
-)
 
 
 def generate_argparse_parser(schema: CompletionSchema) -> argparse.ArgumentParser:

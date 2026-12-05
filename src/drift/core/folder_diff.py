@@ -1,3 +1,47 @@
+"""Recursive directory comparison, symlink-safe traversal, and filtered path listing.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Two-Tree Directory & Single-File Diffing (compare_folders)
+       - Normalizes dir_mode via DirMode.from_str and initializes FolderDiff.
+       - Walks (src_dir, dst_dir) recursively with dot-prefix translation
+         ("forward" / "reverse"), ignore_handler filtering, cycle tracking,
+         and optional symlink resolution.
+       - Classifies entries into sorted, deduplicated added, modified,
+         deleted, matches, and permissions_differ lists.
+
+    2. Filtered Single-Tree Listing (list_folder_paths)
+       - Builds immutable FolderListingContext (optional junk_handler via
+         build_junk_ignore_handler when ignore_junk_files=True).
+       - Dispatches _walk_folder_entry: applies ignore_handler and
+         check_is_junk_entry (via strip_root_rel_prefix), guards against
+         anomalous self-referential symlinks via check_circular_dest_symlink,
+         and recurses through _traverse_directory_children with DirMode filtering.
+       - Returns sorted, deduplicated relative paths.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Diff/Listing Models & Traversal Predicates
+        FolderDiff (added, modified, deleted, matches, permissions_differ, is_mode_only_change)
+        FolderListingContext (immutable traversal configuration)
+        build_junk_ignore_handler() -> DriftIgnore
+        strip_root_rel_prefix(current_rel, root_rel_prefix) -> Path
+        check_is_junk_entry(current_rel, is_dir, context) -> bool
+        check_circular_dest_symlink(symlink_path, dest_dir, repo_rel) -> bool
+
+    Layer 2: Recursive Folder Listing Traversal Helpers
+        _traverse_directory_children(dir_path, current_rel, resolved_dir, visited_dirs, collected_paths, context) -> None
+        _walk_folder_entry(current_path, current_rel, visited_dirs, collected_paths, context) -> None
+
+    Layer 3: Public Comparison & Listing Entry Points
+        compare_folders(src_dir, dst_dir, ignore_handler, resolve_symlinks, translate_mode, src_only, dir_mode) -> FolderDiff
+        list_folder_paths(src_dir, base_rel, ignore_handler, resolve_symlinks, translate_mode, dir_mode, dest_dir, ignore_junk_files) -> List[Path]
+===============================================================================
+"""
+
 import os
 import logging
 from dataclasses import dataclass, field
@@ -5,7 +49,7 @@ from pathlib import Path
 from typing import Optional, List, Tuple, Union, Set
 from .constants import DEFAULT_JUNK_IGNORE_PATTERNS, DirMode
 from .ignore import DriftIgnore, IgnoreHandler
-from ..utils.path_utils import decode_dot_prefix, is_relative_to
+from ..utils.path_utils import decode_dot_prefix, encode_dot_prefix, is_relative_to
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +107,6 @@ def compare_folders(
         pointing into source directories.
     """
     from ..utils.file_inspect import contents_differ, permissions_differ
-    from ..utils.path_utils import encode_dot_prefix, decode_dot_prefix, is_relative_to
 
     mode = DirMode.from_str(dir_mode)
     diff = FolderDiff()

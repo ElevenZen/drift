@@ -6,23 +6,25 @@ Architecture & Call Chain Overview
 
 Pipeline Architecture:
     1. Pre-Flight Synchronization, Rendering & Adoption Planning:
-        prepare_adopt(workspace_config, package_names, options) [Layer 5]
-            - Optional Reverse Sync & Render Refresh (_sync_and_render_before_adopt):
-                * run_primitive_1_reverse_sync (when not options.no_reverse_sync)
+        prepare_adopt(workspace_config, package_names=(), options=None) [Layer 5]
+            - Rejects conflicting options.no_render + options.with_render flags and resolves
+              available source packages via workspace_config.filter_source_packages_by_target
+            - Optional Reverse Sync & Render Refresh (_sync_and_render_before_adopt [Layer 5]):
+                * run_primitive_1_reverse_sync (when not options.no_reverse_sync and package_names)
                 * get_drifted_packages [Layer 1c]
-                * run_primitive_2_render_packages (when options.with_render or not options.no_render)
+                * run_primitive_2_render_packages (when not options.no_render and drifted_pkgs)
             - Per-Package 3-Stage Planning (plan_package_adopt [Layer 1c]):
                 * Stage 1 — Collect & Normalize Raw Git Status (_collect_package_git_status)
                 * Stage 2 — Route Drift Categories (_route_package_drifts)
                 * Stage 3 — Validate Source Cleanliness & Calculate Patches (_precompute_package_drift_patches)
-            -> Returns AdoptPlan(packages, package_plans, options)
+            -> Returns AdoptPlan(plans, options)
 
     2. Multi-Package Adoption Execution & Commit Boundary:
         execute_adopt(workspace_config, plan: AdoptPlan) [Layer 5]
             - If dry_run -> compiles inspectable PackageAdoptResult summaries (_dry_run_package_adopt [Layer 4])
-            - Iterates over plan.package_plans:
+            - Iterates over plan.plans:
                 execute_package_adopt(workspace_config, pkg_plan, options) [Layer 4]
-                    * PackageHooks.trigger_prepare_source (when package has divergent drifts)
+                    * PackageHooks.trigger_prepare_source (when package has divergent drifts and not already triggered)
                     * handle_single_addition [Layer 3 -> Layer 2]
                     * handle_single_deletion [Layer 3 -> Layer 2]
                     * handle_single_rename [Layer 3 -> Layer 2]
@@ -32,11 +34,13 @@ Pipeline Architecture:
             -> Returns Aggregated AdoptResult
 
     3. Public Composite Primitive Entry Points:
-        run_primitive_adopt_drifts(workspace_config, package_names, options) [Layer 5]
-            = prepare_adopt >> execute_adopt
-        resolve_and_commit_converged_drifts(workspace_config, package_names, dry_run) [Layer 5]
-            = prepare_adopt(no_render=True, no_reverse_sync=True, skip_patches=True)
-              >> execute_converged_drifts (stage_converged_package_drifts + commit_staged_repo_changes)
+        run_primitive_adopt_drifts(workspace_config, package_names=(), options=None) [Layer 5]
+            = prepare_adopt >> (early UP_TO_DATE if no drifts else execute_adopt)
+        resolve_and_commit_converged_drifts(workspace_config, package_names=(), dry_run=False) [Layer 5]
+            - Calls prepare_adopt(workspace_config, package_names, options=AdoptOptions(
+                dry_run=dry_run, no_render=True, no_reverse_sync=True, skip_patches=True))
+            - If dry_run=True -> short-circuits and returns {pkg: list(converged_files)} without staging or committing
+            - Else -> execute_converged_drifts [Layer 5] (stage_converged_package_drifts + commit_staged_repo_changes)
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -58,15 +62,15 @@ Layers (ordered bottom-up by dependency):
         get_drifted_packages, _collect_package_git_status, _route_package_drifts,
         assert_source_file_clean, _precompute_package_drift_patches, plan_package_adopt
     Layer 2: Atomic Single-File Reconciliation Actions (`adopt/adopt_actions.py`)
-        adopt_addition, ignore_addition, adopt_deletion, patch_and_edit,
-        adopt_rename, fallback_over_render, fallback_side_by_side
+        ensure_empty_keep_file, adopt_addition, ignore_addition, adopt_deletion,
+        patch_and_edit, adopt_rename, fallback_over_render, fallback_side_by_side
     Layer 3: Single-Item Interactive & Non-Interactive Dispatchers (`adopt/adopt_handlers.py`)
         handle_single_addition, handle_single_deletion,
         handle_single_rename, handle_single_modification
     Layer 4: Single-Package Adoption Execution (`adopt/adopt_package.py`)
         stage_converged_package_drifts, execute_package_adopt, adopt_one_package_drifts
     Layer 5: Multi-Package Primitive Orchestrator (`primitives/adopt_repo.py`)
-        prepare_adopt, execute_converged_drifts,
+        _sync_and_render_before_adopt, prepare_adopt, execute_converged_drifts,
         resolve_and_commit_converged_drifts, execute_adopt, run_primitive_adopt_drifts
 ===============================================================================
 """

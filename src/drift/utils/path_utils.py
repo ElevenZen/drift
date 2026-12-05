@@ -1,27 +1,59 @@
-"""Pure path helpers for path expansion, dot-prefix encoding, and relative path computation.
+"""Path helpers for 3-state validation, expansion, dot-prefix encoding, and relative path computation.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
-All functions in this module are pure (no filesystem I/O except Path.home()
-for tilde expansion). They operate on path representations only.
+Most functions in this module are pure operations on path representations.
+Exceptions that query host environment or filesystem metadata:
+  - `expand_path`: reads `os.environ` and `Path.home()` / `Path.expanduser()`
+    for `~`, `$VAR`, and Windows `%VAR%` expansion.
+  - `relative_path_between` and `compute_relative_symlink_target`: call
+    `Path.resolve()` to canonicalize symlinks and relative segments before
+    computing relative paths.
 
-    as_posix(path) — Converts Path, PurePath, or str into a POSIX path string.
-    as_windows(path) — Converts Path, PurePath, or str into a Windows backslash path string.
-    expand_path(path_input) — Expands ~, $VAR, %VAR% in path strings.
-    check_has_path_separator(token) — True iff token contains '/' or '\\'.
-    check_is_relative_path(path) — True iff path has no drive or root anchor (State 1).
-    check_is_partially_anchored_path(path) — True iff path has an anchor but is not absolute (State 2 on Windows).
-    check_is_absolute_path(path) — True iff path is a real absolute path (State 3: root on POSIX, drive/UNC + root on Windows).
-    resolve_hybrid_path(path, base_dir, field_desc, error_cls) — Resolves a 3-state hybrid path against base_dir.
-    is_relative_to(path, other) — Polyfill for Path.is_relative_to (Python <3.9).
-    encode_dot_prefix(relative_path) — Converts 'dot-config' → '.config' in path segments.
-    decode_dot_prefix(relative_path) — Converts '.config' → 'dot-config' in path segments.
-    relative_path_between(from_dir, to_path) — Computes relative path between two absolute paths.
-    compute_relative_symlink_target(source_path, link_parent_dir) — Robust symlink target with cross-drive fallback.
-    rebase_path(path, old_base, new_base) — Pure path rebasing from old_base to new_base prefix.
+Pipeline Architecture:
+    3-State Path Taxonomy:
+        State 1 (Strictly Relative)  -> check_is_relative_path(path)
+                                        -> check_is_confined_relative_path(path, allow_dot)
+                                        -> encode_dot_prefix / decode_dot_prefix
+        State 2 (Partially Anchored) -> check_is_partially_anchored_path(path) [always rejected]
+        State 3 (Strictly Absolute)  -> check_is_absolute_path(path)
+        Hybrid Resolution            -> resolve_hybrid_path(path, base_dir, field_desc, error_cls)
 
+    Relative Display & Symlink Targets:
+        to_relative_posix(path, base_dir) -> to_relative_path(path, base_dir) -> is_relative_to()
+        compute_relative_symlink_target(source_path, link_parent_dir)
+          -> .resolve() + cross-drive guard -> relative_path_between()
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: Formatting, 3-State Classification & Containment Predicates
+        - COMMON_WINDOWS_PATH_ENVS: Lazy fallback mapping for Windows `%VAR%` expansion
+        - as_posix(path) -> str: Converts Path, PurePath, or str to POSIX string
+        - as_windows(path) -> str: Converts Path, PurePath, or str to Windows backslash string
+        - check_has_path_separator(token) -> bool: True iff token contains `/` or `\\`
+        - check_is_relative_path(path) -> bool: State 1 (no drive or root anchor)
+        - check_is_partially_anchored_path(path) -> bool: State 2 (anchored but not absolute)
+        - check_is_absolute_path(path) -> bool: State 3 (real absolute path)
+        - is_relative_to(path, other) -> bool: Polyfill for Path.is_relative_to (Python < 3.9)
+        - rebase_path(path, old_base, new_base) -> Optional[Path]: Rebases path prefix
+
+    Layer 2: Expansion, Confinement, Dot-Prefix & Relative Path Composition
+        - expand_path(path_input) -> Path: Expands `~`, `$VAR`, and Windows `%VAR%`
+        - check_is_confined_relative_path(path, allow_dot) -> bool:
+          True iff strictly relative and does not traverse upward via `..` (nor `.` if allow_dot=False)
+        - resolve_hybrid_path(path, base_dir, field_desc, error_cls) -> Path:
+          Rejects State 2; returns State 3 as-is or joins State 1 onto base_dir
+        - encode_dot_prefix(relative_path) -> Path: `dot-config` -> `.config`
+        - decode_dot_prefix(relative_path) -> Path: `.config` -> `dot-config`
+        - to_relative_path(path, base_dir) -> Path: Relative Path if inside base_dir, else path
+        - to_relative_posix(path, base_dir) -> str: POSIX string of to_relative_path(path, base_dir)
+        - relative_path_between(from_dir, to_path) -> Path:
+          Calls .resolve() on both paths and computes relative traversal path
+
+    Layer 3: Symlink Target Computation
+        - compute_relative_symlink_target(source_path, link_parent_dir) -> Path:
+          Calls .resolve() on both paths and delegates to relative_path_between with cross-drive fallback
 ===============================================================================
 """
 

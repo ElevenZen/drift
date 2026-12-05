@@ -1,3 +1,52 @@
+"""Dynamic Typer CLI backend compiled at runtime from `CompletionSchema`.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Compiles the Rich/Typer command tree from the declarative `CompletionSchema`
+without duplicating hardcoded `@app.command` signatures. At import time,
+builds the singleton `schema` and `app` wired to `CLI_HANDLERS`.
+
+Pipeline Architecture:
+    build_completion_schema() -> schema (CompletionSchema)
+      -> generate_typer_app(schema, handlers=CLI_HANDLERS, callback_handler=main_callback)
+           1. Root callback synthesis:
+                _create_typer_callback_wrapper(schema.global_options, main_callback)
+                  -> attaches typer.Option defaults & synthetic inspect.Signature
+                  -> at runtime, main_callback() initializes ctx.obj = DriftCLIContext(use_rich=True)
+           2. Per-command synthesis (6-step metaprogramming pipeline):
+                _create_typer_command_wrapper(cmd, handler, schema.global_options)
+                  Step 1: Inject ctx: typer.Context when accepted by target handler
+                  Step 2: Map PositionalSpec -> typer.Argument (str/List[str], Optional/required)
+                  Step 3: Append non-colliding movable global flags (is_movable_global_option)
+                  Step 4: Map OptionSpec -> typer.Option (long flags sorted first)
+                  Step 5: Build runtime wrapper that rebinds ctx.obj via
+                          DriftCLIContext.with_subcommand_flags(), enables DEBUG
+                          logging on --verbose/--trace, filters kwargs to target
+                          handler's signature, and dispatches to CLI_HANDLERS[cmd]
+                  Step 6: Inject __name__, __doc__, __signature__, and __annotations__
+           3. Registers each wrapped command on typer.Typer(hidden=cmd.hidden)
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: Runtime Signature & Wrapper Synthesis
+        - _create_typer_callback_wrapper(global_options, callback_func):
+          Synthesizes typed typer.Option parameters and inspect.Signature for root callback
+        - _create_typer_command_wrapper(cmd, target_func, global_options):
+          Executes the 6-step signature-synthesis and movable-flag propagation pipeline
+
+    Layer 2: Root Callback & Application Assembly
+        - main_callback(ctx, directory, verbose, json, raw_errors, trace):
+          Configures DEBUG logging when requested and populates ctx.obj = DriftCLIContext
+        - generate_typer_app(schema, handlers, callback_handler, app) -> typer.Typer:
+          Registers the wrapped root callback and all schema commands present in handlers
+
+    Layer 3: Module-Level Singleton Bootstrap
+        - schema: Cached CompletionSchema from build_completion_schema()
+        - app: Pre-built typer.Typer instance wired to CLI_HANDLERS and main_callback
+===============================================================================
+"""
+
 import inspect
 from typing import Optional, List, Dict, Any, Sequence
 import typer
@@ -10,31 +59,6 @@ from .schema import (
     is_movable_global_option,
 )
 from .cli_handlers import DriftCLIContext, CLI_HANDLERS
-from .actions import (
-    execute_render,
-    execute_init,
-    execute_stage,
-    execute_render_commit,
-    execute_apply,
-    execute_install_commit,
-    execute_reverse_sync,
-    execute_new_package,
-    execute_uninstall,
-    execute_status,
-    execute_gc,
-    execute_diff,
-    execute_add,
-    execute_adopt,
-    execute_rollback,
-    execute_deploy,
-    execute_plan,
-    execute_repair,
-    execute_health,
-    execute_clone,
-    execute_help,
-    execute_hook,
-    execute_complete,
-)
 
 
 # =============================================================================

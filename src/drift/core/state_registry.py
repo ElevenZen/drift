@@ -1,15 +1,59 @@
-"""State registry subsystem using pathlib."""
+"""State registry subsystem for tracking deployed package metadata in install/state.toml.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Registry Loading & Parsing
+       - load_state_registry(filepath) reads install/state.toml and delegates to
+         parse_state_registry_content(content, state_file) -> StateRegistry.
+       - load_head_state_registry(install_base) extracts git HEAD:state.toml via
+         run_command and parses it through parse_state_registry_content.
+
+    2. State Querying, Ownership Mapping & Persistence
+       - StateRegistry wraps Mapping[str, PackageState] with accessors/mutators
+         (get/set_package_state, sync_deployed_files, remove_package,
+         get_target_migrated_from, build_destination_ownership_map, get_file_owner,
+         filter_by_states, get_midway_packages).
+       - StateRegistry.save() delegates to save_state_registry(registry) to write
+         deterministically sorted TOML using POSIX paths.
+
+    3. Transaction & Rollback Eligibility Inspection
+       - StateRegistry.get_rollback_eligible_packages loads HEAD once via
+         load_head_state_registry and evaluates each candidate with
+         check_is_package_rollback_eligible.
+       - check_is_package_rollback_eligible checks ROLLBACK_ELIGIBLE_STATES or
+         delegates installed packages to check_is_package_uncommitted_in_install
+         (comparing install/<pkg>/ git status and PackageState against HEAD).
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Package State Model & In-Memory Registry Container
+        PackageState (state, target_directory, last_deployed, install_method, deployed_files, sudo)
+        StateRegistry (query, ownership, manifest sync, state filtering, save)
+
+    Layer 2: TOML Parsing, Disk Persistence & Git HEAD Loading
+        parse_state_registry_content(content, state_file) -> StateRegistry
+        load_state_registry(filepath) -> StateRegistry
+        save_state_registry(registry) -> None
+        load_head_state_registry(install_base) -> StateRegistry
+
+    Layer 3: Uncommitted Change & Rollback Eligibility Inspection
+        check_is_package_uncommitted_in_install(pkg, state_registry, install_base, head_registry) -> bool
+        check_is_package_rollback_eligible(pkg, state_registry, install_base, head_registry) -> bool
+===============================================================================
+"""
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional, List, Mapping, Tuple, Iterable, Any
+from typing import Dict, Optional, List, Mapping, Tuple, Iterable
 from ..utils.toml_utils import parse_toml
 from ..utils.path_utils import encode_dot_prefix
 from ..utils.git_utils import has_uncommitted_modifications
 from ..utils.process_utils import run_command
 from .exceptions import ConfigError
 from .constants import MIDWAY_TRANSACTION_STATES, ROLLBACK_ELIGIBLE_STATES, InstallMethod
-
 
 
 @dataclass

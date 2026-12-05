@@ -2,7 +2,6 @@
 
 import os
 import shlex
-import shutil
 import logging
 import subprocess
 from pathlib import Path

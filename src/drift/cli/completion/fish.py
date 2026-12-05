@@ -59,11 +59,9 @@ complete -c sample_cli -n "__fish_seen_subcommand_from deploy; and test (count (
 from typing import List, Optional
 from ..schema import (
     CompletionSchema,
-    CommandSpec,
     OptionSpec,
     PositionalSpec,
     SourceType,
-    Choice,
     is_movable_global_option,
 )
 from .workspace_markers import render_fish_marker_test

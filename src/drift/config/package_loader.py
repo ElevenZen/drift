@@ -1,22 +1,46 @@
-"""Package configuration loading, template rendering, and multi-layer pipeline.
+"""Package configuration loading, Phase 1 DAG compilation, and tier readiness guards.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 2: High-Level Stage Discovery, Readiness Guards & Pipeline Loaders
-    - find_source_package_config_files(): Resolves source drift_package[.local].toml or template paths
-    - check_has_source_package_config(): Checks if src/<pkg>/ contains a package config or template
-    - check_has_compiled_package_config(): Checks if render/<pkg>/ or install/<pkg>/ contains .drift/drift_package.toml
-    - assert_package_tier_has_config(): Asserts tier directory and package config existence for SOURCE/RENDER/INSTALL
-    - compile_package_config_from_source_dir(): Phase 1 DAG compiler returning (PackageConfig, DigestionResult)
-    - load_package_config_from_source_dir(): Full 6-stage loading pipeline for src/<pkg>/
-    - load_package_config_from_render_dir(): Render sandbox loader for render/<pkg>/
-    - load_package_config_for_install(): Install state loader for install/<pkg>/
-    - load_package_config_rendered(): Direct rendered TOML parser
+Pipeline Architecture:
+    1. Tier Discovery & Readiness Guards
+       ├─ find_source_package_config_files / check_has_source_package_config:
+       │    locates static or templated `drift_package[.local].toml` in `src/<pkg>/`.
+       ├─ compiled_package_config_path / check_has_compiled_package_config:
+       │    resolves and checks readable `.drift/drift_package.toml` in `render/` or `install/`.
+       └─ assert_package_tier_has_config: fail-fast guard verifying directory and
+            config presence for `SOURCE`, `RENDER`, or `INSTALL`.
 
-Layer 1: Low-Level TOML & Variable Interpolation Helpers
-    - resolve_and_interpolate_package_config(): Stitched env resolution & variable interpolation
+    2. Source-Tier Phase 1 DAG Compilation
+       ├─ load_package_config_from_source_dir -> wraps compile_package_config_from_source_dir
+       │    and returns the resolved `PackageConfig`.
+       ├─ compile_package_config_from_source_dir: when `dry_run=True`, pre-seeds an
+       │    ephemeral temp dir with existing `render/<pkg>/.drift/` baseline, runs
+       │    `_execute_load_package_config_dag` with an isolated `RenderCache`, and
+       │    rebases emitted `DigestionResult` actions back to canonical `render/<pkg>/`.
+       └─ _execute_load_package_config_dag: builds `PackageConfigNode` over source
+            config candidates, expands dependencies, and digests `RenderBucket.CONFIG`
+            (which invokes `resolve_and_interpolate_package_config` during compilation).
+
+    3. Compiled-Tier Loaders (RENDER / INSTALL)
+       └─ load_package_config_from_render_dir / load_package_config_for_install ->
+            reads `<pkg>/.drift/drift_package.toml` via `compiled_package_config_path`
+            and parses it via `load_package_config_rendered` with strict tier binding.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Interpolation, Rendered TOML Parsing & Path Discovery Helpers
+        CANDIDATE_SOURCE_PACKAGE_CONFIG_NAMES,
+        resolve_and_interpolate_package_config, load_package_config_rendered,
+        find_source_package_config_files, compiled_package_config_path,
+        check_has_source_package_config, check_has_compiled_package_config
+
+    Layer 2: Readiness Guards, Phase 1 DAG Compiler & Tier Loaders
+        assert_package_tier_has_config, _execute_load_package_config_dag,
+        compile_package_config_from_source_dir, load_package_config_from_source_dir,
+        load_package_config_from_render_dir, load_package_config_for_install
 ===============================================================================
 """
 

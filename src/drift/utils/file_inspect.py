@@ -4,26 +4,43 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-All functions in this module are read-only — they inspect filesystem state
-without modifying it.
+All inspection functions leave target paths untouched (note: `check_can_symlink`
+creates an ephemeral `tempfile.TemporaryDirectory` once per process to probe
+OS symlink privileges).
 
-    is_binary_file(file_path) — Null-byte heuristic for binary detection.
-    file_hash(file_path) — MD5 hash for change tracking.
-    normalize_newlines(content, line_ending) — LF/CRLF byte-level conversion.
-    contents_differ(file1, file2, convert_line_endings) — Byte/text content comparison.
-    permissions_differ(file1, file2) — POSIX permission mode bits (0o777) comparison.
-    is_mode_only_change(file1, file2) — Content same + permissions different.
-    tree_files(dir_path) — Recursive glob returning sorted relative paths.
-    is_temp_file(file_name_or_path) — Editor/OS temp file pattern matching.
-    is_concrete_dir(path) — Read-only check returning True if the path is a concrete directory (not a symlink).
-    is_internal_lock_file(path, base_dir) — Read-only check returning True if path is the internal render lockfile in .drift/.
-    check_is_trackable(path, base_dir) — Read-only check returning True if path is a trackable file/symlink for diffing and status.
-    check_can_symlink() — Read-only probe returning True if the current process/OS can create symlinks.
+Pipeline Architecture:
+    Content & Mode Comparison:
+        is_mode_only_change(file1, file2, convert_line_endings)
+          -> not contents_differ(file1, file2, convert_line_endings)
+               -> is_binary_file() + normalize_newlines() [when convert_line_endings]
+          -> and permissions_differ(file1, file2)
 
+    Trackability Classification:
+        check_is_trackable(path, base_dir)
+          -> excludes is_internal_lock_file(), is_temp_file(), and is_concrete_dir()
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: Atomic Inspection & Classification Primitives
+        - is_binary_file(file_path) -> bool: Null-byte heuristic in first 8 KB
+        - file_hash(file_path) -> str: Streaming MD5 digest for change tracking
+        - normalize_newlines(content, line_ending) -> bytes: LF/CRLF/PRESERVE byte conversion
+        - permissions_differ(file1, file2) -> bool: POSIX mode bits (& 0o777) comparison
+        - tree_files(dir_path) -> List[Path]: Recursive sorted relative file paths
+        - is_temp_file(file_name_or_path) -> bool: Editor/OS temporary file pattern match
+        - is_concrete_dir(path) -> bool: True iff existing concrete directory (not symlink)
+        - is_internal_lock_file(path, base_dir) -> bool: True iff internal `.drift/` render lockfile
+        - check_can_symlink() -> bool: Cached OS/process symlink creation capability probe
+
+    Layer 2: Composite Comparison & Trackability Predicates
+        - contents_differ(file1, file2, convert_line_endings) -> bool:
+          Byte/LF-normalized content comparison (defaults convert_line_endings=True on Windows)
+        - is_mode_only_change(file1, file2, convert_line_endings) -> bool:
+          True iff contents match (honoring convert_line_endings) while mode bits differ
+        - check_is_trackable(path, base_dir) -> bool:
+          True iff path is a trackable file or symlink for diffing and status
 ===============================================================================
 """
 
-import os
 import sys
 import hashlib
 import fnmatch
@@ -31,7 +48,7 @@ import logging
 import tempfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Union, List, Sequence
+from typing import Optional, Union, List
 
 from ..core.constants import (
     LineEnding,
@@ -39,7 +56,6 @@ from ..core.constants import (
     RENDER_LOCK_FILE_NAME,
     DRIFT_INTERNAL_DIR_NAME,
 )
-from .path_utils import is_relative_to
 
 logger = logging.getLogger(__name__)
 

@@ -52,7 +52,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 import posixpath
 import sys
 from types import MappingProxyType
-from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, Mapping, Optional, Sequence, Tuple
 
 from ..core.constants import (
     DEFAULT_HOOK_TIMEOUT,
@@ -514,7 +514,7 @@ def _parse_custom_table(
     use_posix: bool,
     base_custom_entries: Mapping[str, _PartialHookEntry],
 ) -> Dict[str, _PartialHookEntry]:
-    """Validates and parses `[hooks.custom]` or `[hooks.<win>.custom]` as a pure map of custom hook names."""
+    """Validates and parses `[hooks.custom]` or `[hooks.windows.custom]` as a pure map of custom hook names."""
     custom_section = f"{table_prefix}.custom"
     if not isinstance(custom_dict, dict):
         raise ConfigError(f"'custom' in [{table_prefix}] must be a table for package '{package_name}'.")
@@ -558,7 +558,7 @@ def _parse_custom_table(
 
 @dataclass(frozen=True)
 class _ParsedHookTable:
-    """Validated and parsed representation of one hook table (`[hooks]` or `[hooks.<win>]`)."""
+    """Validated and parsed representation of one hook table (`[hooks]` or `[hooks.windows]`)."""
 
     lifecycle_entries: Mapping[str, _PartialHookEntry]
     custom_entries: Mapping[str, _PartialHookEntry]
@@ -625,7 +625,7 @@ def _parse_single_level_hook_table(
     is_root_table: bool,
     base_table: Optional[_ParsedHookTable] = None,
 ) -> _ParsedHookTable:
-    """Validates and parses one level of hook table (`[hooks]` when `is_root_table=True`, or `[hooks.<win>]`)."""
+    """Validates and parses one level of hook table (`[hooks]` when `is_root_table=True`, or `[hooks.windows]`)."""
     table_label = f"[{table_prefix}]"
     _, unknown_key_err = capture_config_error(
         lambda: validate_known_keys(
@@ -733,7 +733,7 @@ def _parse_validated_hook_table(
     hook_table: _RawHookTable,
     package_name: str,
 ) -> Tuple[_ParsedHookTable, Optional[_ParsedHookTable]]:
-    """Validates and parses both `[hooks]` and `[hooks.<win>]` on every OS."""
+    """Validates and parses both `[hooks]` and `[hooks.windows]` on every OS."""
     root_parsed = _parse_single_level_hook_table(
         hook_table,
         package_name=package_name,
@@ -752,7 +752,7 @@ def _resolve_effective_hook_table(
     root_parsed: _ParsedHookTable,
     win_parsed: Optional[_ParsedHookTable],
 ) -> _ParsedHookTable:
-    """Applies `[hooks.<win>]` partial overrides onto `[hooks]` selectively on Windows (`sys.platform == 'win32'`)."""
+    """Applies `[hooks.windows]` partial overrides onto `[hooks]` selectively on Windows (`sys.platform == 'win32'`)."""
     return branch(
         sys.platform == "win32" and win_parsed is not None,
         lambda: root_parsed.overlay(win_parsed),  # type: ignore[arg-type]

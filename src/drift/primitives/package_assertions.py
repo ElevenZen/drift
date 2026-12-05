@@ -108,7 +108,6 @@ from typing import (
 from ..config.package_config import (
     PackageConfig,
     PackageDependencies,
-    PackageSectionConfig,
 )
 from ..config.workspace_config import WorkspaceConfig
 from ..core.ignore import DriftIgnore

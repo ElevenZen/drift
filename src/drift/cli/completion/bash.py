@@ -55,11 +55,10 @@ complete -F _sample_cli_completion sample_cli
 ===============================================================================
 """
 
-from typing import List, Optional
+from typing import List
 from ..schema import (
     CompletionSchema,
     CommandSpec,
-    OptionSpec,
     PositionalSpec,
     SourceType,
     is_movable_global_option,

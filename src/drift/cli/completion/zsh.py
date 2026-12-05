@@ -76,10 +76,9 @@ _sample_cli "$@"
 ===============================================================================
 """
 
-from typing import List, Dict, Set
+from typing import List, Dict
 from ..schema import (
     CompletionSchema,
-    CommandSpec,
     OptionSpec,
     PositionalSpec,
     SourceType,

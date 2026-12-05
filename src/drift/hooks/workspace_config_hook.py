@@ -30,7 +30,7 @@ from ..core.constants import (
 from ..core.exceptions import ConfigError
 from ..utils.python_hook_utils import execute_python_hook
 from ..utils.config_utils import get_nested_from
-from ..utils.func_utils import branch, when_none
+from ..utils.func_utils import when_none
 from ..utils.path_utils import as_posix
 
 logger = logging.getLogger(__name__)

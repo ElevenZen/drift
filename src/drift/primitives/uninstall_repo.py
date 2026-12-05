@@ -6,38 +6,44 @@ Architecture & Call Chain Overview
 
 Pipeline Architecture:
     1. Pre-flight Preparation & Assertion (Read-Only):
-        prepare_uninstall_packages(workspace_config, package_names, options) [Layer 4]
-            - Discovery & Safeguard Filter (filter_uninstallable_packages) [Layer 1]
-            - Metadata Gathering (load_package_config_for_uninstall) [Layer 1]
-            - Pre-flight Readiness (assert_packages_uninstall_ready [Layer 4])
-                * Dependency Integrity (assert_no_broken_dependencies_on_uninstall)
-                * Escalation Privilege (assert_can_escalate)
-                * Lifecycle Hook Existence (assert_packages_hooks_exist)
+        prepare_uninstall_packages(workspace_config, package_names=(), options=None) -> UninstallPlan [Layer 3]
+            - Discovery & Safeguard Filter (filter_uninstallable_packages [Layer 1])
+                * Automatic orphan sweep when package_names is empty via _check_is_orphan_installed_package -> _check_source_package_disables_install [Layer 1]
+                * Raises PackageEnabledError safeguard when explicitly targeted packages remain enabled (unless force or adhoc)
+            - Metadata Gathering (load_package_config_for_uninstall [Layer 1])
+            - Pre-flight Readiness (assert_packages_uninstall_ready [Layer 3])
+                * If not (options.force or options.no_deps): Dependency Integrity (assert_no_broken_dependencies_on_uninstall over remaining installed packages)
+                * If not options.dry_run and needs_sudo: Escalation Privilege (assert_can_escalate)
+                * If not options.detach and not hook_flags.no_hooks: Uninstall Hook Existence (assert_packages_hooks_exist(..., hook_names=UNINSTALL_HOOK_NAMES))
             - Reverse Topological Order Resolution (resolve_package_uninstall_order)
             - Autonomous Context Construction (PackageUninstallContext.from_package_state)
-            - Declarative Plan Compilation (plan_package_uninstall)
+            - Shared Host Path Reference Counting (host_ref_counts Counter across all state_registry.packages deployed files)
+            - Declarative Plan Compilation (plan_package_uninstall(context, host_ref_counts=host_ref_counts) [Layer 2])
             -> Returns UninstallPlan(pkg_config_map, packages_to_uninstall, state_registry, ordered_packages, options, contexts, package_plans)
 
     2. Single-Package Execution & Coordination:
-        execute_uninstall_packages(workspace_config, plan: UninstallPlan) [Layer 4]
-            - If dry_run -> compiles inspectable result summaries (zero host mutations)
+        execute_uninstall_packages(workspace_config, plan: UninstallPlan) -> UninstallResult [Layer 3]
+            - If dry_run -> compiles inspectable result summaries (zero host or registry mutations)
             - Iterates over plan.ordered_packages:
-                execute_package_uninstall [Layer 3]
-                    * Missing Install Directory -> clean_up_package_directories
-                    * Detach Mode -> execute_delivery_actions (removes symlinks, copies concrete files)
-                    * Standard Uninstall -> pre_uninstall hook -> execute_delivery_actions -> post_uninstall hook
-            - State Registry & Install Repo Synchronization:
-                * state_registry.remove_package & state_registry.save
+                execute_package_uninstall [Layer 2]
+                    * Missing Install Directory -> uninstall_missing_package [Layer 2] -> clean_up_package_directories [Layer 1]
+                    * Detach Mode -> detach_one_package [Layer 2] -> execute_delivery_actions (converts symlinks to copies) -> clean_up_package_directories [Layer 1]
+                    * Standard Uninstall -> uninstall_one_package [Layer 2] -> pre_uninstall hook -> execute_delivery_actions (file removals & backup restoration) -> remove restored backup files & prune empty backup parents -> post_uninstall hook -> clean_up_package_directories [Layer 1]
+            - Directory & WAL Cleanup (clean_up_package_directories [Layer 1]): removes install/<pkg>, calls clear_package_wal, and prunes empty backup/<pkg> parent
+            - State Registry & Install Repo Synchronization (when not dry_run):
+                * plan.state_registry.remove_package & plan.state_registry.save
                 * run_primitive_6_commit_install_repo
             -> Returns Aggregated UninstallResult
 
     3. Public Primitive Entry Point:
-        run_primitive_7_uninstall_packages(workspace_config, package_names=(), options=None) [Layer 5]
+        run_primitive_7_uninstall_packages(workspace_config, package_names=(), options=None) -> UninstallResult [Layer 4]
             = prepare_uninstall_packages >> execute_uninstall_packages
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
     Layer 1: Pre-flight & Metadata / Cleanup Helpers
+        _check_source_package_disables_install
+        _check_is_orphan_installed_package
         filter_uninstallable_packages
         load_package_config_for_uninstall
         clean_up_package_directories
@@ -48,9 +54,6 @@ Layers (ordered bottom-up by dependency):
         uninstall_one_package
         execute_package_uninstall
     Layer 3: Batch Uninstall Pipelines & Preparation
-        UninstallOptions
-        UninstallPlan
-        PackageUninstallContext
         assert_packages_uninstall_ready
         prepare_uninstall_packages
         execute_uninstall_packages
@@ -77,8 +80,6 @@ from ..core.constants import (
 )
 from ..core.exceptions import ConfigError, PackageEnabledError, RenderError
 from ..core.file_action import (
-    FileActionExecutionContext,
-    FileActionType,
     FileAction,
     clear_package_wal,
     execute_delivery_actions,

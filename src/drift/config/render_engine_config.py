@@ -4,32 +4,58 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 2: First-Class Collection Registry
-    RenderEngineRegistry (Mapping[str, RenderEngineConfig])
-        - overlay(overrides): Field-level inheritance and engine patching
-        - from_dict(render_data): Declarative dictionary constructor
-        - find_engine_for_file(filename): Suffix-matching engine locator
-        - make_new_template_name(old, new): Template naming for reverse-sync / add
-        - find_source_files_for_rendered_names(dir, names): Multi-match source & template locator
-        - find_source_paths_for_rendered_names(dir, names): Path-projected multi-match locator
-        - find_source_file_for_rendered_names(dir, names): First-match source & template locator
-        - find_conflict_in_source_dir(dir, rel_path): Path conflict & blocking detector
-    parse_render_engine_overrides(config_dict, base_dir)
-        - Parses package-level [render.<name>] partial overrides / engine definitions
+Pipeline Architecture:
+    1. Field Parsing & Engine Validation
+       ├─ parse_render_command / parse_render_input_file -> _parse_engine_dict_fields:
+       │    parses `[render.<name>]` tokens and confines `input_file` inside `base_dir`.
+       └─ RenderEngineOverride & RenderEngineConfig: frozen dataclasses with
+            `create()` / `from_dict(name, config_dict, base_dir)` factories and
+            pure multi-error `validate()` enforced in `__post_init__`.
 
-Layer 1: Individual Engine Model, Override Schema & Data Structures
-    RenderEngineOverride (Dataclass)
-        - Partial package-level override validated on construction (__post_init__)
-        - to_config(): Promotes a standalone package engine definition to RenderEngineConfig
-    RenderEngineConfig (Dataclass)
-        - Complete workspace/effective engine validated on construction (__post_init__)
-        - patch(override): Pure field-level patching helper
-        - validate(): Pure validation of complete engine fields
-        - matches_filename(filename): Checks whether filename carries this engine's suffix
-        - candidate_template_names(target_name): Candidate template filenames for target_name
-        - strip_suffix(filename): Removes engine suffix from filename
-    RenderSourceMatch (Dataclass)
-        - Encapsulates matched source file, engine, and status (match / block)
+    2. Registry Construction & Package Overlay
+       ├─ RenderEngineRegistry.from_dict(config_dict, base_dir): builds a read-only
+       │    MappingProxyType registry of complete `RenderEngineConfig` entries,
+       │    self-validated via `RenderEngineRegistry.validate()`.
+       └─ parse_render_engine_overrides(config_dict, base_dir) ->
+            RenderEngineRegistry.overlay(overrides): patches base engines via
+            `RenderEngineConfig.patch()` and promotes standalone overrides via
+            `RenderEngineOverride.to_config()`.
+
+    3. Template Resolution & Conflict Detection (RenderEngineRegistry)
+       ├─ find_engine_for_file / make_new_template_name: suffix detection and
+       │    reverse-sync template naming.
+       └─ find_source_{files,paths,file}_for_rendered_names /
+            find_conflict_in_source_dir: locates static/templated sources and
+            file-vs-directory blocking collisions as `RenderSourceMatch`.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Raw Field Parsers & Invariant Checkers
+        parse_render_command, parse_render_input_file, _parse_engine_dict_fields,
+        _check_engine_name, _check_engine_suffix, _check_engine_command,
+        _check_engine_input_file
+
+    Layer 2: Individual Engine Models, Override Parser & Source Match
+        RenderEngineOverride
+            - create(), validate(), from_dict(name, config_dict, base_dir),
+              copy(), to_config()
+        parse_render_engine_overrides(config_dict, base_dir)
+        RenderEngineConfig
+            - create(), validate(), from_dict(name, config_dict, base_dir),
+              is_internal, requires_input_file, copy(), patch(override),
+              matches_filename(filename), candidate_template_names(target_name),
+              strip_suffix(filename)
+        RenderSourceMatch
+            - path, engine, target_name, status, is_templated
+
+    Layer 3: First-Class Collection Registry
+        RenderEngineRegistry
+            - validate(), copy(), overlay(overrides), from_dict(config_dict, base_dir)
+            - find_engine_for_file(filename), make_new_template_name(old, new)
+            - find_source_files_for_rendered_names(directory, target_names)
+            - find_source_paths_for_rendered_names(directory, target_names)
+            - find_source_file_for_rendered_names(directory, target_names)
+            - find_conflict_in_source_dir(src_pkg_dir, rel_target_path)
 ===============================================================================
 """
 

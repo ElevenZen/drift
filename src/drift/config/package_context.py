@@ -4,15 +4,22 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 1: Package Shared Context Specification
-    PackageContext (Frozen Dataclass)
-        - Self-contained, immutable specification of a package's resolved paths,
-          effective render engines, environment resolution, and payload subdirectory.
-        - validate(): Pure structural validation of path, engine, and env fields.
-        - create(): Factory constructor resolving package paths and overrides against WorkspaceConfig.
-        - source_payload_dir: Resolved directory to render (source_dir / source_payload_subdir).
-        - tier_dir(tier) / hooks_dir(tier): Canonical tier root and control-plane hooks directories.
-        - with_source_dir() / with_render_dir() / with_install_dir(): Immutable sandbox rebinding helpers.
+Pipeline Architecture:
+    PackageContext.create(package_name, workspace_config, ...) resolves tier paths,
+    render engines, env_resolve, payload subdir, and `enable_render` -> validated in
+    `__post_init__` via `validate()` using the Layer 1 path-validation helpers.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Path Validation Helpers
+        _validate_workspace_tier_path_field, _validate_target_dir_field,
+        _validate_source_payload_subdir
+
+    Layer 2: Package Shared Context Specification
+        PackageContext
+            - Resolved paths, render_engines, env_resolve, source_payload_subdir, enable_render
+            - validate(), create(), source_payload_dir, override_env_keys, package_envs()
+            - tier_dir(tier), hooks_dir(tier), with_source_dir(), with_render_dir(), with_install_dir()
 ===============================================================================
 """
 

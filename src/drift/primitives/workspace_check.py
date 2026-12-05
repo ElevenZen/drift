@@ -4,32 +4,30 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Health Inspection Flow:
-    check_existing_workspace_status(drift_root) [Layer 3: Orchestration]
-        │
-        ├── [Step 1: Workspace Config (Fail-Fast Gatekeeper)] [Layer 1]
-        │   └── check_workspace_config(drift_root) -> CheckResult
-        │       ├── If BROKEN: Short-circuits immediately, returning BROKEN report
-        │       ├── If NOT_FOUND: Fast presence probe (probe_existing_workspace_structure)
-        │       │   ├── No drift artifacts -> Returns NOT_FOUND report (fresh workspace)
-        │       │   └── Any drift artifact exists -> Returns BROKEN report (incomplete/broken workspace)
-        │       └── If GOOD: Proceed to Step 2
-        │
-        └── [Step 2: Component Health Checks (Require WorkspaceConfig)] [Layer 2]
-            ├── check_core_dirs(drift_root, workspace_config)
-            ├── check_root_gitignore(drift_root, workspace_config)
-            ├── check_render_repo(drift_root, workspace_config)
-            ├── check_install_repo(drift_root, workspace_config)
-            ├── check_render_gitignore(drift_root, workspace_config)
-            ├── check_install_gitignore(drift_root, workspace_config)
-            ├── check_state_registry(drift_root, workspace_config)
-            ├── check_engine_inputs(drift_root, workspace_config)
-            └── check_package_metadata_structure(drift_root, workspace_config)
-
-Status Aggregation Logic (3-Value Logic):
-    - NOT_FOUND: Workspace config is NOT_FOUND and no workspace artifacts exist.
-    - GOOD: All components are GOOD (fully initialized & healthy workspace).
-    - BROKEN: Workspace config is BROKEN/missing with artifacts, or any component is BROKEN.
+Pipeline Architecture:
+    check_existing_workspace_status(drift_root, quiet: bool = False) -> WorkspaceHealthReport [Layer 3]
+    (alias: check_drift_workspace [Layer 3])
+        1. Step 1: Workspace Config (Fail-Fast Gatekeeper) [Layer 1]
+            - check_workspace_config(drift_root, quiet: bool = False) -> CheckResult (invoked with quiet=True to avoid double warnings)
+                * If BROKEN: Short-circuits immediately, returning BROKEN report
+                * If NOT_FOUND: Fast presence probe via probe_existing_workspace_structure(drift_root) [Layer 1]
+                    - No drift artifacts -> Returns NOT_FOUND report (fresh workspace)
+                    - Any drift artifact exists -> Returns BROKEN report (incomplete/broken workspace)
+                * If GOOD: Loads WorkspaceConfig.from_workspace_dir(..., quiet=quiet) and proceeds to Step 2
+        2. Step 2: Component Health Checks (Require WorkspaceConfig) [Layer 2]
+            - check_core_dirs(drift_root, workspace_config)
+            - check_root_gitignore(drift_root, workspace_config)
+            - check_render_repo(drift_root, workspace_config)
+            - check_install_repo(drift_root, workspace_config)
+            - check_render_gitignore(drift_root, workspace_config) -> check_internal_gitignore_file [Layer 2]
+            - check_install_gitignore(drift_root, workspace_config) -> check_internal_gitignore_file [Layer 2]
+            - check_state_registry(drift_root, workspace_config)
+            - check_engine_inputs(drift_root, workspace_config)
+            - check_package_metadata_structure(drift_root, workspace_config)
+        3. Status Aggregation Logic (3-Value Logic):
+            - NOT_FOUND: Workspace config is NOT_FOUND with no drift artifacts, or all checks are NOT_FOUND.
+            - GOOD: All components are GOOD (fully initialized & healthy workspace).
+            - BROKEN: Workspace config is BROKEN/missing with artifacts, any component is BROKEN, or a mix of GOOD and NOT_FOUND (GOOD + NOT_FOUND -> BROKEN).
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -41,16 +39,15 @@ Layers (ordered bottom-up by dependency):
         check_root_gitignore
         check_render_repo
         check_install_repo
+        check_internal_gitignore_file
         check_render_gitignore
         check_install_gitignore
         check_state_registry
         check_engine_inputs
         check_package_metadata_structure
-    Layer 3: Inspection Orchestration & Report Models
-        ComponentStatus
-        CheckResult
-        WorkspaceHealthReport
+    Layer 3: Inspection Orchestration (Public Entry Point)
         check_existing_workspace_status
+        check_drift_workspace
 ===============================================================================
 """
 
@@ -63,7 +60,6 @@ from ..config.workspace_config import WorkspaceConfig
 from ..core.constants import (
     CONFIG_DIR_NAME,
     WORKSPACE_CONFIG_FILE_NAME,
-    WORKSPACE_CONFIG_LOCAL_FILE_NAME,
     CURRENT_WORKSPACE_CONFIG_FILE_NAMES,
     LEGACY_WORKSPACE_CONFIG_FILE_NAMES,
     SECRETS_ENV_FILE_NAME,
@@ -74,7 +70,6 @@ from ..core.constants import (
     PACKAGE_CONFIG_LOCAL_FILE_NAME,
     DRIFT_IGNORE_FILE_NAME,
     DRIFT_INTERNAL_DIR_NAME,
-    FORBIDDEN_PACKAGE_NAMES,
 )
 from ..utils.git_utils import (
     is_git_tracked,
@@ -121,8 +116,6 @@ def check_workspace_config(drift_root: Path, quiet: bool = False) -> CheckResult
     If any legacy configuration file (e.g. config/drift.toml or config/drift.local.toml)
     is detected, immediately returns BROKEN so that 'drift repair' can migrate it.
     """
-    from ..config.workspace_config import WorkspaceConfig
-
     config_dir = drift_root / CONFIG_DIR_NAME
 
     # 1. Check for legacy configuration files in config/
@@ -661,7 +654,6 @@ def check_existing_workspace_status(
             return WorkspaceHealthReport(overall_status=ComponentStatus.NOT_FOUND, checks=[config_check])
         return WorkspaceHealthReport(overall_status=ComponentStatus.BROKEN, checks=[config_check])
 
-    from ..config.workspace_config import WorkspaceConfig
     try:
         ws_config = WorkspaceConfig.from_workspace_dir(drift_root, check_legacy=False, quiet=quiet)
     except Exception as e:

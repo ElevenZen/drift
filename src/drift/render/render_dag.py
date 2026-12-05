@@ -4,21 +4,61 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 1: Node Definitions & Polymorphic Digestion
-    - Node base class (value, depends_on, hashes, own_hash, merkle_hash, digest)
-    - PathNode: Base class for filesystem path nodes (dst_path, src_path)
-    - Node specializations:
-        - TextNode / JsonNode: Raw content & deterministic JSON text
-        - FileNode: Base class for file path nodes
-        - DirectoryNode: Directory synchronization target (.digest ensures dir)
-        - UnknownPathNode: Placeholder node resolved during expansion
-        - IndependentFileNode: Unmanaged leaf dependency asset
-        - StaticFileNode: 1:1 copied static file (.digest copies file)
-        - CachedNode: Reused output from previous phase / run
-        - EngineOutputFileNode: Template compiled by render engine (.digest renders)
-        - PackageConfigNode: Rendered package configuration container
-        - PackageHooksNode: Phase 2 hooks execution root container
-        - PackagePayloadNode: Phase 3 payload execution root container
+Pipeline Architecture:
+    1. Executable Mode & Subtree Hash Invariants
+       - check_missing_executable_mode detects POSIX hook files lacking 0o111.
+       - ensure_executable_mode / _apply_executable_mode_if_configured enforce
+         0o755 inside the DAG before Merkle hashing on both configured source
+         hooks (IndependentFileNode) and rendered hooks (StaticFileNode,
+         EngineOutputFileNode).
+       - collect_node_subtree_hashes gathers active Merkle hashes (and nested
+         subtree_hashes) from rendered EngineOutputFileNode.input_node trees so
+         CachedNode preserves child lockfile hashes across warm cache hits.
+
+    2. Polymorphic Leaf Artifact Digestion
+       - IndependentFileNode: enforces 0o755 on executable_src_paths (non-dry-run)
+         and computes its Merkle hash.
+       - StaticFileNode / EngineOutputFileNode: checks lockfile cache via
+         check_and_apply_cache, copies static files or compiles templates via
+         render_template_to_file inside context.template_env_scope(), applies
+         0o755 for configured hooks before Merkle hashing, attaches
+         subtree_hashes (EngineOutputFileNode), and populates context.cache.
+       - DirectoryNode: checks cache, creates directory and touches .drift_keep
+         stub, tracks both directory and .drift_keep in rendered/skipped paths.
+       - CachedNode: reuses cached NodeHashes, preserves existing .drift_keep,
+         propagates merkle_hash and subtree_hashes to active_hashes, and emits
+         SKIP_IDENTICAL.
+
+    3. Phase 1 / 2 / 3 Root Container Digestion
+       - PackageConfigNode (Phase 1): parses/merges dependency TOMLs, applies
+         dynamic drift_package.py via apply_package_hook, interpolates variables
+         via resolve_and_interpolate_package_config, writes .drift/drift_package.toml
+         (or SKIP_IDENTICAL), prunes obsolete configs via prune_obsolete_config_files,
+         updates RenderBucket.CONFIG + saves lockfile, and constructs PackageConfig.
+       - PackageHooksNode (Phase 2): hashes container, prunes obsolete hooks via
+         prune_obsolete_hooks, updates RenderBucket.HOOKS, and saves lockfile.
+       - PackagePayloadNode (Phase 3): hashes container, prunes obsolete payload
+         files via prune_obsolete_payload_files, updates RenderBucket.PAYLOAD,
+         and saves lockfile.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Logging, Executable Permission & Subtree Hash Helpers
+        _log_digested_action(action, context) -> None
+        check_missing_executable_mode(path, executable_paths) -> bool
+        ensure_executable_mode(path, label) -> None
+        _apply_executable_mode_if_configured(dst_path, context) -> None
+        collect_node_subtree_hashes(node) -> Tuple[str, ...]
+
+    Layer 2: Base & Primitive DAG Nodes
+        Node, TextNode, JsonNode, PathNode, FileNode, UnknownPathNode,
+        IndependentFileNode
+
+    Layer 3: Digestible Leaf Artifact Nodes
+        StaticFileNode, DirectoryNode, CachedNode, EngineOutputFileNode
+
+    Layer 4: Phase Container Root Nodes
+        PackageConfigNode, PackageHooksNode, PackagePayloadNode
 ===============================================================================
 """
 

@@ -8,8 +8,10 @@ Pipeline Architecture:
     1. Pre-flight Preparation & Planning (Read-Only except prepare_source hook):
         prepare_add_resources(workspace_config, package_name, import_paths, dry_run=False, flags=None) [Layer 4]
             - Package Source Validation (assert_package_source_exists [Layer 1])
-            - Prepare-Source Lifecycle Hook (PackageHooks.trigger_prepare_source)
-            - Package Import Context Resolution (resolve_package_import_context [Layer 1])
+            - Package Import Context Resolution (resolve_package_import_context [Layer 1]):
+                * Resolves HookExecFlags (applying dry_run=True override when dry_run is active)
+                * Loads PackageConfig.from_source_dir when check_has_source_package_config is True
+                * Triggers PackageHooks.trigger_prepare_source after loading PackageConfig
             - Ignore Rules Resolution (DriftIgnore.load_from_dir)
             - Worklist Resolution (generate_import_worklist [Layer 2])
             - Global Conflict Assertion (assert_no_import_conflicts [Layer 2])
@@ -18,8 +20,9 @@ Pipeline Architecture:
 
     2. Resource Import Execution (State-Mutating / Simulated):
         execute_add_resources(workspace_config, plan: AddResourcePlan) [Layer 4]
+            - If no actions -> returns empty AddResourceResult
             - If dry_run -> simulates imports, logs operations, performs zero filesystem mutations
-            - If live -> executes execute_delivery_actions with FileActionExecutionContext [Layer 3]
+            - If live -> executes execute_delivery_actions with FileActionExecutionContext
             -> Returns AddResourceResult(command="add", status="SUCCESS", package=plan.package, imported_files=..., dry_run=plan.dry_run, plan=plan)
 
     3. Public Composite Primitive Entry Point:
@@ -67,7 +70,7 @@ from ..models import (
     AddResourceResult,
     AddResourcePlan,
 )
-from ..utils.func_utils import branch, choose, when_not_none
+from ..utils.func_utils import branch, when_not_none
 from ..utils.path_utils import (
     decode_dot_prefix,
     is_relative_to,

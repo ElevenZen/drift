@@ -4,29 +4,32 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 3: Primitive Entry Point
-    run_primitive_8_rollback_recovery(workspace_config, package_names, force, flags)
+Pipeline Architecture:
+    run_primitive_8_rollback_recovery(workspace_config, package_names=(), force=False, flags=None) -> RollbackResult [Layer 3]
         1. Discover Target Packages & Sentinel Checks:
-            workspace_config.filter_install_packages_by_target
-            validate_rollback_packages [Layer 1] (state_registry.get_rollback_eligible_packages safeguard)
+            - workspace_config.filter_install_packages_by_target(target_packages=package_names or None, missing_ok=True)
+            - validate_rollback_packages [Layer 1] (state_registry.get_rollback_eligible_packages safeguard; bypassed when force=True)
         2. Classify Packages & Reset Committed Package Staging Directories:
-            is_package_committed_in_install_head [Layer 1]
-            reset_install_package_to_head [Layer 1] (git checkout & clean for committed packages)
+            - is_package_committed_in_install_head [Layer 1]
+            - reset_install_package_to_head [Layer 1] (git checkout & clean for committed packages)
         3. Unified Dependency Resolution:
-            resolve_rollback_order [Layer 1]
-                resolve_package_uninstall_order (reverse topological order, with fallback to input order on error)
+            - resolve_rollback_order [Layer 1]
+                * _load_package_dependencies_safe [Layer 1]
+                * resolve_package_uninstall_order (reverse topological order, with fallback to input order on error)
         4. Execute 3-Step Rollback One-by-One in Reverse Topological Order:
-            If committed package: rollback_reinstall_committed_package [Layer 2]
-                (Requires install/<pkg> already reset to HEAD via reset_install_package_to_head)
-                - Step 1: rollback_package_wal (undo WAL file actions & restore stashed backups)
-                - Step 2: restore_package_state_from_head
-                - Step 3: run_primitive_5_install (reinstall=False, run_hooks_when_unchanged=True, force=True, raise_on_error=False)
-            If first-time package: rollback_uninstalled_first_time_package [Layer 2]
-                - Step 1: rollback_package_wal (undo WAL file actions & restore stashed backups)
-                - Step 2: clean_first_time_install_package & remove_package_state_entry
-                - Step 3: skipped (zero hooks executed)
+            - If committed package: rollback_reinstall_committed_package [Layer 2]
+                (Requires install/<pkg> already reset to HEAD via reset_install_package_to_head; resolves sudo via _resolve_package_sudo [Layer 1])
+                * Step 1: rollback_package_wal (undo WAL file actions & restore stashed backups)
+                * Step 2: restore_package_state_from_head [Layer 1] (via load_head_state_registry)
+                * Step 3: run_primitive_5_install(options=InstallOptions(resolve_symlinks=True, force=True, reinstall=False, run_hooks_when_unchanged=True, no_deps=True, rollback=RollbackPolicy.NEVER, flags=rollback_flags))
+                  followed by post-install clear_package_wal(pkg_backup_root, sudo=sudo)
+            - If first-time package: rollback_uninstalled_first_time_package [Layer 2]
+                (Resolves sudo via _resolve_package_sudo [Layer 1])
+                * Step 1: rollback_package_wal (undo WAL file actions & restore stashed backups)
+                * Step 2: clean_first_time_install_package [Layer 1] & remove_package_state_entry [Layer 1]
+                * Step 3: skipped (zero hooks executed)
         5. Commit History:
-            run_primitive_6_commit_install_repo (commits restored state and cleaned files)
+            - run_primitive_6_commit_install_repo (commits restored state and cleaned files)
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -34,9 +37,10 @@ Layers (ordered bottom-up by dependency):
         is_package_committed_in_install_head
         reset_install_package_to_head
         clean_first_time_install_package
-        load_head_state_registry
         restore_package_state_from_head
         remove_package_state_entry
+        _resolve_package_sudo
+        _load_package_dependencies_safe
         resolve_rollback_order
         validate_rollback_packages
     Layer 2: Single-Package Rollback Actions

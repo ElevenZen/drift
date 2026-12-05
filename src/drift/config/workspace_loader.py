@@ -9,6 +9,7 @@ Layer 2: Workspace Discovery & High-Level Pipeline Loaders
     - load_workspace_config_files_layered(): Sequential layered TOML loading & deep-merging
 
 Layer 1: Low-Level Template Rendering & Migration Guards
+    - check_is_envst_workspace_config(): Checks whether a path names an .envst.toml template
     - locate_workspace_config_file(): Static file > .envst.toml template > None precedence
     - parse_workspace_config_content(): Renders (if .envst) and parses in-memory TOML content
     - render_workspace_config_content(): Python envsubst template renderer

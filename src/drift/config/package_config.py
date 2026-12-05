@@ -4,27 +4,57 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 2: Top-Level Package Model Container
-    PackageConfig (Dataclass)
-        - validate(): Shallow structural validation of sub-sections, context, hooks, and overrides
-        - from_dict(): 4-stage factory constructor from parsed TOML table
-        - from_tier(), from_source_dir(), from_render_dir(), from_install_dir(), from_rendered_file()
-        - with_context(), with_workspace(), with_source_dir(), with_render_dir(), with_install_dir()
-        - evaluate_requirements(): Declarative & probe validation evaluator
-        - package_envs(): Environment activation context manager (powered by PackageContext.package_envs())
-        - get_drift_package_facts(): Injected package context variables
+Pipeline Architecture:
+    1. Package Section & Dependency Parsing (PackageDependency -> PackageDependencies -> PackageSectionConfig)
+       ├─ PackageDependency.parse_raw / from_dict & PackageDependencies.from_list:
+       │    parse shorthand strings or tables and guard against duplicates / self-deps.
+       └─ PackageSectionConfig.from_dict -> create -> validate: validates [package]
+            options (including cross-OS `target_directory_windows` PureWindowsPath checks,
+            selecting it on Windows), resolves `hook_file`, and demotes `install_method`
+            from `symlink` to `copy` on Windows when `enable_symlink_on_windows` is False.
 
-Layer 1: Package Metadata & Section Specifications
-    PackageDependency (Dataclass)
-        - Declares a single package dependency with optionality flag
-        - from_dict() / parse_raw(): Validates dependency tables and shorthand strings
-    PackageDependencies (Dataclass Container)
-        - Encapsulates dependency declarations with validation and inspection helpers
-        - from_list(): Multi-error factory constructor from raw TOML lists
-        - required_names, optional_names, all_names: Querying properties
-    PackageSectionConfig (Dataclass)
-        - [package] section options (name, target_dir, install_method, dependencies, etc.)
-        - from_dict(): Factory constructor and platform target resolver
+    2. 4-Stage Package Configuration Assembly (PackageConfig.from_dict / create / default)
+       ├─ Stage 1: Parse `[package]` via `PackageSectionConfig.from_dict`.
+       ├─ Stage 2: Parse `[render.*]` overrides and overlay onto workspace engines.
+       ├─ Stage 3: Parse `[package.requirements]` and resolve `[env]` with package facts.
+       └─ Stage 4: Build `PackageContext`, parse `[hooks]` via `PackageHooks.from_dict`,
+            and validate canonical invariants in `__post_init__` via `validate()`.
+
+    3. Tier Loading, Immutable Rebinding & Runtime Helpers (PackageConfig)
+       ├─ Tier loaders: `from_tier()`, `compile_from_source_dir()`, `from_source_dir()`,
+       │    `from_render_dir()`, `from_install_dir()`, `from_rendered_file()`.
+       ├─ Immutable rebinding & guards: `with_context()`, `with_env_resolve()`,
+       │    `with_source_dir()`, `with_render_dir()`, `with_install_dir()`,
+       │    `with_workspace()`, `assert_matches_workspace()`.
+       └─ Runtime queries: `get_install_method()` (Windows symlink privilege check),
+            `get_drift_package_facts()`, `evaluate_requirements()`, `package_envs()`.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Package Metadata & Section Specifications
+        PackageDependency
+            - validate(), from_dict(), parse_raw()
+        PackageDependencies
+            - validate(), create(), with_package_name(), from_list()
+            - required_names, optional_names, all_names
+        PackageSectionConfig
+            - [package] section options (`name`, `install_method`, `target_directory`,
+              `target_directory_windows`, `source_directory`, `hook_file`, `sudo`,
+              `auto_rollback`, `fully_controlled_dirs`, `enable_render`, `enable_install`,
+              `dependencies`)
+            - create(), validate(), from_dict()
+
+    Layer 2: Top-Level Package Model Container
+        PackageConfig
+            - validate(), create(), default(), from_dict()
+            - from_tier(), compile_from_source_dir(), from_source_dir(),
+              from_render_dir(), from_install_dir(), from_rendered_file()
+            - with_context(), with_env_resolve(), with_source_dir(),
+              with_render_dir(), with_install_dir(), with_workspace(),
+              assert_matches_workspace()
+            - get_install_method(), get_target_directory(), get_source_directory_to_render(),
+              get_render_engines(), is_package_config_file(), get_drift_package_facts(),
+              evaluate_requirements(), package_envs()
 ===============================================================================
 """
 
@@ -68,7 +98,6 @@ from ..utils.func_utils import (
     choose,
     star_filter,
     when_none,
-    when_not_none,
 )
 from ..utils.config_utils import (
     capture_config_error,

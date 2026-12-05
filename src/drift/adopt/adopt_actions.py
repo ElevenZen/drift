@@ -1,24 +1,59 @@
 """Single-File Reconciliation Actions for Drift Adoption (Layer 2).
 
-Architecture & Call Chain Overview:
-===================================
-Provides atomic filesystem and editor operations for adopting or ignoring individual
-drifted items into `src/<pkg>/`:
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
 
-1. Mode & File Operations:
-   - `_sync_file_mode`: Copies `st_mode` permissions from `install_file` onto `src_file`.
-   - `adopt_addition`: Copies a newly added host file or creates an empty directory in `src/`.
-   - `ignore_addition`: Removes an untracked addition from `install/`, unstages it via
-     `git rm --cached`, and appends its pattern to `.drift_ignore`.
-   - `adopt_deletion`: Deletes a removed file, template, or directory tree from `src/`.
-2. Patch & Rename Operations:
-   - `patch_and_edit`: Applies a unified/de-rendered patch via `apply_source_patch`,
-     synchronizes permissions, and optionally launches `$EDITOR`.
-   - `adopt_rename`: Renames the source template using `RenderEngineRegistry.make_new_template_name`
-     and applies any content/mode diff via `patch_and_edit`.
-3. Interactive Fallback Strategies:
-   - `fallback_over_render`: Backs up the template to `.bak` and overwrites it with static host content.
-   - `fallback_side_by_side`: Launches a side-by-side comparison editor (`launch_side_by_side_editor`).
+Pipeline Architecture:
+    1. Mode & Stub File Primitives:
+        _sync_file_mode(target_file, patch_from) [Layer 1]
+            - Copies st_mode permissions from patch_from onto target_file (logs warning on error)
+        ensure_empty_keep_file(keep_file) [Layer 1]
+            - Normalizes a .drift_keep stub in install/ to a 0-byte regular file (0o644),
+              replacing symlinks or truncating non-empty files
+
+    2. Atomic Addition, Deletion & Patch Actions:
+        adopt_addition(pkg_dir, install_pkg_dir, rel_path) [Layer 2]
+            - Handles .drift_keep stubs and empty directories via ensure_dir + ensure_empty_keep_file [Layer 1],
+              or copies a newly added host file into src/ via copy_file
+        ignore_addition(pkg_dir, install_pkg_dir, rel_path) [Layer 2]
+            - Removes an untracked file/directory from install/, unstages it via
+              'git rm -r --cached -f', and appends its pattern to .drift_ignore
+        adopt_deletion(render_engines, src_dir_to_render, rel_path) [Layer 2]
+            - Deletes a removed directory tree or resolved source file/template
+              (resolve_source_file_path) from src/
+        patch_and_edit(target_file, patch_content, accept_conflicts=False, open_editor=False) [Layer 2]
+            - Applies unified/de-rendered hunks via apply_source_patch when patch_content.has_changes
+            - Synchronizes permissions via _sync_file_mode(target_file, patch_content.patch_from) [Layer 1]
+            - Optionally launches $EDITOR via launch_single_file_editor
+
+    3. Composite Rename & Interactive Fallback Strategies:
+        adopt_rename(render_engines, src_dir_to_render, old_rel_path, new_rel_path,
+                     patch_content, accept_conflicts=False) [Layer 3]
+            - Resolves source template (patch_content.src_match or resolve_source_file_path)
+            - Guards conflicting patches unless accept_conflicts=True
+            - Computes target template name via render_engines.make_new_template_name, copies to
+              new_src_file, applies diff/mode via patch_and_edit [Layer 2], and unlinks old_src_file
+        fallback_over_render(src_file, static_file) [Layer 3]
+            - Backs up template to .bak and overwrites it with static host content
+        fallback_side_by_side(src_file, install_file) [Layer 3]
+            - Launches side-by-side comparison editor via launch_side_by_side_editor
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Mode & Stub File Primitives
+        _sync_file_mode
+        ensure_empty_keep_file
+    Layer 2: Atomic Addition, Deletion & Patch Actions
+        adopt_addition
+        ignore_addition
+        adopt_deletion
+        patch_and_edit
+    Layer 3: Composite Rename & Interactive Fallback Strategies
+        adopt_rename
+        fallback_over_render
+        fallback_side_by_side
+===============================================================================
 """
 
 from __future__ import annotations
@@ -33,7 +68,7 @@ from ..core.constants import DRIFT_IGNORE_FILE_NAME, DRIFT_KEEP_FILE_NAME
 from ..models.adopt_models import AdoptPatch
 from ..utils.editor_utils import launch_side_by_side_editor, launch_single_file_editor
 from ..utils.file_ops import copy_file, ensure_dir, remove_file_or_empty_dir, remove_tree
-from ..utils.func_utils import choose, when_none, when_not_none
+from ..utils.func_utils import choose, when_none
 from .adopt_patch import apply_source_patch
 from .adopt_plan import resolve_source_file_path
 

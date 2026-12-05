@@ -1,40 +1,63 @@
-"""Graph digestion engine, in-place file generation, and scoped pruning.
+"""Graph digestion engine, in-place file generation, cache verification, and scoped pruning.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 3: Top-Level Graph Digester & Orchestrator
-    - topological_sort_nodes(root_node) -> List[Node]
-        Topologically sorts a DAG using depth-first post-order traversal with cycle detection.
-    - digest_render_dag(root, context) -> DigestionResult
-        Coordinates topological evaluation across node.digest(context).
+Pipeline Architecture:
+    1. Topological DAG Digestion (digest_render_dag -> topological_sort_nodes)
+       - Sorts nodes from leaves (prerequisites) to root container via DFS
+         post-order traversal (raising CyclicDependencyError on cycles) and
+         invokes node.digest(context) sequentially.
 
-Layer 2: Scoped Pruning Subsystems & Cache Helper
-    - check_and_apply_cache(node, target_rel_path, context) -> bool
-        Checks lockfile match, populates hashes, and updates skipped list on hit.
-    - prune_obsolete_config_files(drift_root, package_render_dir, active_paths, dry_run) -> List[Path]
-        Removes unrendered drift_package[.local].toml files from .drift/.
-    - prune_obsolete_hooks(drift_root, hooks_dir, active_paths, dry_run) -> List[Path]
-        Removes obsolete hook scripts from .drift/hooks/.
-    - prune_obsolete_payload_files(drift_root, package_render_dir, active_paths, dry_run) -> List[Path]
-        Removes obsolete payload files and empty directories using list_folder_paths(ONLY_EMPTY_DIR),
-        strictly shielding .drift/.
+    2. Lockfile Cache Verification (check_and_apply_cache)
+       - Bypasses cache when context.force is True or when a configured hook
+         output lacks executable bits (check_missing_executable_mode).
+       - Queries context.lockfile.check_lockfile_matches; on hit, attaches
+         collect_node_subtree_hashes(node) onto NodeHashes.subtree_hashes,
+         updates context.result.skipped_paths, active_hashes, context.cache,
+         and appends SKIP_IDENTICAL.
 
-Layer 1: Inspection & Predicates
-    - is_drift_internal_path(rel_path, package_render_dir) -> bool
-        Predicate protecting .drift/ from payload pruning.
+    3. Phase-Scoped Obsolete Pruning
+       - prune_obsolete_config_files(context): prunes unrendered
+         drift_package[.local].toml across .drift/, .drift/render/, and
+         .drift/render/package/.
+       - prune_obsolete_hooks(context): prunes obsolete scripts and empty
+         directories under .drift/hooks/ via _prune_obsolete_entries.
+       - prune_obsolete_payload_files(context): prunes obsolete payload files
+         and empty directories via list_folder_paths(DirMode.ONLY_EMPTY_DIR)
+         and _prune_obsolete_entries while shielding .drift/ via
+         is_drift_internal_path.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Inspection & Predicates
+        is_drift_internal_path(rel_path, package_render_dir) -> bool
+
+    Layer 2: Digestion Models, Cache Application & Scoped Pruning
+        DigestionResult (actions, rendered_paths, skipped_paths, pruned_paths,
+        updated_lockfile, active_paths, rebase)
+        DigestionContext (execution flags, template_env_scope, hash helpers,
+        log_action, save_lockfile, add_active_hash)
+        check_and_apply_cache(node, target_path, context) -> bool
+        _prune_obsolete_entries(candidates, active_set, stop_dir, context) -> List[Path]
+        prune_obsolete_config_files(context) -> List[Path]
+        prune_obsolete_hooks(context) -> List[Path]
+        prune_obsolete_payload_files(context) -> List[Path]
+
+    Layer 3: Top-Level Graph Digester & Orchestrator
+        topological_sort_nodes(root_node) -> List[Node]
+        digest_render_dag(root, context) -> DigestionResult
 ===============================================================================
 """
 
 from __future__ import annotations
 
 import logging
-import sys
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, ContextManager, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING, Union
+from typing import Any, ContextManager, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..utils.env_utils import EnvImpact
@@ -54,13 +77,13 @@ from ..core.exceptions import CyclicDependencyError
 from ..core.file_action import FileAction, NormalFileAction, FileActionType, format_action_line
 from ..core.folder_diff import list_folder_paths
 from ..utils.file_ops import prune_empty_parents
-from ..utils.func_utils import branch, when_none
+from ..utils.func_utils import when_none, when_not_none
 from ..utils.path_utils import (
     rebase_path,
     resolve_hybrid_path,
     to_relative_path,
 )
-from .render_cache import NodeHashes, RenderCache
+from .render_cache import RenderCache
 from .render_lock import RenderLockfile, RenderBucket
 from .render_dag import Node, check_missing_executable_mode
 
@@ -152,7 +175,6 @@ class DigestionContext:
 
     def template_env_scope(self) -> ContextManager[Any]:
         """Returns an os.environ context manager scoped strictly to template engine invocations."""
-        from ..utils.func_utils import when_none, when_not_none
         return when_none(when_not_none(self.env_impact, lambda imp: imp.scope()), nullcontext)
 
     @property

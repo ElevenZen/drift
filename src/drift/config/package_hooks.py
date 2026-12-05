@@ -5,41 +5,51 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Pipeline Architecture:
-    1. Ingestion & Alignment (PackageHooks.from_dict / PackageHooks.create)
+    1. Ingestion, Alignment & Sandboxing (PackageHooks.from_dict / create / render_sandbox)
        ├─ Delegates raw TOML [hooks] validation, platform override resolution, and
        │    single-pass tokenization to compile_hook_specs_from_dict (hook_table_parser.py).
-       └─ Aligns HookSpecs to (ctx, tier), wraps specs in MappingProxyType, and
-            validates registry alignment in __post_init__ via PackageHooks.validate().
+       ├─ Aligns HookSpecs to (ctx, tier), wraps specs in MappingProxyType, and
+       │    validates registry alignment in __post_init__ via PackageHooks.validate().
+       └─ render_sandbox(): context manager redirecting ctx.render_dir to an ephemeral
+            temp directory with a fresh RenderCache during dry-run compilation.
 
     2. Pre-Flight Inspection & Guards (check_missing_hooks / assert_hooks_exist)
        ├─ INTERNAL_SCRIPT: always verifies existence in drift_hooks/ (SOURCE) or
        │    .drift/hooks/ (RENDER/INSTALL).
-       ├─ EXTERNAL_SCRIPT: when spec.preflight_check is True, verifies host file or
-       │    payload delivery (_check_is_external_script_satisfied_by_payload when
-       │    will_install_payload=True).
+       ├─ EXTERNAL_SCRIPT: when spec.preflight_check is True, rejects `post_uninstall`
+       │    scripts referencing this package's own payload
+       │    (_check_is_external_script_in_package_payload), and otherwise verifies
+       │    host file existence or payload delivery
+       │    (_check_is_external_script_satisfied_by_payload when will_install_payload=True).
        └─ SYSTEM_BINARY: when spec.preflight_check is True, verifies binary on
             effective PATH via shutil.which.
 
     3. Execution Dispatch (trigger / trigger_*)
        ├─ trigger(..., tier=PackageTier.SOURCE) / trigger_probe / trigger_prepare_source
-       │    -> routes automatically through execute_source_hook_spec for on-the-fly
-       │    template compilation into the render sandbox.
-       └─ trigger(..., tier=RENDER|INSTALL) / trigger_post_render / trigger_pre_install / ...
-            -> scopes package_envs (when load_envs=True) and runs execute_hook_spec.
+       │    -> routes through execute_source_hook_spec for on-the-fly template
+       │    compilation into the render sandbox.
+       ├─ trigger(..., tier=RENDER|INSTALL) / trigger_post_render /
+       │    trigger_{pre,post}_{install,update,uninstall}
+       │    -> delegates directly to execute_hook_spec (which internally scopes
+       │    `spec.ctx.package_envs` when load_envs=True).
+       └─ trigger_health -> dispatches via trigger("health", ..., tier=self.tier).
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
-    Layer 1: Atomic Models & Table Parser (re-exported from hook_models.py / hook_table_parser.py)
-        HookCommandKind, HookCommand, HookSpec, compile_hook_specs_from_dict
-
-    Layer 2: Pre-Flight Payload & Command Inspection Helpers
+    Layer 1: Pre-Flight Payload & Command Inspection Helpers
         _check_rendered_payload_contains, _check_source_payload_contains,
         _check_hook_runs_while_payload_installed,
-        _check_is_external_script_satisfied_by_payload, _check_single_command_missing,
-        _collect_registry_entry_errors
+        _check_is_external_script_in_package_payload,
+        _check_is_external_script_satisfied_by_payload,
+        _check_single_command_missing, _collect_registry_entry_errors
 
-    Layer 3: PackageHooks Registry & Trigger Facade
+    Layer 2: PackageHooks Registry & Trigger Facade
         PackageHooks
+            - create(), from_dict(), validate(), with_context(), render_sandbox()
+            - get(), lifecycle accessors, lifecycle_specs, custom_specs, internal_commands
+            - trigger(), trigger_probe(), trigger_prepare_source(), trigger_post_render(),
+              trigger_{pre,post}_{install,update,uninstall}(), trigger_health()
+            - check_missing_hooks(), assert_hooks_exist()
 ===============================================================================
 """
 

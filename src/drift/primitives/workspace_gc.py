@@ -4,27 +4,31 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 3: Public Primitive Entry Point
-    run_primitive_9_purge_workspace_garbage(workspace_config, dry_run, flags)
-        1. Orphan Package Uninstallation:
-            run_primitive_7_uninstall_packages(package_names=(), force=True)
-                (Uninstalls all installed packages disabled in workspace config)
-        2. Database Purge (render/, install/, and backup/ WAL):
-            purge_render_folders(workspace_config, dry_run) [Layer 2]
-                filter_candidate_package_dirs [Layer 1]
-                filter (is_zombie_package_dir OR disabled OR missing from src/)
-                remove_purged_folders [Layer 1]
-            purge_install_folders(workspace_config, dry_run) [Layer 2]
-                filter_candidate_package_dirs [Layer 1]
-                filter (is_zombie_package_dir OR (unregistered AND (disabled OR missing from src/)))
-                remove_purged_folders [Layer 1]
-            purge_redundant_wal_folders(workspace_config, state_registry, dry_run) [Layer 2]
-                filter_candidate_package_dirs [Layer 1]
-                filter (check_has_package_wal_dir AND not in rollback_eligible_pkgs)
-                clear_package_wal [core.file_action]
-        3. Scoped Database Git Commits:
-            commit_repo_changes (scoped to purged folder names in render/ and install/)
-        4. Return GcResult
+Pipeline Architecture:
+    run_primitive_9_purge_workspace_garbage(workspace_config, dry_run=False, flags=None) -> GcResult [Layer 3]
+        1. Stage 1: Orphan Package Uninstallation:
+            - run_primitive_7_uninstall_packages(workspace_config, package_names=(), options=UninstallOptions(force=True, dry_run=dry_run, flags=flags))
+              (Uninstalls orphaned installed packages: disabled in workspace config, deleted from src/, or configured with enable_install=false)
+        2. Stage 1b: Ghost Package Cleanup in State Registry:
+            - Loads state_registry from install/state.toml and identifies ghost_packages (registered entries whose install/<pkg> directory is missing)
+            - Removes ghost_packages via state_registry.remove_package and persists via state_registry.save() when not dry_run
+        3. Stage 2: Database Purge (render/, install/, and backup/ WAL):
+            - purge_render_folders(workspace_config, dry_run=False) -> List[str] [Layer 2]
+                * filter_candidate_package_dirs [Layer 1]
+                * filter (name in FORBIDDEN_PACKAGE_NAMES OR is_zombie_package_dir [Layer 1] OR disabled OR missing from src/)
+                * remove_purged_folders [Layer 1]
+            - purge_install_folders(workspace_config, state_registry=None, dry_run=False) -> List[str] [Layer 2]
+                * filter_candidate_package_dirs [Layer 1]
+                * filter (name in FORBIDDEN_PACKAGE_NAMES OR is_zombie_package_dir [Layer 1] OR (unregistered AND (disabled OR missing from src/)))
+                * remove_purged_folders [Layer 1]
+            - purge_redundant_wal_folders(workspace_config, state_registry=None, target_pkgs=(), dry_run=False, log_level=logging.INFO) -> List[str] [Layer 2]
+                * filter_candidate_package_dirs [Layer 1]
+                * filter (optional target_pkgs membership AND check_has_package_wal_dir [Layer 1] AND not in rollback_eligible_pkgs)
+                * clear_package_wal [core.file_action] (when not dry_run)
+        4. Stage 3: Scoped Database Git Commits (if not dry_run):
+            - commit_repo_changes on render/ (scoped to render_zombies)
+            - commit_repo_changes on install/ (scoped to install_zombies + ghost_packages)
+        5. Return GcResult
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -34,7 +38,6 @@ Layers (ordered bottom-up by dependency):
         check_has_package_wal_dir
         remove_purged_folders
     Layer 2: Database Purge Handlers
-        purge_zombie_folders
         purge_render_folders
         purge_install_folders
         purge_redundant_wal_folders
@@ -55,7 +58,6 @@ from .uninstall_repo import run_primitive_7_uninstall_packages, UninstallOptions
 from ..core.constants import (
     PACKAGE_CONFIG_FILE_NAME,
     DRIFT_INTERNAL_DIR_NAME,
-    CONFIG_DIR_NAME,
     FORBIDDEN_PACKAGE_NAMES,
     BackupSubfolder,
 )

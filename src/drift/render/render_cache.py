@@ -4,10 +4,18 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 1: Process-Level In-Memory Cache Primitives
-    - NodeHashes: Immutable container holding own_hash and merkle_hash
-    - CachedFileEntry: Container holding NodeHashes and source file stat fingerprint
-    - RenderCache: Encapsulated cache mapping dst_path -> CachedFileEntry
+Pipeline Architecture:
+    RenderCache maps dst_path -> CachedFileEntry(hashes, source_mtime_ns, source_size),
+    validating existence and source stat fingerprints via check_entry_valid on get()
+    and supporting prefix invalidation via invalidate_prefix().
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Process-Level In-Memory Cache Primitives
+        NodeHashes (own_hash, merkle_hash, subtree_hashes)
+        CachedFileEntry (hashes, source_mtime_ns, source_size)
+        RenderCache (check_entry_valid, get, set, register, contains,
+        invalidate_prefix, clear, items)
 ===============================================================================
 """
 

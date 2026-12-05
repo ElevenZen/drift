@@ -31,7 +31,7 @@ from ..core.constants import (
     PACKAGE_HOOK_FUNCTION_NAME,
 )
 from ..core.exceptions import ConfigError
-from ..utils.func_utils import choose, star_filter, when_none
+from ..utils.func_utils import choose, star_filter
 from ..utils.path_utils import resolve_hybrid_path
 from ..utils.python_hook_utils import execute_python_hook
 from ..utils.config_utils import get_nested_from

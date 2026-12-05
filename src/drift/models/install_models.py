@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from itertools import chain, starmap
+from itertools import starmap
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
@@ -22,7 +22,7 @@ from ..core.folder_delivery import DeliveryInspectionContext
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
 from ..utils.config_utils import check_bool_fields, check_field_types
-from ..utils.func_utils import branch, choose, when_none, when_not_none
+from ..utils.func_utils import choose, when_none, when_not_none
 from ..utils.path_utils import check_is_absolute_path, check_is_partially_anchored_path
 
 if TYPE_CHECKING:

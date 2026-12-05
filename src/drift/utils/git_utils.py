@@ -1,4 +1,83 @@
-"""Git repository utility functions."""
+"""Git sub-repository status parsing, scoped commit, health, and provisioning utilities.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Wraps Git CLI invocations (via `process_utils.run_command`) for Drift's internal
+`render/` and `install/` Git repositories as well as workspace health checks.
+Note: `get_git_toplevel()` is a pure Git lookup and must never be used to locate
+the Drift workspace root (see `utils/workspace_root.py`).
+
+Pipeline Architecture:
+    1. Porcelain Status Inspection & Parsing:
+         get_git_status_porcelain(repo_path, pkg_path)
+           -> `git status --porcelain -uall`
+           -> filters lines via _check_is_trackable_porcelain_line()
+                -> unquote_git_path() (_replace_git_c_escape) + check_is_trackable()
+         has_uncommitted_modifications(repo_path, sub_path) -> bool(get_git_status_porcelain)
+         parse_git_status_porcelain(repo_path, pkg_name) -> GitStatusChanges
+           -> _parse_rename_entry() / unquote_git_path() + _normalize_pkg_relative_path()
+
+    2. Scoped Staging & Commit Pipelines:
+         commit_repo_changes(repo_path, commit_message, target_pkgs, repo_name)
+           -> _resolve_pkg_stage_targets() (_is_pkg_stageable) + optional state.toml
+           -> `git add` -> has_uncommitted_modifications() -> `git commit`
+         commit_staged_repo_changes(repo_path, commit_message, repo_name)
+           -> `git diff --cached --quiet` -> `git commit` (never alters working tree)
+
+    3. Repository Health, Identity & Provisioning:
+         assert_git_repository_health(dir_path)
+           -> is_git_tracked -> is_bare_repository / is_detached_head / is_merge_or_rebase_in_progress
+         assert_repo_can_commit(repo_path) -> check_repo_can_commit(repo_path)
+         git_init_repo / configure_repo_git_user / check_repo_git_user_synced / append_to_gitignore
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: Status Models & Porcelain Path Decoding
+        - GitRename(old_path, new_path): Dataclass representing a renamed path pair
+        - GitStatusChanges(added, modified, deleted, renamed):
+          Structured porcelain status with `has_changes` and `all_paths()`
+        - _replace_git_c_escape(match) -> bytes:
+          Decodes single C-escape tokens and octal UTF-8 byte escapes
+        - unquote_git_path(path_str) -> str:
+          Unquotes Git `core.quotePath` double-quoted paths via _replace_git_c_escape
+        - _normalize_pkg_relative_path(path, pkg_name) -> Path:
+          Strips leading `pkg_name/` prefix via to_relative_path
+        - _parse_rename_entry(path_str, pkg_name) -> GitRename:
+          Splits `'old -> new'`, unquotes, and normalizes to package-relative paths
+        - _check_is_trackable_porcelain_line(line, repo_path) -> bool:
+          Unquotes porcelain path and delegates to check_is_trackable
+
+    Layer 2: Repository Inspection, Health & Identity Predicates
+        - Porcelain Status Queries:
+            * get_git_status_porcelain(repo_path, pkg_path) -> List[str]
+            * has_uncommitted_modifications(repo_path, sub_path) -> bool
+            * parse_git_status_porcelain(repo_path, pkg_name) -> GitStatusChanges
+        - Repository Health & Discovery:
+            * is_git_tracked(dir_path) -> bool
+            * get_git_toplevel(dir_path) -> Path
+            * is_bare_repository(dir_path) -> bool
+            * is_detached_head(dir_path) -> bool
+            * is_merge_or_rebase_in_progress(dir_path) -> bool
+            * assert_git_repository_health(dir_path) -> None
+        - Identity Verification:
+            * check_repo_can_commit(repo_path) -> Optional[str]
+            * assert_repo_can_commit(repo_path) -> None
+            * check_repo_git_user_synced(repo_path, expected_name, expected_email) -> Optional[str]
+
+    Layer 3: Scoped Staging, Commit & Repository Provisioning Pipelines
+        - Staging Target Resolution:
+            * _is_pkg_stageable(repo_path, pkg) -> bool
+            * _resolve_pkg_stage_targets(repo_path, target_pkgs) -> List[str]
+        - Commit Pipelines:
+            * commit_repo_changes(repo_path, commit_message, target_pkgs, repo_name) -> bool
+            * commit_staged_repo_changes(repo_path, commit_message, repo_name) -> bool
+        - Provisioning & Configuration:
+            * git_init_repo(dir_path, name) -> bool
+            * configure_repo_git_user(repo_path, user_name, user_email) -> None
+            * append_to_gitignore(drift_root, folders_to_ignore) -> None
+===============================================================================
+"""
 
 import os
 import re

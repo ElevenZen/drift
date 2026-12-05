@@ -1,4 +1,44 @@
-"""Handles drift ignore filtering based on GNU Stow-derived regex matching logic using pathlib."""
+"""Handles drift ignore filtering based on GNU Stow-derived regex matching logic using pathlib.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Ignore File Discovery & Validation (DriftIgnore.load_from_dir)
+       - _resolve_package_ignore_file locates .drift_ignore (or legacy .drift-ignore)
+         at package root (is_source=True) or inside .drift/ with legacy root fallback
+         (is_source=False).
+       - _validate_no_other_ignore_files enforces a single ignore file per package,
+         raising ValueError on nested ignore files.
+       - Lines are stripped via DriftIgnore.strip_comments and compiled into
+         slash-containing vs basename-only pattern sets.
+
+    2. Path Matching & Deployable File Resolution
+       - DriftIgnore.match_path always ignores .drift/ internals and (when
+         ignore_keep_file=True) .drift_keep stubs, then checks slash-containing
+         patterns against '/<rel_path>' (and trailing '/' for dirs) before
+         matching remaining patterns against the basename.
+       - DriftIgnore.filter_deployable_files enumerates package files and
+         delegates to resolve_deployable_paths_with_empty_dirs (when
+         include_empty_dirs=True) to convert non-ancestor .drift_keep stubs into
+         empty directory leaf paths.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Ignore Protocol & File Discovery/Validation Helpers
+        IgnoreHandler (Protocol: match_path)
+        _resolve_package_ignore_file(package_dir, is_source) -> Optional[Path]
+        _validate_no_other_ignore_files(package_dir, resolved_path) -> None
+
+    Layer 2: Empty-Directory-Aware Path Resolution
+        resolve_deployable_paths_with_empty_dirs(paths, ignore_handler) -> List[Path]
+
+    Layer 3: Regex Ignore Engine
+        DriftIgnore (load_from_dir, strip_comments, match_path, filter_deployable_files,
+        set_ignore_keep_file, with_ignore_keep_file)
+===============================================================================
+"""
 
 import re
 import logging

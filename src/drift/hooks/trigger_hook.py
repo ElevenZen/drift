@@ -1,4 +1,40 @@
-"""Package lifecycle and custom hook direct trigger primitive (drift hook)."""
+"""Package lifecycle and custom hook direct trigger primitive (drift hook).
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Flags Resolution & Tier Validation (run_primitive_trigger_hook)
+       ├─ Validates optional `from_tier` is a `PackageTier` instance.
+       └─ Merges caller `HookExecFlags` with `workspace_config.settings` via
+            `HookExecFlags.resolve(flags, settings=workspace_config.settings)`.
+
+    2. Strict Tier Target Resolution (_resolve_trigger_target, zero cross-tier fallback)
+       ├─ Picks initial `config_tier`: explicit `from_tier` (`--from`), else
+       │    `LIFECYCLE_HOOK_DEFAULT_TIERS[hook_name]` for lifecycle hooks, else
+       │    `PackageTier.INSTALL` for custom hooks.
+       ├─ Loads `PackageConfig` fail-fast via `_load_tier_package_config_for_trigger`
+       │    (`assert_package_tier_has_config` -> `PackageConfig.from_tier`).
+       ├─ Verifies `hook_name` exists (raising `_build_missing_hook_error` if absent).
+       └─ Resolves `target_tier` (`from_tier` or `spec.default_tier`); when a custom
+            hook declares `SOURCE` or `RENDER`, reloads and verifies `hook_name` in
+            `target_tier` before returning `(pkg_config, target_tier)`.
+
+    3. Execution Dispatch (run_primitive_trigger_hook)
+       └─ Delegates to `pkg_config.hooks.trigger(hook_name, cwd=cwd, flags=resolved_flags,
+            tier=target_tier, render_cache=workspace_config.render_cache)`.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Tier Config Loading & Target Resolution
+        _load_tier_package_config_for_trigger, _build_missing_hook_error,
+        _resolve_trigger_target
+
+    Layer 2: Direct Hook Trigger Primitive
+        run_primitive_trigger_hook
+===============================================================================
+"""
 
 from __future__ import annotations
 

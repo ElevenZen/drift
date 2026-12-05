@@ -60,7 +60,7 @@ export extern "drift deploy" [
 ===============================================================================
 """
 
-from typing import List, Optional
+from typing import List
 from ..schema import (
     CompletionSchema,
     CommandSpec,

@@ -1,4 +1,64 @@
-"""Process execution and administrative privilege utilities."""
+"""Subprocess execution, ANSI stream cleaning, privilege checks, and Windows process normalization.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Centralizes external command invocation with strict `List[str]` argument lists
+(`shell=False`), cross-platform privilege checks, Windows shell PATH lookup and
+`drift_*` environment key lowercasing, and ANSI-cleaned stream logging.
+
+Pipeline Architecture:
+    Pre-flight Privilege Check:
+        assert_can_escalate()
+          - Windows: has_admin_privileges() -> AdminPrivilegeError if not elevated
+          - POSIX:   `sudo -v` (fallback `sudo true`) if euid != 0 -> PermissionError
+
+    Command Execution:
+        run_command(cmd, sudo, streaming, suppress_output, **kwargs)
+          1. Validates `isinstance(cmd, list)` and enforces `shell=False`
+          2. Elevation (when sudo=True):
+               - Windows: has_admin_privileges() -> AdminPrivilegeError if not elevated
+               - POSIX:   prepends "sudo" when not already root
+          3. Windows process normalization (win32 only):
+               - _resolve_windows_shell_executable(cmd, env)
+                   -> _find_windows_shell_executable(shell_stem, path_env) via effective PATH
+               - normalize_windows_drift_env(base_env) -> lowercase `drift_*` keys
+          4. Execution mode:
+               - streaming=True:  inherits stdio directly (interactive / real-time)
+               - streaming=False: capture_output=True -> debug logging via format_output()
+                                  + ANSI cleanup on stdout/stderr via clean_stream_val()
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: ANSI & Stream Normalization
+        - ANSI_ESCAPE_RE: Compiled regex matching Fe, CSI, OSC, and 2-char charset escapes
+        - decode_process_stream(val, encoding) -> str:
+          Decodes optional str/bytes stream value into str (errors="replace")
+        - strip_ansi(text) -> str:
+          Removes ANSI escape codes via decode_process_stream and ANSI_ESCAPE_RE
+        - clean_stream_val(stream_val) -> Any:
+          Strips ANSI escape codes while preserving the original str or bytes type
+        - format_output(stream_val) -> Optional[str]:
+          Strips ANSI codes and trailing whitespace, returning None when blank
+
+    Layer 2: Privilege Guards & Windows Process Normalization
+        - Privilege Checks:
+            * has_admin_privileges() -> bool (IsUserAnAdmin on Windows, euid == 0 on POSIX)
+            * assert_can_escalate() -> None (pre-flight Admin/sudo authentication probe)
+        - Windows Shell & Environment Normalization:
+            * _WINDOWS_SHELL_STEMS: Bare shell stems resolved via effective PATH
+              (bash, zsh, fish, nu, pwsh, powershell)
+            * _find_windows_shell_executable(shell_stem, path_env) -> Optional[str]
+            * _resolve_windows_shell_executable(cmd, env) -> List[str]
+            * normalize_windows_drift_env(base_env) -> Dict[str, str]:
+              Lowercases all `drift_*` keys into a case-preserving dict for child processes
+
+    Layer 3: Unified Subprocess Execution
+        - run_command(cmd, sudo, streaming, suppress_output, **kwargs) -> CompletedProcess:
+          Executes `shell=False` commands in streaming or captured mode with elevation,
+          Windows normalization, debug logging, and ANSI cleanup
+===============================================================================
+"""
 
 import re
 import os

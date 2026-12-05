@@ -7,11 +7,13 @@ Architecture & Call Chain Overview
 Pipeline Architecture:
     1. Scalar & Tokenization Primitives
        ├─ _parse_single_timeout: parses positive finite numbers or disable sentinels
-       │    (False, -1, 'false', 'none', 'disable') -> Optional[float].
-       ├─ _split_hook_command_tokens: shlex tokenization with posix=True for [hooks]
-       │    and posix=False (with _strip_outer_quotes) for [hooks.<win>].
+       │    (False, -1, '-1', '-1.0', 'false', 'none', 'disable') -> Optional[float].
+       ├─ _split_hook_command_tokens: shlex tokenization with posix=True for
+       │    [hooks] / [hooks.custom] and posix=False (with _strip_outer_quotes)
+       │    for [hooks.windows] / [hooks.windows.custom].
        └─ _validate_raw_hook_value / _normalize_raw_hook_commands: validates raw
-            command values (str, Path, or list[str]) and strips disabled keywords.
+            command values (None, str, Path, or list/tuple of str | Path) and
+            strips disabled keywords.
 
     2. Command Classification & Tier Binding
        ├─ HookCommand.from_tokens / HookCommand.parse: classifies pre-split or raw
@@ -28,9 +30,10 @@ Pipeline Architecture:
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
     Layer 1: Scalar Parsers, Tokenization & Path Containment Helpers
-        _parse_single_timeout, _strip_outer_quotes, _split_hook_command_tokens,
-        _format_drift_hooks_isolation_error, _check_is_invalid_internal_relpath,
-        _raw_hook_item_to_str, _validate_raw_hook_value, _normalize_raw_hook_commands
+        TokenizedRawCommand, _parse_single_timeout, _strip_outer_quotes,
+        _split_hook_command_tokens, _format_drift_hooks_isolation_error,
+        _check_is_invalid_internal_relpath, _raw_hook_item_to_str,
+        _validate_raw_hook_value, _normalize_raw_hook_commands
 
     Layer 2: HookCommandKind & HookCommand
         HookCommandKind, HookCommand, _build_internal_hook_command,
@@ -68,14 +71,13 @@ from ..utils.config_utils import (
     check_bool_fields,
     partition_config_outcomes,
 )
-from ..utils.func_utils import branch, choose, star_filter, when_none, when_not_none
+from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.path_utils import (
     as_posix,
     check_has_path_separator,
     check_is_absolute_path,
     check_is_confined_relative_path,
     check_is_partially_anchored_path,
-    check_is_relative_path,
     expand_path,
     is_relative_to,
 )
@@ -102,7 +104,7 @@ def _parse_single_timeout(
 ) -> Optional[float]:
     """Parses a hook timeout into a positive finite float, or None when explicitly disabled.
 
-    Accepted disable values: `False`, `-1`, or case-insensitive `'false'`, `'none'`, `'disable'` (and `'-1'`).
+    Accepted disable values: `False`, `-1`, or case-insensitive `'false'`, `'none'`, `'disable'` (and `'-1'`, `'-1.0'`).
     All other booleans (`True`), zero, negative numbers (`!= -1`), non-finite floats, and unknown strings raise ConfigError.
     """
     invalid_msg = (
@@ -210,7 +212,7 @@ def _validate_raw_hook_value(
     package_name: str,
     allow_table_hint: bool = False,
 ) -> None:
-    """Validates that a raw hook value is a string, Path, or sequence of non-empty strings (collecting all list errors)."""
+    """Validates that a raw hook value is None, a string, Path, or list/tuple of non-empty strings/Paths (collecting all list errors)."""
     if val is None or isinstance(val, (str, Path)):
         return
     if not isinstance(val, (list, tuple)):

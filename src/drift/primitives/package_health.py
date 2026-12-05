@@ -1,4 +1,63 @@
-"""Package runtime health check and probe execution engine."""
+"""Package runtime health check and probe execution engine (`drift health`).
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Multi-Package 3-Tier Target Discovery & Aggregation:
+        run_primitive_health_checks(workspace_config, package_names=(), timeout_override=None,
+                                    from_tier=PackageTier.INSTALL, flags=None) [Layer 3]
+            - Validates from_tier is a PackageTier instance (else raises ConfigError)
+            - Target Discovery (when package_names is empty):
+                * PackageTier.SOURCE  -> workspace_config.filter_source_packages_by_target()
+                * PackageTier.RENDER  -> workspace_config.filter_render_packages_by_target()
+                * PackageTier.INSTALL -> list(load_state_registry(state_file).packages.keys())
+                * Non-empty package_names -> explicit list(package_names)
+            - Probes each target via run_one_package_health_probe [Layer 2]
+            - Aggregates healthy_count, unhealthy_count (UNHEALTHY, TIMEOUT, MISSING_HOOK, ERROR),
+              skipped_count, total_duration_ms, and overall status ("SUCCESS" if unhealthy_count == 0
+              else "FAILED")
+            -> Returns HealthResult
+
+    2. Single-Package Tier Config Guard & Hook Execution:
+        run_one_package_health_probe(workspace_config, pkg, timeout_override=None,
+                                     from_tier=PackageTier.INSTALL, flags=None) [Layer 2]
+            - Validates PackageTier and resolves HookExecFlags (streaming=False fallback,
+              raise_on_error=False override)
+            - Fail-Fast Tier Config & Legacy-Root Check (assert_package_tier_has_config):
+                * On FileNotFoundError: detects legacy root drift_package.toml in RENDER/INSTALL
+                  -> PackageHealthStatus.ERROR (prompting 'drift repair'); otherwise maps
+                  SOURCE -> NO_HOOK and RENDER/INSTALL -> NOT_INSTALLED
+            - Loads PackageConfig.from_tier (parse failure -> PackageHealthStatus.ERROR)
+            - Returns PackageHealthStatus.NO_HOOK when pkg_config.hooks.health is None
+            - Applies timeout_override via spec.with_overrides and dispatches execution:
+                * PackageTier.SOURCE  -> execute_source_hook_spec (renders on-the-fly with render_cache)
+                * RENDER / INSTALL    -> execute_hook_spec (runs compiled/static hook directly)
+            - Wraps invocation in _catch_health_probe_errors [Layer 1]
+            -> Returns PackageHealthResult
+
+    3. Error Normalization & HookResult Mapping:
+        _catch_health_probe_errors(trigger_fn, pkg) [Layer 1]
+            - Catches HookBinaryMissingError / HookMissingError -> PackageHealthStatus.MISSING_HOOK
+            - Catches generic Exception -> PackageHealthStatus.ERROR
+            - Delegates returned HookResult to _map_hook_result_to_health_result [Layer 1]:
+                * "SKIPPED" -> PackageHealthStatus.NO_HOOK
+                * "SUCCESS" -> PackageHealthStatus.HEALTHY
+                * timed_out / exit_code == 124 / "timed out" message -> PackageHealthStatus.TIMEOUT
+                * Other failure -> PackageHealthStatus.UNHEALTHY
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Hook Result & Error Normalization
+        _map_hook_result_to_health_result
+        _catch_health_probe_errors
+    Layer 2: Single-Package Tier Probe Execution
+        run_one_package_health_probe
+    Layer 3: Multi-Package Health Check Orchestrator
+        run_primitive_health_checks
+===============================================================================
+"""
 
 import logging
 from typing import Callable, List, Optional, Sequence

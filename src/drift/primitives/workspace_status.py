@@ -1,7 +1,61 @@
-"""Primitive for auditing and aggregating configuration status across active packages."""
+"""Primitive for auditing and aggregating configuration status across active packages (`drift status`).
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Public Status Primitive Dispatch:
+        run_primitive_status(workspace_config, target_pkgs=(), list_only=False) [Layer 3]
+            - list_only=True  -> build_list_only_status [Layer 2] (fast metadata path)
+            - list_only=False -> build_full_status [Layer 2] (full 3-axis audit)
+            -> Returns StatusResult
+
+    2. Fast Metadata Listing Path (No Reverse-Sync, Render, or Diff):
+        build_list_only_status(workspace_config, target_pkgs=()) [Layer 2]
+            - Loads install/state.toml via load_state_registry
+            - Selects explicit target_pkgs or all sorted packages with state == "installed"
+            - Populates PackageStatus with "UNKNOWN" across all 3 axes and registry metadata
+            -> Returns StatusResult(overall_status="UNKNOWN", list_only=True, packages=...)
+
+    3. Full 3-Axis Status Audit:
+        build_full_status(workspace_config, target_pkgs=()) [Layer 2]
+            - Discovers union of install/ and src/ packages and filters via
+              workspace_config.filter_given_packages_by_target
+            - Transient Pre-Audit Refresh:
+                * run_primitive_1_reverse_sync on packages present in install/ (feeds System axis)
+                * run_primitive_2_render_packages on packages present in src/ (feeds Template axis)
+            - Loads install/state.toml via load_state_registry for deployment metadata
+            - Per-Package 3-Axis Inspection:
+                * Axis A (Template): audit_repo_package_status(render_path, pkg, dirty_label="MODIFIED") [Layer 1]
+                    - Runs 'git ls-files <pkg>/' filtered by check_is_trackable -> "EMPTY" | "NEW"
+                    - Parses porcelain status via parse_git_status_porcelain -> "CLEAN" | "MODIFIED"
+                * Axis B (System): audit_repo_package_status(install_path, pkg, dirty_label="DRIFTED") [Layer 1]
+                    - Same check_is_trackable + porcelain audit -> "EMPTY" | "NEW" | "CLEAN" | "DRIFTED"
+                * Axis Delta (Pending): calculate_pending_delta(render_pkg_dir, install_pkg_dir) [Layer 1]
+                    - Runs compare_folders(dir_mode=DirMode.NO_DIR) filtered by check_is_trackable
+                    - Returns "CLEAN" | "STAGED" | "NEW" | "ORPHAN" | "EMPTY"
+            - Overall Status Precedence:
+                * "DRIFTED" (system_status == "DRIFTED") overrides any prior overall status
+                * Otherwise transitions from "CLEAN" to "PENDING" (pending_status not in
+                  CLEAN/EMPTY/NEW/ORPHAN) or "MODIFIED" (template_status == "MODIFIED"),
+                  evaluated per package in order DRIFTED > PENDING > MODIFIED > CLEAN
+            -> Returns StatusResult(overall_status=..., list_only=False, packages=...)
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Repository & Pending Delta Auditors
+        audit_repo_package_status
+        calculate_pending_delta
+    Layer 2: Status Builders (Fast Metadata vs Full 3-Axis Audit)
+        build_list_only_status
+        build_full_status
+    Layer 3: Public Status Primitive Entry Point
+        run_primitive_status
+===============================================================================
+"""
 
 import logging
-import subprocess
 from pathlib import Path
 from typing import List, Optional, Tuple, Sequence
 

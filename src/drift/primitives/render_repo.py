@@ -4,11 +4,26 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 1: Primitive Orchestration & Multi-Package Batch
-    - run_primitive_2_render_packages(workspace_config, target_pkgs, options) -> RenderResult
-        Coordinates multi-package template rendering via render_package() with shared workspace RenderCache.
-    - run_primitive_3_commit_render_repo(workspace_config, commit_message, target_pkgs) -> None
-        Stages and commits changes inside the render sandbox Git repository.
+Pipeline Architecture:
+    1. Multi-Package Template Rendering (Primitive 2):
+        run_primitive_2_render_packages(workspace_config, target_pkgs=(), options=None) -> RenderResult [Layer 1]
+            - Resolves options via RenderOptions.resolve(options)
+            - Discovers target source packages via workspace_config.filter_source_packages_by_target
+            - Renders each package via render_package(workspace_config, package_dir, options=opts)
+            - Aggregates per-package PackageRenderResult outcomes and exceptions across the batch
+            -> Returns RenderResult (status="FAILED" if any package failed, else "SUCCESS")
+
+    2. Render Sandbox Git Commit (Primitive 3):
+        run_primitive_3_commit_render_repo(workspace_config, commit_message, target_pkgs=()) -> bool [Layer 1]
+            - Delegates to commit_repo_changes(repo_path=workspace_config.render_path, ...)
+            - Scopes staging and commit to target_pkgs when non-empty, or commits all render/ changes
+            -> Returns True if changes were committed, False when render/ is clean
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Primitive Orchestration & Multi-Package Batch
+        run_primitive_2_render_packages
+        run_primitive_3_commit_render_repo
 ===============================================================================
 """
 

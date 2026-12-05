@@ -1,4 +1,4 @@
-"""Primitive 1 Reverse Sync operation (Systee -> install/ state database).
+"""Primitive 1 Reverse Sync operation (System -> install/ state database).
 
 ===============================================================================
 Architecture & Call Chain Overview
@@ -10,31 +10,58 @@ fully-controlled directories (FCDs), computes necessary filesystem actions
 via plan_folder_delivery with reverse_mode=True, executes them deterministically,
 and records drifted and synced path manifests.
 
-Layer 1: Path Inspection & File Gathering
-    - is_under_any_fcd(rel, fully_controlled_dirs)
-    - record_sync_result(drifted_str, synced_str, drifted_files, synced_files)
-    - _record_actions_in_results(actions, install_pkg_dir, drifted_files, synced_files)
-    - _gather_single_tracked_candidate(rel, target_dir_path, ignore_handler)
-    - gather_tracked_reverse_sync_files(install_pkg_dir, target_dir_path, ignore_handler, ...)
-    - gather_single_fcd_reverse_sync_files(fcd, install_pkg_dir, target_dir_path, ignore_handler)
-    - gather_fcd_reverse_sync_files(install_pkg_dir, target_dir_path, fully_controlled_dirs, ...)
+Pipeline Architecture:
+    1. Multi-Package Discovery & Planning (Read-Only):
+        prepare_reverse_sync(workspace_config, package_names=(), missing_ok=False) -> ReverseSyncPlan [Layer 3]
+            - Discovers target packages via workspace_config.filter_install_packages_by_target
+            - Compiles per-package plans via plan_package_reverse_sync [Layer 2]:
+                * Loads metadata via PackageConfig.from_install_dir (status="FAILED" on error)
+                * Skips disabled (enable_install=False) or missing target_dir_path packages
+                * Loads DriftIgnore and state_registry
+                * Gathers tracked non-FCD files via gather_tracked_reverse_sync_files [Layer 1]
+                    - Uses is_under_any_fcd [Layer 1] and _gather_single_tracked_candidate(rel, target_dir_path, ignore_handler, install_pkg_dir=None) [Layer 1]
+                * Gathers FCD files via gather_fcd_reverse_sync_files [Layer 1]
+                    - Delegates per-FCD discovery to gather_single_fcd_reverse_sync_files [Layer 1]
+                * Compiles FileAction list via plan_folder_delivery(reverse_mode=True)
 
-Layer 2: Single-Package Planning & Execution Pipelines
-    - plan_package_reverse_sync(pkg, install_base, workspace_config) -> PackageReverseSyncPlan
-    - execute_package_reverse_sync(plan, install_base) -> PackageReverseSyncResult
-    - reverse_sync_package(pkg, install_base, workspace_config) -> PackageReverseSyncResult
+    2. Execution & Manifest Recording (State-Mutating):
+        execute_reverse_sync_plan(workspace_config, plan) -> ReverseSyncResult [Layer 3]
+            - Executes each package plan via execute_package_reverse_sync [Layer 2]:
+                * Applies actions via execute_delivery_actions(sudo=False, resolve_symlinks=True)
+                * Prunes empty parents under install/<pkg> for DELETE_ACTION_TYPES
+                * Records drifted/synced paths via _record_actions_in_results -> record_sync_result [Layer 1]
+        reverse_sync_package(pkg, install_base, workspace_config) -> PackageReverseSyncResult [Layer 2]
+            = plan_package_reverse_sync >> execute_package_reverse_sync
 
-Layer 3: Multi-Package Workspace Orchestration
-    - prepare_reverse_sync(workspace_config, package_names, missing_ok) -> ReverseSyncPlan
-    - execute_reverse_sync_plan(workspace_config, plan) -> ReverseSyncResult
-    - run_primitive_1_reverse_sync(workspace_config, package_names, missing_ok) -> ReverseSyncResult
+    3. Public Primitive Entry Point:
+        run_primitive_1_reverse_sync(workspace_config, package_names=(), missing_ok=False) -> ReverseSyncResult [Layer 3]
+            - Fails fast with status="FAILED" if install/ directory does not exist
+            = prepare_reverse_sync >> execute_reverse_sync_plan
 
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Path Inspection & File Gathering
+        is_under_any_fcd(rel, fully_controlled_dirs) -> bool
+        record_sync_result(drifted_str, synced_str, drifted_files, synced_files) -> None
+        _record_actions_in_results(actions, install_pkg_dir, drifted_files, synced_files) -> None
+        _gather_single_tracked_candidate(rel, target_dir_path, ignore_handler, install_pkg_dir=None) -> Tuple[List[Path], List[Path]]
+        gather_tracked_reverse_sync_files(install_pkg_dir, target_dir_path, ignore_handler, fully_controlled_dirs=(), state_registry=None, pkg=None) -> Tuple[List[Path], List[Path]]
+        gather_single_fcd_reverse_sync_files(fcd, install_pkg_dir, target_dir_path, ignore_handler) -> Tuple[List[Path], List[Path]]
+        gather_fcd_reverse_sync_files(install_pkg_dir, target_dir_path, fully_controlled_dirs, ignore_handler) -> Tuple[List[Path], List[Path]]
+    Layer 2: Single-Package Planning & Execution Pipelines
+        plan_package_reverse_sync(pkg, install_base, workspace_config) -> PackageReverseSyncPlan
+        execute_package_reverse_sync(plan, install_base) -> PackageReverseSyncResult
+        reverse_sync_package(pkg, install_base, workspace_config) -> PackageReverseSyncResult
+    Layer 3: Multi-Package Workspace Orchestration
+        prepare_reverse_sync(workspace_config, package_names=(), missing_ok=False) -> ReverseSyncPlan
+        execute_reverse_sync_plan(workspace_config, plan) -> ReverseSyncResult
+        run_primitive_1_reverse_sync(workspace_config, package_names=(), missing_ok=False) -> ReverseSyncResult
 ===============================================================================
 """
 
 import logging
 from pathlib import Path
-from typing import List, Optional, Sequence, Set, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from ..config.workspace_config import WorkspaceConfig
 from ..config.package_config import PackageConfig

@@ -1,7 +1,50 @@
-"""Git repository remote cloning and workspace bootstrapping engine."""
+"""Git repository remote cloning and workspace bootstrapping engine (`drift clone`).
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Public Clone & Dual-Branch Bootstrap Entry Point:
+        run_primitive_clone(git_url, target_dir=None, branch=None, depth=None,
+                            no_repair=False, streaming=True) [Layer 3]
+            - Resolves target_dir and repo_name (extract_repo_name_from_url [Layer 1] when target_dir is None)
+            - Clones remote/local repository via clone_git_repository [Layer 1]
+              (catches exceptions and returns CloneResult(status="FAILED", ...))
+            - Workspace Structure Detection (is_drift_repository [Layer 1]):
+                * Branch A — Existing Drift Workspace (config/drift_workspace[.envst].toml,
+                  root drift_workspace.toml, or src/ directory found):
+                    - Runs repair_drift_workspace(target_dir) unless no_repair=True
+                    - Populates Drift workspace next steps
+                * Branch B — Legacy Plain Dotfiles Repository:
+                    - Runs 6-step conversion via convert_legacy_dotfiles_repo [Layer 2]
+                    - Populates package review and deployment next steps
+            -> Returns CloneResult(status="SUCCESS", ...)
+
+    2. 6-Step Legacy Dotfiles Conversion Pipeline:
+        convert_legacy_dotfiles_repo(target_dir, pkg_name) [Layer 2]
+            1. Isolates cloned root contents (excluding .git and _drift_tmp_payload) into _drift_tmp_payload/
+            2. Initializes Drift workspace infrastructure via init_drift_workspace(target_dir)
+            3. Moves _drift_tmp_payload/ into <source_directory>/<pkg_name>/
+            4. Generates default drift_package.toml (install_method="symlink", target_directory="~") if absent
+            5. Generates default .drift_ignore (get_default_drift_ignore_content) if absent
+            6. Enables '<pkg_name> = true' under [packages.enable] in config/drift_workspace.toml
+            -> Returns List[str] of recorded migration actions
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Repository Parsing, Detection & Git Clone Helpers
+        extract_repo_name_from_url
+        is_drift_repository
+        clone_git_repository
+    Layer 2: Legacy Dotfiles Conversion Pipeline
+        convert_legacy_dotfiles_repo
+    Layer 3: Public Clone & Bootstrap Entry Point
+        run_primitive_clone
+===============================================================================
+"""
 
 import logging
-import os
 import shutil
 import subprocess
 from pathlib import Path

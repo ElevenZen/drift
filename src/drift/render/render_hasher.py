@@ -4,15 +4,35 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 2: Node Hashing & Merkle Invariants
-    - compute_node_own_hash(node, base_dir) -> Optional[str]
-    - compute_merkle_node_hash(node, base_dir) -> Optional[str]
+Pipeline Architecture:
+    1. Disk & Primitive Hashing
+       - resolve_hash_path_key normalizes a path to a package-relative POSIX
+         key when inside package_render_dir (or absolute POSIX otherwise).
+       - hash_file_disk hashes (path_key, mode_oct, content) and
+         hash_directory_disk hashes (DIR, path_key, mode_oct) with SHA-256;
+         hash_bytes and hash_text hash raw payloads.
+       - format_hash_log shortens hashes and hash collections for readable logs.
 
-Layer 1: Low-Level Disk & Byte Hashes
-    - hash_bytes(data) -> str
-    - hash_text(text) -> str
-    - hash_file_disk(file_path, base_dir) -> Optional[str]
-    - hash_directory_disk(dir_path, base_dir) -> Optional[str]
+    2. Node & Merkle Hash Assembly
+       - compute_node_own_hash dispatches by Node subtype to existing own_hash,
+         hash_directory_disk, hash_file_disk, or hash_text.
+       - compute_merkle_node_hash combines a node's class name, own_hash, and
+         resolved prerequisite merkle_hashes into NodeHashes (returning None if
+         own_hash or any dependency hash is unresolved).
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Log Formatting, Path Key Normalization & Low-Level Disk/Byte Hashes
+        format_hash_log(hash_val, length) -> str
+        resolve_hash_path_key(path, package_render_dir) -> str
+        hash_bytes(data) -> str
+        hash_text(text) -> str
+        hash_file_disk(file_path, package_render_dir) -> Optional[str]
+        hash_directory_disk(dir_path, package_render_dir) -> Optional[str]
+
+    Layer 2: Node Hashing & Merkle Invariants
+        compute_node_own_hash(node, package_render_dir) -> Optional[str]
+        compute_merkle_node_hash(node, package_render_dir) -> Optional[str]
 ===============================================================================
 """
 
@@ -29,7 +49,6 @@ from ..utils.path_utils import to_relative_posix
 from .render_dag import (
     Node,
     FileNode,
-    IndependentFileNode,
     DirectoryNode,
     PackagePayloadNode,
     PackageHooksNode,

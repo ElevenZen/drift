@@ -3,15 +3,80 @@
 Provides unified filesystem action planning, ancestor directory conflict resolution,
 backup routing, and declarative action generation across package installation,
 uninstallation, backup restoration, and symlink detachment.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    1. Full Folder Delivery Planning (plan_folder_delivery)
+       - Safety Guard:
+           assert_target_dir_outside_drift_root (skipped in reverse_mode)
+       - Stage 1 — Intermediate Ancestor Directories:
+           inspect_ancestor_directories -> _expand_path_ancestors,
+           _check_has_backed_up_ancestor, _inspect_single_ancestor -> _inspect_directory_node
+           (plans ENSURE_DIR, permission sync, .drift_keep pruning in reverse_mode,
+           and collision backups/deletions from shallowest to deepest).
+       - Stage 2 — Leaf Entries:
+           _inspect_leaf -> _inspect_directory_leaf (empty-dir .drift_keep tracking in reverse_mode)
+           or _resolve_leaf_symlink -> _inspect_resolved_leaf_file
+           -> _inspect_symlink_leaf | _inspect_physical_file_leaf
+           (plans CREATE_SYMLINK, CREATE_COPY, UPDATE_COPY, UPDATE_PERMISSION,
+           SKIP_IDENTICAL, or backup/delete + creation).
+       - Stage 3 — Orphan Reconciliation (additions before deletions):
+           _inspect_orphans -> _plan_orphan_prune -> _plan_backup_or_delete
+           (reserves DELETE_TREE strictly for reverse_mode).
+
+    2. Specialized Planning Entry Points
+       - plan_backup_restoration: validates target outside drift_root, enumerates
+         backup files, and delegates to plan_folder_delivery with InstallMethod.COPY.
+       - plan_symlink_conversions: detaches host symlinks into physical copies
+         (DELETE_ITEM + CREATE_COPY).
+       - plan_file_removals: emits reverse-sorted DELETE_ITEM actions for existing host paths.
+       - plan_actions_from_folder_diff: compiles a FolderDiff into deterministic
+         DELETE_ITEM -> ENSURE_DIR/CREATE_COPY -> UPDATE_PERMISSION/UPDATE_COPY -> SKIP_IDENTICAL.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Delivery Context, Safety Guards & Action Primitives
+        DeliveryInspectionContext
+        assert_target_dir_outside_drift_root(target_dir, drift_root) -> None
+        is_symlink_pointing_into(symlink_path, base_dir) -> bool
+        _expand_path_ancestors(rel, context) -> Set[Path]
+        _check_has_backed_up_ancestor(target, backed_up_targets) -> bool
+        _check_symlink_points_to_source(system_target, source_file) -> bool
+        _plan_backup_or_delete(context, target, rel_path, reason, is_orphan, is_tree) -> FileAction
+        _plan_file_creation(context, source_file, system_target, reason) -> NormalFileAction
+
+    Layer 2: Ancestor, Leaf & Orphan Inspection
+        _inspect_directory_node(context, target_dir, source_dir, rel_path, has_backed_up_ancestor, prune_keep_file) -> List[FileAction]
+        _inspect_single_ancestor(context, ancestor_target, rel_path, has_backed_up_ancestor) -> List[FileAction]
+        inspect_ancestor_directories(context, deployable_files, handled_targets, actions) -> Set[Path]
+        _inspect_symlink_leaf(context, rel_file, system_target, source_file, source_mask) -> List[FileAction]
+        _inspect_physical_file_leaf(context, rel_file, system_target, source_file, source_mask) -> List[FileAction]
+        _inspect_resolved_leaf_file(context, rel_file, source_file, system_target, handled_targets, actions, backed_up_ancestor_targets) -> None
+        _resolve_leaf_symlink(context, source_file, system_target, rel_file, actions) -> Optional[Path]
+        _inspect_directory_leaf(context, source_dir, system_target, rel_path, backed_up_ancestor_targets) -> List[FileAction]
+        _inspect_leaf(context, rel_file, handled_targets, actions, backed_up_ancestor_targets) -> None
+        _plan_orphan_prune(context, orphan_rel, reason) -> List[FileAction]
+        _inspect_orphans(context, deployable_files, deployed_files) -> List[FileAction]
+
+    Layer 3: High-Level Delivery & Transformation Planners
+        plan_folder_delivery(context, deployable_files, deployed_files) -> List[FileAction]
+        plan_backup_restoration(backup_overwritten_dir, target_dir, drift_root) -> List[FileAction]
+        plan_symlink_conversions(deployed_files, target_dir, install_pkg_dir) -> List[FileAction]
+        plan_file_removals(deployed_files, target_dir) -> List[FileAction]
+        plan_actions_from_folder_diff(diff, source_dir, target_dir) -> List[FileAction]
+===============================================================================
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import List, Optional, Sequence, Set, Tuple
 
 from .constants import BackupSubfolder, InstallMethod, DRIFT_KEEP_FILE_NAME
 from .exceptions import InstallCollisionError
@@ -20,13 +85,7 @@ from .file_action import (
     NormalFileAction,
     BackupFileAction,
     FileActionType,
-    FileActionExecutionContext,
-    BACKUP_ACTION_TYPES,
     BACKUP_OR_DELETE_ACTION_TYPES,
-    CREATE_ACTION_TYPES,
-    DELETE_ACTION_TYPES,
-    format_action_line,
-    format_action_summary,
 )
 from .folder_diff import FolderDiff
 from ..utils.file_inspect import contents_differ, permissions_differ, tree_files, is_concrete_dir
@@ -107,9 +166,6 @@ class DeliveryInspectionContext:
     def translate_path(self, rel_path: Path) -> Tuple[Path, Path]:
         """Translates a relative file path to (source_file, system_target) respecting reverse_mode."""
         return self.translate_source_path(rel_path), self.translate_target_path(rel_path)
-
-
-
 
 
 # =============================================================================

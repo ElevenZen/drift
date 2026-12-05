@@ -4,23 +4,65 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 2: Top-Level Workspace Model Container
-    WorkspaceConfig (Dataclass)
-        - validate(): Shallow structural validation of workspace fields & sandbox masks
-        - from_dict(): Factory constructor from parsed TOML table
-        - from_workspace_dir(): Factory loader delegating to workspace_loader
-        - with_render_sandbox() / with_install_sandbox(): Ephemeral sandbox rebinding helpers
-        - fetch_secrets(): Fetches and decrypts workspace secrets via SecretsConfig
-        - Discovery & Filter: get_package_names_from_source_dir(), filter_*_packages_by_target()
-        - Properties: source_path, render_path, install_path, backup_path, default_target_path
+Pipeline Architecture:
+    1. Section Parsing & Normalization (SettingsConfig & WorkspaceSectionConfig)
+       ├─ SettingsConfig.from_dict / create -> validate: parses `[settings]`
+       │    (`hook_inject_non_interactive_envs`, `ensure_hooks_executable_in_src`,
+       │    `enable_symlink_on_windows`, `hook_output_encoding`, `git_user_name`,
+       │    `git_user_email`, `rollback`) using `_normalize_hook_output_encoding`,
+       │    `_normalize_settings_rollback`, and `_parse_optional_settings_str`.
+       └─ WorkspaceSectionConfig.from_dict / create -> validate: parses `[workspace]`
+            (`source_directory`, `render_directory`, `install_directory`,
+            `backup_directory`, `default_target_directory`, `default_install_method`,
+            `hook_file`), enforcing strictly relative tier directories in TOML while
+            allowing absolute sandbox overrides at runtime.
 
-Layer 1: Workspace Specifications & Settings Models
-    WorkspaceSectionConfig (Dataclass)
-        - [workspace] section options (source_dir, render_dir, default_install_method, etc.)
-        - from_dict(): Factory constructor & path validation
-    SettingsConfig (Dataclass)
-        - [settings] section options (hook_inject_non_interactive_envs, rollback, etc.)
-        - from_dict(): Factory constructor
+    2. Workspace Assembly & Sandboxing (WorkspaceConfig)
+       ├─ from_dict / from_workspace_dir: composes `[workspace]`, `[packages.enable]`,
+       │    `[render.*]`, `[secrets]`, `[env]`, and `[settings]`, validated via
+       │    `validate()` on construction.
+       └─ with_render_sandbox / with_install_sandbox: redirects tier paths to ephemeral
+            sandboxes while preserving canonical `render_path_mask` / `install_path_mask`
+            for `get_drift_package_facts()` and hook/symlink resolution.
+
+    3. Package Discovery, Enablement & Fact Projection (WorkspaceConfig)
+       ├─ get_package_names_from_dir / get_package_names_with_config_file_from_dir /
+       │    get_package_names_from_source_dir + is_package_enabled ->
+       │    filter_{source,render,install,custom_dir,given}_packages_by_target.
+       └─ get_default_install_method() (Windows symlink demotion / privilege guard),
+            fetch_secrets(), and `get_drift_package_facts()`.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Settings Normalization Helpers
+        _normalize_hook_output_encoding, _normalize_settings_rollback,
+        _parse_optional_settings_str
+
+    Layer 2: Workspace Section & Settings Models
+        SettingsConfig
+            - Fields: hook_inject_non_interactive_envs, ensure_hooks_executable_in_src,
+              enable_symlink_on_windows, hook_output_encoding, git_user_name,
+              git_user_email, rollback
+            - create(), validate(), from_dict()
+        WorkspaceSectionConfig
+            - Fields: source_directory, render_directory, install_directory,
+              backup_directory, default_target_directory, default_install_method,
+              hook_file
+            - create(), validate(), from_dict()
+
+    Layer 3: Top-Level Workspace Model Container
+        WorkspaceConfig
+            - validate(), from_dict(), from_workspace_dir(), fetch_secrets()
+            - Properties: source_path, render_path, install_path, backup_path,
+              default_target_path, git_user_name, git_user_email
+            - Method & sandbox helpers: get_default_install_method(),
+              with_render_sandbox(), with_install_sandbox(), get_drift_package_facts()
+            - Discovery & filtering: get_package_names_from_dir(),
+              check_dir_has_package_config(), get_package_names_with_config_file_from_dir(),
+              get_package_names_from_source_dir(), is_package_enabled(),
+              filter_source_packages_by_target(), filter_render_packages_by_target(),
+              filter_install_packages_by_target(), filter_custom_dir_packages_by_target(),
+              filter_given_packages_by_target()
 ===============================================================================
 """
 
@@ -28,7 +70,6 @@ from __future__ import annotations
 
 import codecs
 import locale
-import os
 import sys
 import logging
 from dataclasses import dataclass, field, replace
@@ -48,10 +89,8 @@ from typing import (
 
 from ..core.constants import (
     CONFIG_DIR_NAME,
-    DRIFT_INTERNAL_DIR_NAME,
     FORBIDDEN_PACKAGE_NAMES,
     InstallMethod,
-    PACKAGE_CONFIG_FILE_NAME,
     RollbackPolicy,
 )
 from ..core.exceptions import ConfigError

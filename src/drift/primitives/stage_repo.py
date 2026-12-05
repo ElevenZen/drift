@@ -6,13 +6,15 @@ Architecture & Call Chain Overview
 
 Pipeline Architecture:
     1. Pre-flight Preparation & Assertion (Read-Only):
-        prepare_stage_packages(workspace_config, target_pkgs, options) [Layer 4]
+        prepare_stage_packages(workspace_config, target_pkgs=(), options=None) [Layer 4]
             - Package Discovery & Selection (filter_render_packages_by_target)
             - Metadata Resolution (PackageConfig.from_render_dir)
-            - Filtering (enable_install predicate)
+            - Filtering (meta.package.enable_install and meta.requirements.check_requirements()[0])
             - Pre-flight Readiness (assert_packages_stage_ready [Layer 1])
-                * assert_packages_hooks_exist [from package_assertions]
-                * state_registry.get_midway_packages
+                * If not no_hooks: assert_packages_hooks_exist(pkg_metadata, will_install_payload=True) [from package_assertions]
+                * If full_universe_deps is not None: assert_no_cyclic_package_dependencies(full_universe_deps) [from package_assertions]
+                * If force: return (bypasses midway transaction and cleanliness checks below)
+                * assert_packages_not_in_midway_state [from package_assertions]
                 * assert_install_pkg_dirs_clean [from package_assertions]
             - Staging Ordering (resolve_target_package_order)
             - Declarative Plan Compilation (plan_package_stage for each package in action_order)
@@ -39,7 +41,7 @@ Pipeline Architecture:
             -> Returns StageResult
 
     5. Public Composite Primitive Entry Point:
-        run_primitive_4_stage_render_to_install(workspace_config, target_pkgs, options) [Layer 5]
+        run_primitive_4_stage_render_to_install(workspace_config, target_pkgs=(), options=None) [Layer 5]
             = prepare_stage_packages >> execute_stage_packages
 
 -------------------------------------------------------------------------------
@@ -50,7 +52,7 @@ Layers (ordered bottom-up by dependency):
         plan_package_stage
     Layer 3: Single Package Physical Staging
         execute_package_stage
-    Layer 4: Staging Transaction & Sub-stages
+    Layer 4: Staging Transaction & State Management
         stage_modified_packages
         prepare_stage_packages
         execute_stage_packages
@@ -78,13 +80,11 @@ from ..utils.func_utils import partition
 from ..utils.process_utils import assert_can_escalate
 from ..core.folder_diff import compare_folders
 from ..core.state_registry import load_state_registry, StateRegistry
-from ..core.exceptions import MidwayTransactionError
 from .package_assertions import (
     assert_packages_hooks_exist,
     assert_install_pkg_dirs_clean,
     assert_packages_not_in_midway_state,
     assert_no_cyclic_package_dependencies,
-    resolve_package_install_order,
     resolve_target_package_order,
 )
 
@@ -136,7 +136,6 @@ def assert_packages_stage_ready(
 
     # 4. Collect all unclean package directories before raising
     assert_install_pkg_dirs_clean(install_base, pkg_metadata.keys())
-
 
 
 # =====================================================================

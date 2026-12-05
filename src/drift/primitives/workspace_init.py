@@ -2,11 +2,9 @@
 
 import json
 import logging
-import sys
 from pathlib import Path
 
 from ..core.constants import (
-    CONFIG_DIR_NAME,
     SECRETS_ENV_FILE_NAME,
     WORKSPACE_CONFIG_FILE_NAME,
     WORKSPACE_CONFIG_LOCAL_FILE_NAME,

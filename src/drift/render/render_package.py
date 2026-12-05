@@ -1,25 +1,59 @@
-"""Phase 3 Package Payload rendering and Merkle DAG digestion.
+"""Phase 3 Package Payload rendering and full single-package render orchestration.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 2: Single-Package Pipeline Orchestration
-    - render_package(workspace_config, package_dir, options) -> PackageRenderResult
-        Orchestrates Phase 1 (Config) -> Phase 2 (Hooks) -> Requirements & prepare_source ->
-        conditional Phase 1+2 refresh -> .drift_ignore + Phase 3 (Payload) -> Lockfile WRITE_CACHE.
-    - _compile_config_and_hooks(workspace_config, package_dir, opts, scoped_opts) -> Tuple[PackageConfig, DigestionResult, DigestionResult]
-    - _evaluate_requirements_and_prepare_source(pkg_config, workspace_config, opts, hook_flags) -> Tuple[Optional[PackageRenderResult], bool]
-    - handle_driftignore_file(package_dir, render_pkg_dir, dry_run, no_cache, silent, drift_root) -> List[FileAction]
-        Synchronizes root .drift_ignore into .drift/ control plane and records FileAction.
-    - merge_render_actions(*action_groups) -> List[FileAction]
-        Folds sequential render phase action sequences by dst_path while preserving order.
+Pipeline Architecture:
+    1. Pass 1 — Initial Config & Hooks Compilation (_compile_config_and_hooks)
+       - Snapshots render directory existence and initial render_lock.json text
+         (_read_optional_lockfile_text).
+       - Compiles Phase 1 (PackageConfig.compile_from_source_dir) and Phase 2
+         (render_hooks) so requirements, probe, and prepare_source can execute.
 
-Layer 1: DAG Construction & Candidate Filtering
-    - _is_renderable_payload_item(item, src_dir_to_render, pkg_config) -> bool
-    - build_phase3_payload_dag(pkg_config, render_cache) -> PackagePayloadNode
-        Discovers payload candidates (skipping DEFAULT_JUNK_IGNORE_PATTERNS junk such as __pycache__),
-        excludes control plane files, and expands AST Merkle DAG.
+    2. Requirements Evaluation & prepare_source (_evaluate_requirements_and_prepare_source)
+       - Evaluates [package.requirements] and probe hook; on SKIPPED during a
+         cold non-dry-run render (render/<pkg>/ did not exist beforehand), cleans
+         up the newly created render/<pkg>/ via remove_tree and invalidates
+         workspace_config.render_cache prefix before returning SKIPPED.
+       - Triggers prepare_source via _trigger_prepare_source_with_notice; if
+         prepare_source succeeds (source_may_change=True), invalidates the
+         package render_cache prefix, re-runs _compile_config_and_hooks (Pass 2),
+         and folds Pass 1 + Pass 2 actions with merge_render_actions.
+
+    3. Phase 3 Payload Digestion & post_render Hook (_execute_phase3_payload)
+       - Synchronizes .drift_ignore into .drift/ via handle_driftignore_file
+         and validates against nested ignore files (DriftIgnore.load_from_dir).
+       - Builds Phase 3 DAG (build_phase3_payload_dag -> _is_renderable_payload_item
+         -> build_package_dag), digests into RenderBucket.PAYLOAD via
+         digest_render_dag inside pkg_config.package_envs(), and triggers
+         post_render lifecycle hook (pkg_config.hooks.trigger_post_render).
+
+    4. Lockfile Action Diffing & Result Assembly (render_package)
+       - Compares assembled RenderLockfile.to_json_text() against initial text
+         (accounting for unmaterialized dry-run nodes) to emit SKIP_IDENTICAL
+         vs WRITE_CACHE, folds all phase actions via merge_render_actions, and
+         returns PackageRenderResult with status UP_TO_DATE or SUCCESS.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: DAG Construction & Candidate Filtering
+        _is_renderable_payload_item(item, src_dir_to_render, pkg_config) -> bool
+        build_phase3_payload_dag(pkg_config, render_cache) -> PackagePayloadNode
+
+    Layer 2: Control-Plane Helpers & Sub-Stage Execution
+        _log_render_control_action(action, drift_root, silent) -> None
+        _merge_render_action_pair(prev, curr) -> FileAction
+        merge_render_actions(*action_groups) -> List[FileAction]
+        handle_driftignore_file(package_dir, render_pkg_dir, dry_run, no_cache, silent, drift_root) -> List[FileAction]
+        _trigger_prepare_source_with_notice(pkg_config, render_cache, resolved_hook_flags) -> HookResult
+        _execute_phase3_payload(pkg_config, render_cache, opts, resolved_hook_flags) -> Tuple[DigestionResult, List[FileAction], List[str], List[str]]
+        _read_optional_lockfile_text(lock_path) -> Optional[str]
+        _compile_config_and_hooks(workspace_config, package_dir, opts, scoped_opts) -> Tuple[PackageConfig, DigestionResult, DigestionResult]
+        _evaluate_requirements_and_prepare_source(pkg_config, workspace_config, opts, hook_flags) -> Tuple[Optional[PackageRenderResult], bool]
+
+    Layer 3: Single-Package Pipeline Entry Point
+        render_package(workspace_config, package_dir, options) -> PackageRenderResult
 ===============================================================================
 """
 

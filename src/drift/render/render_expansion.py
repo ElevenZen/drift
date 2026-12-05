@@ -4,22 +4,47 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 2: AST Expansion & Collision Detection
-    - build_package_dag(root_cls, items, pkg_ctx, render_cache, path_translation) -> _RootNodeT
-        Constructs and expands a package-scoped AST Merkle DAG (Phase 2 Hooks or Phase 3 Payload).
-    - expand_node_dependencies(root, ctx) -> None
-        Expands all UnknownPathNode dependencies of a root node into concrete AST nodes.
-    - create_node_for_file(file_path, ctx) -> Node
-        Constructs concrete Node based on cache, engine matching, and path translation.
-    - assert_no_render_collisions(dst_path, src_path, collision_map, pkg_name)
-        Validates collision-free 1:1 or N:1 mappings to destination paths.
+Pipeline Architecture:
+    1. Package DAG Construction (build_package_dag)
+       - Wraps discovered items as UnknownPathNode children of root_cls,
+         constructs env_node from pkg_ctx.env_resolve.impact.restricted_env(),
+         initializes ExpansionContext (including executable_src_paths and
+         executable_dst_paths), and calls expand_node_dependencies.
 
-Layer 1: Path Translation & Root Discovery
-    - translate_path(path, translation_map) -> Path
-        Prefix-based translation of source paths to render destination paths.
-    - to_node_key(path) -> str
-        Canonical string key representation for node deduplication.
-    - ExpansionContext: State container holding engine registry, translation rules, and node cache.
+    2. Recursive Dependency & Engine Input Expansion
+       - expand_node_dependencies replaces UnknownPathNode entries via
+         expand_unknown_path (memoized by translation-aware path_node_key and
+         guarded against cycles via visiting_paths -> CyclicDependencyError).
+       - Directories route to create_node_for_dir (translate_path -> cache hit
+         CachedNode -> assert_no_render_collisions -> DirectoryNode).
+       - Files route to create_node_for_file: matches filename suffix against
+         ctx.render_engines, translates destination via translate_path, returns
+         IndependentFileNode if untranslated & non-template, rejects N:1
+         output collisions via assert_no_render_collisions (RenderCollisionError)
+         before checking process cache (bypassing cache if configured hooks
+         lack +x via check_missing_executable_mode), rejects template targets
+         matching .drift_ignore via assert_not_driftignore_template_target
+         (ConfigError), recursively expands engine.input_file via
+         derive_engine_input_context + expand_unknown_path (with visiting_engines
+         cycle detection), and returns EngineOutputFileNode or StaticFileNode.
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Path Translation, Memoization Context & Invariant Guards
+        to_node_key(path) -> str
+        ExpansionContext (node_refs, collision_map, engine input translation, cycle sets)
+        translate_path(path, translation_map) -> Path
+        assert_no_render_collisions(dst_path, src_path, collision_map, package_name) -> None
+        assert_not_driftignore_template_target(dst_path, file_path, package_name, package_render_dir) -> None
+
+    Layer 2: Recursive AST Node Factory & Expansion
+        create_node_for_file(file_path, ctx) -> Node
+        create_node_for_dir(dir_path, ctx) -> Node
+        expand_unknown_path(path, ctx) -> Node
+        expand_node_dependencies(root, ctx) -> None
+
+    Layer 3: Package DAG Builder Entry Point
+        build_package_dag(root_cls, items, pkg_ctx, render_cache, path_translation, executable_src_paths, executable_dst_paths) -> _RootNodeT
 ===============================================================================
 """
 
@@ -46,7 +71,7 @@ from ..core.constants import (
 )
 from ..core.exceptions import RenderCollisionError, ConfigError, CyclicDependencyError
 from ..utils.func_utils import branch, when_none, when_not_none
-from ..utils.path_utils import is_relative_to, encode_dot_prefix, to_relative_posix
+from ..utils.path_utils import encode_dot_prefix, to_relative_posix
 from .render_cache import RenderCache
 from .render_dag import (
     Node,

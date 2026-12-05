@@ -1,13 +1,4 @@
-"""Reusable behavioral mixins for Drift domain models.
-
-===============================================================================
-Architecture & Call Chain Overview
-===============================================================================
-
-Layer 0: Core Behavioral Constraints
-    - AlwaysTruthy: Mixin guaranteeing instances always evaluate to True in boolean contexts.
-===============================================================================
-"""
+"""Reusable behavioral mixins for Drift domain models."""
 
 
 class AlwaysTruthy:

@@ -37,69 +37,95 @@ Explicit Specification Boundaries & Unsupported Features:
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 3: Public Ingestion & Serialization Boundaries
-    parse_toml(content) -> dict
-        - Dispatches to stdlib `tomllib.loads` on Python >= 3.11
-        - Delegates to `_parse_toml_fallback` on Python < 3.11
-    format_toml_parse_error(err, source_path=None, *, is_rendered_template=False) -> str
-        - Formats actionable TOML syntax diagnostics (adding Windows backslash-escape hints)
-    dump_toml(data) -> str
-        - Serializes top-level key-values followed by table sections
-    merge_toml(dict_a, dict_b) -> dict
-        - Deep recursive dictionary merge for layered configuration tables
+Pipeline Architecture:
+    Parsing:
+        parse_toml(content)
+          - Python >= 3.11 -> tomllib.loads(content)
+          - Python < 3.11  -> _parse_toml_fallback(content)
+                                -> _strip_line_comment(raw_line, _ParserState)
+                                -> _apply_logical_line(logical_line, root, cursor)
+                                     * [[...]] / [...] -> _split_dotted_table_keys()
+                                                          -> _navigate_toml_table(data, keys, is_array_entry)
+                                     * key = val       -> _find_unquoted() + _unquote_simple_key()
+                                                          -> parse_toml_value()
+        format_toml_parse_error(err, source_path, is_rendered_template)
+          -> actionable syntax diagnostic with Windows backslash-escape hint
 
-Layer 2: Decomposed Fallback Parsing & Serialization Pipelines
-    Fallback Document Parser:
-        _parse_toml_fallback(content) -> dict
-            - Iterates raw lines, stripping comments via `_strip_line_comment`
-            - Accumulates multi-line expressions until state is clean
-            - Dispatches complete logical lines via `_apply_logical_line`
-        _strip_line_comment(raw_line, state) -> str
-            - Strips `#` comments outside strings while updating bracket/quote depth
-        _apply_logical_line(logical_line, root, cursor) -> Optional[dict]
-            - Dispatches section headers (`[[...]]`, `[...]`) and assignments (`key = val`)
-        _navigate_toml_table(root, keys, is_array_entry) -> dict
-            - Traverses or instantiates nested tables / array of tables along dotted paths
+    Merging & Serialization:
+        merge_toml(dict_a, dict_b) -> recursive dict merge without mutating inputs
+        dump_toml(data)
+          -> partitions scalars vs sections via _is_section_value() (_is_array_of_tables)
+          -> emits top-level scalars via _format_toml_kv_pair() (_format_toml_key_segment, _format_toml_value)
+          -> emits tables & arrays-of-tables recursively via _dump_section_entry() <-> _dump_table()
 
-    Value Tokenizer & Scalar Parser:
-        parse_toml_value(val_str) -> Any
-            - Dispatches arrays `[...]`, inline tables `{...}`, multiline strings,
-              single-line strings, and scalars
-        split_array_elements(array_str) -> List[str]
-            - Splits comma-separated elements respecting quotes, brackets, and braces
-        _parse_multiline_basic_string(val_str) -> str
-            - Parses \"\"\"...\"\"\" with newline trimming and line-continuation backslashes
-        _parse_multiline_literal_string(val_str) -> str
-            - Parses '''...''' with newline trimming and literal content
-        _parse_inline_table(val_str) -> dict
-            - Parses `{ key = "val", ... }` into a Python dictionary
-        _unescape_string(inner) -> str
-            - Decodes standard double-quoted string escape sequences (`\\n`, `\\t`, etc.)
-        _parse_scalar_value(val_str) -> Any
-            - Coerces booleans, integers, floats, and unquoted fallback strings
+Layers (ordered bottom-up by dependency):
+    Layer 1: Lexical State & Delimiter Tracking Primitives
+        - _ParserState (Dataclass; also reused by `toml_edit.py`):
+            * Tracks quote states (`in_double_quote`, `in_single_quote`,
+              `in_triple_double`, `in_triple_single`) and nesting depths
+              (`open_brackets`, `open_braces`)
+            * Properties: `is_clean`, `in_multiline`, `in_string`, `in_brackets`
+            * Methods: `consume_quotes(text, i)`, `track_bracket(char, context_str)`
 
-    Document Serializer Helpers:
-        _dump_table(table_name, table_dict, is_array_entry) -> List[str]
-            - Recursively formats section tables (`[name]`), arbitrary-depth nested
-              subtables (`[name.sub.leaf]`), and arrays of tables (`[[name.items]]`)
-        _format_toml_key_segment(key) -> str
-            - Formats bare `[A-Za-z0-9_-]+` keys verbatim and quotes special keys
-        _format_toml_value(val) -> Optional[str]
-            - Formats scalar types, strings, lists, and inline dicts into valid TOML syntax
-        _escape_toml_string(val) -> str
-            - Escapes special characters, control codes, and line breaks for string literals
+    Layer 2: Decomposed Value Parsing, Fallback Ingestion & Serialization Pipelines
+        - Cross-Module Lexical & Key Helpers (shared with `toml_edit.py`):
+            * _find_unquoted(raw, targets, start) -> int:
+              Finds first char in targets outside quoted strings, or -1
+            * _unescape_string(inner) -> str:
+              Decodes standard double-quoted TOML string escapes
+            * _unquote_simple_key(key) -> str:
+              Strips outer basic/literal quotes from a key (decoding basic escapes)
+            * _split_dotted_table_keys(raw) -> List[str]:
+              Splits dotted table header names on unquoted dots and unquotes each segment
+        - Value Tokenizer & Scalar Parser:
+            * split_array_elements(array_str) -> List[str]:
+              Splits comma-separated elements respecting quotes, brackets, and braces
+            * _parse_inline_table(val_str) -> dict:
+              Parses `{ key = "val", ... }` into a Python dict
+            * _parse_multiline_basic_string(val_str) -> str:
+              Parses `\"\"\"...\"\"\"` with newline trimming, line continuations, and escapes
+            * _parse_multiline_literal_string(val_str) -> str:
+              Parses `'''...'''` with newline trimming and verbatim content
+            * _parse_scalar_value(val_str) -> Any:
+              Coerces booleans, integers, floats, and unquoted fallback strings
+            * parse_toml_value(val_str) -> Any:
+              Dispatches arrays, inline tables, multiline/single-line strings, and scalars
+        - Fallback Document Parser:
+            * _navigate_toml_table(data, keys, is_array_entry) -> dict:
+              Traverses or instantiates nested tables / arrays of tables along dotted keys
+            * _strip_line_comment(raw_line, state) -> str:
+              Strips `#` comments outside strings while updating `_ParserState` (reused by `toml_edit.py`)
+            * _apply_logical_line(logical_line, root, cursor) -> Optional[dict]:
+              Dispatches `[[...]]`, `[...]`, and `key = val` logical lines
+            * _parse_toml_fallback(content) -> dict:
+              Line-accumulating fallback parser for Python < 3.11
+        - Document Serializer Helpers:
+            * _escape_toml_string(val) -> str:
+              Escapes backslashes, quotes, and control chars (reused by `toml_edit.py`)
+            * _format_toml_key_segment(key) -> str:
+              Emits bare `[A-Za-z0-9_-]+` segments verbatim and quotes special keys
+            * _is_array_of_tables(val) -> bool:
+              True when val is a non-empty list/tuple of dicts
+            * _is_section_value(val) -> bool:
+              True when val should serialize as `[table]` or `[[array_of_tables]]`
+            * _format_toml_kv_pair(key, val) -> Optional[str]:
+              Formats `key = val` (returning None when val is None)
+            * _format_toml_value(val) -> Optional[str]:
+              Formats scalars, inline dicts, lists/tuples, and strings
+            * _dump_section_entry(parent_prefix, key, val) -> List[str]:
+              Emits a nested table or array-of-tables block under parent_prefix
+            * _dump_table(table_name, table_dict, is_array_entry) -> List[str]:
+              Recursively formats section tables and nested subtables
 
-Layer 1: Lexical State & Delimiter Tracking Primitives
-    _ParserState (Dataclass)
-        - In-memory tracker for quote states (`in_double_quote`, `in_single_quote`,
-          `in_triple_double`, `in_triple_single`) and nesting depths (`open_brackets`, `open_braces`)
-        - `is_clean`: Invariant check for zero open delimiters
-        - `in_multiline`: Checks if currently inside a triple-quoted multiline string
-        - `in_string`: Checks if currently inside any quoted string literal
-        - `in_brackets`: Checks if currently inside brackets or braces
-        - `consume_quotes(text, i)`: Single/multiline quote transition trigger
-        - `track_bracket(char, context_str)`: Nesting increment/decrement with
-          immediate error validation on unmatched closing delimiters
+    Layer 3: Public Ingestion, Diagnostics, Merge & Serialization Boundaries
+        - format_toml_parse_error(err, source_path=None, *, is_rendered_template=False) -> str:
+          Formats actionable TOML syntax diagnostics with Windows backslash-escape hints
+        - parse_toml(content) -> dict:
+          Dispatches to stdlib `tomllib.loads` on Python >= 3.11 or `_parse_toml_fallback`
+        - merge_toml(dict_a, dict_b) -> dict:
+          Deep recursive dictionary merge for layered configuration tables
+        - dump_toml(data) -> str:
+          Serializes top-level scalars followed by nested tables and arrays of tables
 ===============================================================================
 """
 

@@ -2,10 +2,11 @@
 
 Edits raw TOML text without a parse-and-dump round trip, so user comments, blank lines,
 key order, `${VAR}` template expressions, quoting style, and line endings survive
-byte-for-byte outside of the edited lines. Lexical scanning reuses the tokenizer state of
-`toml_utils` (`_ParserState`, `_strip_line_comment`) so that commented-out headers,
-header-like text inside multiline strings, and multiline arrays are never mistaken for
-section headers.
+byte-for-byte outside of the edited lines. Lexical scanning and value checks reuse
+helpers from `toml_utils` (`_ParserState`, `_strip_line_comment`, `_find_unquoted`,
+`_unquote_simple_key`, `_escape_toml_string`, `parse_toml_value`) so that commented-out
+headers, header-like text inside multiline strings, and multiline arrays are never
+mistaken for section headers.
 
 This module is pure (text in, text out) and raises `ValueError` on unsupported shapes;
 callers in higher layers translate failures into domain errors.
@@ -14,28 +15,56 @@ callers in higher layers translate failures into domain errors.
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 3: Public Editing Entry Point
-    set_toml_table_bools(text, table_keys, updates, create_table_if_missing) -> TomlBoolEditResult
-        - Applies each boolean update sequentially via _apply_single_bool_update
-        - Appends a new table block at EOF when the table is absent (opt-in)
+Pipeline Architecture:
+    set_toml_table_bools(text, table_keys, updates, create_table_if_missing)
+      -> for each (key, bool) update:
+           _apply_single_bool_update(text, table_keys, key, value, create_table_if_missing)
+             -> scan_toml_logical_lines(text)
+                  -> _split_physical_lines() + toml_utils._strip_line_comment()
+                  -> _classify_logical_line() -> split_toml_dotted_key()
+             -> find_toml_table_span(logical_lines, table_keys) -> Optional[TomlTableSpan]
+             -> Absent table:  _append_table_block() (when create_table_if_missing)
+             -> Existing key:  _rewrite_value_in_line() + toml_utils.parse_toml_value()
+                               (UNCHANGED if already equal, else UPDATED)
+             -> Missing key:   insert after span.insert_after using _section_indent()
+                               and format_toml_key() (INSERTED)
+      -> TomlBoolEditResult(text, actions)
 
-Layer 2: Structural Discovery & Single-Key Edits
-    scan_toml_logical_lines(text) -> List[TomlLogicalLine]
-        - Groups physical lines into logical lines (headers, assignments, other)
-    find_toml_table_span(logical_lines, table_keys) -> Optional[TomlTableSpan]
-        - Locates a `[table]` header and the assignments that belong to it
-    _apply_single_bool_update(text, table_keys, key, value, create_table_if_missing)
-        - Rewrites the value token of an existing key, or inserts a new key line
+Layers (ordered bottom-up by dependency):
+    Layer 1: Models & Lexical / Line-Splitting Helpers (reuses toml_utils primitives)
+        - Models & Enums:
+            * TomlEditAction (UPDATED, INSERTED, UNCHANGED)
+            * TomlLineKind (HEADER, ARRAY_HEADER, ASSIGNMENT, OTHER)
+            * TomlLogicalLine(start, end, kind, table_keys, key_path) -- is_multiline
+            * TomlTableSpan(header, assignments) -- insert_after, find_assignment(),
+              find_dotted_conflict()
+            * TomlBoolEditResult(text, actions) -- changed
+        - Helpers:
+            * _split_line_ending(raw) -> Tuple[str, str]
+            * _split_physical_lines(text) -> List[Tuple[str, str]]
+              (preserves CRLF/LF and missing final EOL)
+            * _detect_line_ending(text) -> str
+            * _unquote_key_segment(segment) -> str
+            * split_toml_dotted_key(raw) -> List[str]
+              (splits on unquoted dots via toml_utils._find_unquoted and unquotes segments)
+            * format_toml_key(key) -> str
+              (emits bare key when matching _BARE_KEY_RE, else basic quoted key)
+            * _classify_logical_line(logical, start, end) -> TomlLogicalLine
 
-Layer 1: Lexical Helpers
-    split_toml_dotted_key(raw) -> List[str]
-        - Splits dotted keys / header names on unquoted dots and unquotes segments
-    format_toml_key(key) -> str
-        - Emits bare keys when possible, otherwise basic quoted keys
-    _find_unquoted(raw, targets, start) -> int
-        - Finds the first target character outside quoted strings
-    _split_physical_lines(text) -> List[Tuple[str, str]]
-        - Splits text into (body, line_ending) pairs preserving CRLF / missing final EOL
+    Layer 2: Structural Discovery & Single-Key Edits
+        - scan_toml_logical_lines(text) -> List[TomlLogicalLine]
+        - find_toml_table_span(logical_lines, table_keys) -> Optional[TomlTableSpan]
+        - _format_bool(value) -> str
+        - _rewrite_value_in_line(body, new_value) -> Tuple[str, str]
+        - _leading_whitespace(body) -> str
+        - _section_indent(physical, span) -> str
+        - _append_table_block(text, table_keys, key, value) -> str
+        - _apply_single_bool_update(text, table_keys, key, value, create_table_if_missing)
+          -> Tuple[str, TomlEditAction]
+
+    Layer 3: Public Editing Entry Point
+        - set_toml_table_bools(text, table_keys, updates, create_table_if_missing)
+          -> TomlBoolEditResult
 ===============================================================================
 """
 

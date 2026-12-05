@@ -4,42 +4,65 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Layer 4: Write-Ahead Log (WAL) Reversal & Stash Management
-    - rollback_package_wal(pkg_backup_root, sudo) -> bool
-        Reverses recorded WAL actions in LIFO order, restores stashed backups, and clears wal/.
-    - restore_wal_stash(pkg_backup_root, sudo) -> None
-        Moves displaced prior backups from backup/<pkg>/wal/stash/ back to backup/<pkg>/.
-    - clear_package_wal(pkg_backup_root, sudo) -> None
-        Removes backup/<pkg>/wal/ and prunes empty package backup directory.
+Pipeline Architecture:
+    1. Declarative Action Modeling & Display Formatting
+       - FileAction (NormalFileAction, BackupFileAction) represents planned
+         filesystem operations keyed by FileActionType, with rebase_file_action
+         and SerializableModel JSON round-tripping.
+       - format_action_line, format_action_summary, is_mutating_action, and
+         filter_display_actions render and filter action sequences for UI/logs.
 
-Layer 3: Host Execution & Backup Subsystem
-    - backup_item(src, backup_dest, backup_pkg_root, sudo, resolve_symlinks) -> None
-        Backs up a file, symlink, or directory tree to backup_dest, stashing any existing backup.
-    - execute_single_action(context, action) -> None
-        Deterministically executes a single planned action on host disk and appends to WAL if enabled.
-    - execute_delivery_actions(context, actions) -> None
-        Sequentially dispatches a list of planned actions to execute_single_action.
+    2. Host Execution, Backup Stashing & WAL Recording
+       - execute_delivery_actions dispatches each action to execute_single_action
+         (rejecting render-only RENDER_ACTION_TYPES).
+       - Backup actions delegate to backup_item -> _stash_existing_backup
+         (preserving prior backups under backup/<pkg>/wal/stash/).
+       - When context.wal_dir is configured, missing ancestor directories
+         (_build_missing_dir_wal_actions -> _find_missing_dir_chain) and
+         reversible operations are appended as JSON lines via _append_wal_actions.
 
-Layer 2: Action Formatting & Summarization
-    - format_action_line(action, drift_root) -> str
-        Formats a single FileAction into a styled terminal line with icons.
-    - format_action_summary(actions) -> str
-        Formats a concise summary string of action counts across action types.
-    - is_mutating_action(action) -> bool
-        Returns True if the action represents a physical mutation (not in NO_CHANGE_ACTION_TYPES).
-    - filter_display_actions(actions, verbose) -> List[FileAction]
-        Filters a sequence of FileActions for display based on verbosity.
+    3. Write-Ahead Log (WAL) Loading, Reversal & Stash Cleanup
+       - rollback_package_wal reads actions.json via load_wal_actions
+         (_parse_wal_line -> FileAction.from_dict), reverses entries in LIFO
+         order via _undo_single_wal_action, restores prior backups via
+         restore_wal_stash (_restore_single_stash_path), and cleans up via
+         clear_package_wal.
 
-Layer 1: Domain Action Types & Context Models
-    - FileActionType (str, Enum):
-        Universal enumeration of filesystem operations (CREATE_COPY, UPDATE_COPY,
-        CREATE_SYMLINK, RENDER_ITEM, WRITE_CONFIG, ENSURE_DIR, DELETE_ITEM, etc.).
-    - FileAction / NormalFileAction / BackupFileAction:
-        Generic and specialized declarative specifications of filesystem operations.
-    - FileActionExecutionContext:
-        Runtime flags for host execution (sudo, resolve_symlinks, wal_dir).
-    - rebase_file_action(action, old_base, new_base) -> FileAction:
-        Returns a copy of an action with src_path and dst_path rebased.
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Domain Action Types, Category Sets & Context Models
+        FileActionType (str, Enum)
+        RENDER_ACTION_TYPES, BACKUP_ACTION_TYPES, DELETE_ACTION_TYPES,
+        BACKUP_OR_DELETE_ACTION_TYPES, CREATE_ACTION_TYPES,
+        WAL_RECORDED_ACTION_TYPES, NO_CHANGE_ACTION_TYPES, NON_MUTATING_ACTION_TYPES
+        FileAction / NormalFileAction / BackupFileAction
+        rebase_file_action(action, old_base, new_base) -> _ActionT
+        FileActionExecutionContext (sudo, resolve_symlinks, wal_dir)
+
+    Layer 2: Action Formatting & Display Filtering
+        _display_action_path(path, drift_root) -> str
+        format_action_line(action, drift_root) -> str
+        format_action_summary(actions) -> str
+        is_mutating_action(action) -> bool
+        filter_display_actions(actions, verbose) -> List[_ActionT]
+
+    Layer 3: Backup Stashing, WAL Recording & Host Execution
+        _stash_existing_backup(backup_dest, backup_pkg_root, sudo) -> None
+        backup_item(src, backup_dest, backup_pkg_root, sudo, resolve_symlinks) -> None
+        _find_missing_dir_chain(dst_path) -> List[Path]
+        _build_missing_dir_wal_actions(dir_path, wal_dir, reason) -> List[FileAction]
+        _append_wal_actions(wal_dir, actions) -> None
+        execute_single_action(context, action) -> None
+        execute_delivery_actions(context, actions) -> None
+
+    Layer 4: Write-Ahead Log (WAL) Loading, Reversal & Stash Management
+        _parse_wal_line(line, wal_file) -> Optional[FileAction]
+        load_wal_actions(wal_file) -> List[FileAction]
+        _undo_single_wal_action(action, pkg_backup_root, sudo) -> None
+        _restore_single_stash_path(rel_path, stash_root, pkg_backup_root, sudo) -> None
+        restore_wal_stash(pkg_backup_root, sudo) -> None
+        clear_package_wal(pkg_backup_root, sudo) -> None
+        rollback_package_wal(pkg_backup_root, sudo) -> bool
 ===============================================================================
 """
 
@@ -52,7 +75,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, FrozenSet, Generic, List, Mapping, Optional, Sequence, TypeVar
 
-from .constants import BackupSubfolder, DirMode, DRIFT_KEEP_FILE_NAME, WAL_ACTIONS_FILE_NAME
+from .constants import BackupSubfolder, DirMode, WAL_ACTIONS_FILE_NAME
 from .folder_diff import compare_folders, list_folder_paths
 from .serialization import SerializableModel
 from ..utils.file_inspect import is_concrete_dir

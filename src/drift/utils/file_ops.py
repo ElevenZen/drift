@@ -1,38 +1,77 @@
-"""Destructive file and directory operations: copy, write, remove, symlink.
+"""Filesystem mutation primitives (copy, write, remove, symlink, tree ops) and writability guard.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
-All functions in this module perform filesystem mutations. Every destructive
-operation that may require elevated privileges accepts a `sudo: bool = False`
-parameter for transparent privilege escalation on POSIX.
+Most functions in this module perform filesystem mutations (the sole read-only
+exception is the pre-flight writability guard `assert_writable`). Every
+mutating operation that may require elevated privileges accepts `sudo: bool = False`
+for transparent privilege escalation on POSIX.
 
-Atomic Operations (temp-file + rename, never leaves partial state):
-    copy_file(src, dst, sudo, line_ending, follow_symlinks)
-        copy_symlink(src, dst, sudo) [internal]
-        copy_permissions(src, dst, sudo) [internal]
-        _atomic_copy_local(src, dst, line_ending, follow_symlinks) [private]
-        _atomic_copy_elevated(src, dst) [private]
-    write_file(dst, content, sudo, permission) — Atomic write from string/bytes
-        (permission=None preserves an existing file's mode; new files get 0o666 & ~umask).
+Pipeline Architecture:
+    Atomic File Write:
+        write_file(dst, content, sudo, permission)
+          -> ensure_dir(dst.parent, sudo)
+          -> _resolve_write_permission(dst, permission)
+             (preserves existing regular-file mode when permission=None; new/symlink gets 0o666 & ~umask)
+          -> clear_readonly(dst)
+          -> _create_umask_temp_file(dst, temp_dir) + _to_bytes(content)
+          -> os.replace (non-sudo/Windows) or elevated `mv -f` (POSIX sudo)
 
-Direct Operations:
-    copy_symlink(src, dst, sudo) — Recreate symlink pointing to src's target.
-    copy_permissions(src, dst, sudo) — chmod permissions sync.
-    remove_tree(path, sudo) — Remove file/symlink/dir tree.
-    remove_file_or_empty_dir(path, sudo) — Safely remove file, symlink, or empty dir.
-    remove_with_parents(file_path, limit_dir) — Remove + prune empty ancestors.
-    create_symlink(src, dst, sudo) — Create symlink with cleanup.
-    ensure_dir(path, sudo) — mkdir -p with optional elevation.
-    assert_writable(path, sudo) — Writability check walking up parents.
-    prune_empty_parents(dir_path, limit_dir) — Remove empty dirs up to limit.
-    clear_readonly(path) — Windows read-only attribute clearing (no-op on POSIX).
+    Atomic File Copy:
+        copy_file(src, dst, sudo, line_ending, follow_symlinks)
+          -> ensure_dir(dst.parent, sudo) + clear_readonly(dst)
+          -> Branch 1 (symlink passthrough):      copy_symlink(src, dst, sudo)
+          -> Branch 2 (mode-only shortcut):       copy_permissions(src, dst, sudo)
+          -> Branch 3 (elevated POSIX text EOL):  normalize_newlines() -> write_file(dst, ..., sudo=True)
+          -> Branch 4 (standard atomic copy):     _atomic_copy_local (non-sudo/Windows)
+                                                  or _atomic_copy_elevated (POSIX sudo)
 
-Bulk Operations (external commands):
-    copy_tree(src, dst, sudo, chown, resolve_symlinks) — Directory tree copy.
-    move_tree(src, dst, sudo, chown, resolve_symlinks) — Directory tree move.
+    Bulk Tree Copy / Move:
+        copy_tree / move_tree(src, dst, sudo, chown, resolve_symlinks)
+          -> Windows: _tree_op_windows() [Python stdlib shutil + copy_file / remove_tree]
+          -> POSIX:   _tree_op_posix()   [external commands `cp`/`mv`/`chown`/`rm` via run_command]
 
+Layers (ordered bottom-up by dependency):
+    Layer 1: Read-Only Guard, Platform Helpers & Atomic Low-Level Helpers
+        - Read-Only Pre-Flight Guard:
+            * assert_writable(path, sudo) -> None:
+              Walks up to closest existing ancestor and raises PermissionError if non-writable
+              (skips check when sudo=True; performs no filesystem mutation)
+        - Platform, Directory & Permission Primitives:
+            * clear_readonly(path) -> None: Windows read-only attribute clearing (no-op on POSIX)
+            * ensure_dir(path, sudo) -> None: `mkdir -p` with optional POSIX elevation
+            * prune_empty_parents(dir_path, limit_dir) -> None: Removes empty ancestors up to limit_dir
+            * copy_permissions(src, dst, sudo) -> None: POSIX chmod mode synchronization
+        - Atomic Copy Private Helpers:
+            * _atomic_copy_local(src, dst, line_ending, follow_symlinks) -> None
+            * _atomic_copy_elevated(src, dst) -> None (mktemp + cp -p + mv -f, direct cp fallback)
+        - Atomic Write Private Helpers:
+            * _resolve_write_permission(dst, permission) -> Optional[int]
+            * _to_bytes(content) -> bytes
+            * _create_umask_temp_file(dst, temp_dir) -> Path
+
+    Layer 2: Removals, Symlinks & Atomic Write
+        - Removals:
+            * remove_tree(path, sudo) -> None: Removes file, symlink, or directory tree
+            * remove_file_or_empty_dir(path, sudo) -> bool: Removes file, symlink, or strictly empty dir
+            * remove_with_parents(file_path, limit_dir) -> None: Removes file/symlink and prunes empty parents
+        - Symlinks:
+            * copy_symlink(src, dst, sudo) -> None: Recreates symlink from src's readlink target
+            * create_symlink(src, dst, sudo) -> None: Creates symlink from src to dst with cleanup
+        - Atomic Write:
+            * write_file(dst, content, sudo, permission) -> None: Atomic temp-file + replace write
+
+    Layer 3: Atomic Copy & Platform-Dispatched Bulk Tree Operations
+        - Atomic Copy:
+            * copy_file(src, dst, sudo, line_ending, follow_symlinks) -> None
+        - Bulk Tree Private Helpers:
+            * _tree_op_windows(src, dst, move, resolve_symlinks) -> None (Python stdlib)
+            * _tree_op_posix(src, dst, sudo, chown, move, resolve_symlinks) -> None (external commands)
+        - Bulk Tree Public Entry Points:
+            * copy_tree(src, dst, sudo, chown, resolve_symlinks) -> None
+            * move_tree(src, dst, sudo, chown, resolve_symlinks) -> None
 ===============================================================================
 """
 
@@ -46,7 +85,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from ..core.constants import LineEnding
-from .func_utils import branch, choose, when_none
+from .func_utils import choose, when_none
 from .path_utils import is_relative_to
 from .file_inspect import is_binary_file, normalize_newlines, is_mode_only_change, is_concrete_dir
 from .process_utils import run_command

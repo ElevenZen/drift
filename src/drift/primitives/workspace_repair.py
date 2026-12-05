@@ -4,29 +4,33 @@
 Architecture & Call Chain Overview
 ===============================================================================
 
-Repair Pipeline Flow:
-    repair_drift_workspace(drift_root, dry_run) [Layer 3: Pipeline Orchestration]
-        │
-        ├── [Step 1: Workspace Config (Fail-Fast Foundation)] [Layer 1]
-        │   └── repair_workspace_config(drift_root, dry_run) -> (actions, WorkspaceConfig)
-        │       ├── Migrates legacy filenames (drift.toml -> drift_workspace.toml)
-        │       ├── Generates default configuration if missing
-        │       ├── Validates & loads WorkspaceConfig (raises ConfigError immediately if broken)
-        │
-        └── [Step 2: Component Repair Steps (Require WorkspaceConfig)] [Layer 2]
-            ├── repair_core_directories(drift_root, workspace_config, dry_run)
-            ├── repair_gitignore(drift_root, workspace_config, dry_run)
-            ├── repair_render_repo(drift_root, workspace_config, dry_run)
-            ├── repair_install_repo(drift_root, workspace_config, dry_run)
-            ├── repair_internal_gitignores(drift_root, workspace_config, dry_run)
-            ├── repair_state_registry(drift_root, workspace_config, dry_run)
-            ├── repair_secrets_env(drift_root, workspace_config, dry_run)
-            ├── repair_engine_inputs(drift_root, workspace_config, dry_run)
-            └── repair_package_metadata_structure(drift_root, workspace_config, dry_run)
+Pipeline Architecture:
+    1. Workspace Repair Orchestration:
+        repair_drift_workspace(drift_root, dry_run=False) -> List[str] [Layer 3]
+            - Step 1: Workspace Config (Fail-Fast Foundation) [Layer 1]
+                * repair_workspace_config(drift_root, dry_run=False) -> Tuple[List[str], WorkspaceConfig]
+                    - Migrates legacy filenames (drift.toml -> drift_workspace.toml)
+                    - Generates default configuration and local override template if missing
+                    - Validates & loads WorkspaceConfig (raises ConfigError immediately if broken)
+            - Step 2: Component Repair Steps (Require WorkspaceConfig) [Layer 2]
+                * repair_core_directories(drift_root, workspace_config, dry_run=False)
+                * repair_gitignore(drift_root, workspace_config, dry_run=False)
+                * repair_render_repo(drift_root, workspace_config, dry_run=False)
+                * repair_install_repo(drift_root, workspace_config, dry_run=False)
+                * repair_internal_gitignores(drift_root, workspace_config, dry_run=False)
+                * repair_state_registry(drift_root, workspace_config, dry_run=False)
+                * repair_secrets_env(drift_root, workspace_config, dry_run=False)
+                * repair_engine_inputs(drift_root, workspace_config, dry_run=False)
+                * repair_package_metadata_structure(drift_root, workspace_config, dry_run=False)
+                    - repair_repo_package_metadata(repo_dir, dry_run=False) [Layer 2] (for render/ and install/; commits migrated packages when tracked and not dry_run)
+                        * migrate_one_package_metadata(repo_dir, pkg_dir, dry_run=False) -> Tuple[List[str], bool] [Layer 2]
 
-Result Formatting & CLI Primitive Entry Point:
-    build_repair_result(report, actions, dry_run, drift_root) [Layer 3: Pipeline Orchestration]
-    run_primitive_14_repair_workspace(drift_root, dry_run) [Layer 3: Pipeline Orchestration]
+    2. Result Formatting & Public Primitive Entry Point:
+        build_repair_result(report, actions=(), dry_run=False, drift_root=None) -> RepairResult [Layer 3]
+        run_primitive_14_repair_workspace(drift_root, dry_run=False) -> RepairResult [Layer 3]
+            - Inspects health via check_existing_workspace_status(resolved_root, quiet=True)
+            - Short-circuits via build_repair_result if already healthy
+            - Executes repair_drift_workspace, re-checks health when not dry_run, and builds final RepairResult
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -41,6 +45,8 @@ Layers (ordered bottom-up by dependency):
         repair_state_registry
         repair_secrets_env
         repair_engine_inputs
+        migrate_one_package_metadata
+        repair_repo_package_metadata
         repair_package_metadata_structure
     Layer 3: Pipeline Orchestration & Reporting
         repair_drift_workspace
@@ -88,7 +94,6 @@ from .workspace_check import (
     check_install_gitignore,
     check_state_registry,
     check_workspace_config,
-    check_package_metadata_structure,
 )
 from ..utils.git_utils import (
     git_init_repo,

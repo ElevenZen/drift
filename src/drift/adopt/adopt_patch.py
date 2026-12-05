@@ -20,12 +20,12 @@ Pipeline Architecture:
             - Early Exit Guard (_has_hunk_headers): returns () if no '@@' hunk headers exist
             - Line-by-Line Hunk Accumulation (reduce over _step_parse_hunk_line):
                 * Ignores pre-hunk Git headers ('diff --git', 'index', '---', '+++')
-                * Parses '@@ -old_s,old_c +new_s,new_c @@' headers into _RawHunk accumulators
-                * Collects newline-stripped ' ', '-', and '+' body lines into (h_old, h_new)
-                * Tracks '\\ No newline at end of file' into (old_eof_nl, new_eof_nl) based on last_op
+                * Parses '@@ -old_start,old_count +new_start,new_count @@' headers into _RawHunk accumulators
+                * Collects newline-stripped ' ', '-', and '+' body lines into (old_lines, new_lines)
+                * Tracks '\\ No newline at end of file' into (old_eof_newline, new_eof_newline) based on last_op
                 * Raises ValueError on malformed '@@' headers or unrecognized hunk body prefixes
-            - Header Line Count Validation:
-                * Raises ValueError if len(h_old) != old_c or len(h_new) != new_c
+            - Header Line Count Validation (_RawHunk.is_count_valid):
+                * Raises ValueError if len(old_lines) != old_count or len(new_lines) != new_count
             - 0-Based Slice Bound Resolution (_resolve_hunk_target_bounds):
                 * Converts 1-based unified diff coordinates into 0-based [t_start, t_end) slices
                   (offset = 0 for pure insertions old_count == 0; offset = 1 for old_count > 0)
@@ -206,11 +206,11 @@ def _step_parse_hunk_line(
 
     Pre-hunk Git headers ('diff --git', 'index', '---', '+++') are ignored while `cur` is None.
     Once inside a hunk ('@@ ... @@'), each newline-stripped `line` must start with:
-      - ' ': unchanged context line (appends `line[1:]` to both `h_old` and `h_new`)
-      - '-': removed line (appends `line[1:]` to `h_old`)
-      - '+': added line (appends `line[1:]` to `h_new`)
-      - '\\': diff metadata comment (e.g. '\\ No newline at end of file', sets `old_eof_nl=False`
-              when following '-' or ' ', and sets `new_eof_nl=False` when following '+' or ' ')
+      - ' ': unchanged context line (appends `line[1:]` to both `old_lines` and `new_lines`)
+      - '-': removed line (appends `line[1:]` to `old_lines`)
+      - '+': added line (appends `line[1:]` to `new_lines`)
+      - '\\': diff metadata comment (e.g. '\\ No newline at end of file', sets `old_eof_newline=False`
+              when following '-' or ' ', and sets `new_eof_newline=False` when following '+' or ' ')
     Any other line inside a hunk indicates a malformed patch and raises ValueError.
     """
     hunks, cur = state

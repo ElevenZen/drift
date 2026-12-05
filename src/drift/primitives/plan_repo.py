@@ -1,25 +1,73 @@
-"""Primitive: Deployment Planning and Preview (drift plan / drift deploy --dry-run)
+"""Primitive: Deployment Planning and Preview (`drift plan` / `drift deploy --dry-run`).
 
-Architecture & Call Chain Overview:
------------------------------------
-1. Dependency Ordering & Pre-Flight Validation [Layer 1]:
-   - check_midway_states: Detects midway transaction states (e.g. incomplete previous operations).
-   - load_source_package_metadata: Loads source PackageConfig metadata with dry_run=True.
-   - audit_host_drift: Non-destructive host drift inspection (pure read-only).
-   - resolve_target_package_order: Resolves topological installation order.
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
 
-2. Ephemeral Sandbox Topology & Multi-Phase Planning [Layer 2]:
-   - enter_plan_sandbox: Context manager setting up ephemeral temporary sandbox directory.
-   - execute_sandbox_render_phase: Compiles source templates in sandbox (Phase 1), isolates errors,
-     blocks dependent packages, and rebases action paths back to canonical render/.
-   - execute_sandbox_stage_phase: Plans staging diffs against canonical install/ (Phase 2) and rebases paths.
-   - execute_sandbox_install_phase: Plans host file deliveries (Phase 3) against sandbox with canonical source rebasing.
+Pipeline Architecture:
+    1. Target Discovery, Safeguards & Pre-Flight Audit (Read-Only):
+        preview_deploy(workspace_config, target_pkgs=(), options=None, command_name="plan") [Layer 4]
+            - Discovers source targets via workspace_config.filter_source_packages_by_target;
+              when target_pkgs is explicit, enforces assert_target_packages_enabled (returns
+              FAILED WorkspaceDeployPreview with global_errors on violation)
+            - Loads StateRegistry (install/state.toml) and inspects midway transaction states
+              via check_midway_states [Layer 1] (skipped when force=True)
+            - Loads source PackageConfig metadata with dry_run=True via
+              load_source_package_metadata [Layer 1]
+            - Resolves topological install order via resolve_target_package_order
+              (returns FAILED preview with global_errors on dependency error)
+            - Phase 0 Audit: executes read-only host drift inspection via
+              audit_host_drift [Layer 1] (prepare_reverse_sync)
 
-3. Single Package Preview Assembly [Layer 3]:
-   - assemble_package_deploy_preview: Assembles PackageDeployPreview from audit, render, stage, and install plans.
+    2. Multi-Phase Ephemeral Sandbox Planning (enter_plan_sandbox [Layer 2]):
+        Creates a temporary render/ sandbox pre-seeded with existing render/<pkg> trees and
+        directs a cloned WorkspaceConfig to it via with_render_sandbox:
+            - Phase 1 (Render): execute_sandbox_render_phase [Layer 2]
+                * Seeds errors with midway_errors and blocks packages with failed required dependencies
+                * Compiles source templates in sandbox (render_package) and rebases paths to canonical render/
+                * Propagates status == "SKIPPED" (benign requirement skip) without error
+                * Verifies compiled output via check_has_compiled_package_config (missing
+                  .drift/drift_package.toml marks package FAILED)
+            - Phase 2 (Stage): execute_sandbox_stage_phase [Layer 2]
+                * Excludes packages in render_errors, skipped_pkgs, or with enable_install=False
+                * Diffs sandbox render/ against canonical install/ via plan_package_stage and
+                  rebases paths to canonical render/
+            - Phase 3 (Install): execute_sandbox_install_phase [Layer 2]
+                * Excludes packages in render_errors, stage_errors, skipped_pkgs, or enable_install=False
+                * Redirects install_directory to sandbox render/ via with_install_sandbox
+                * Loads compiled metadata via PackageConfig.from_install_dir
+                * Runs post-skip dependency check (assert_required_package_dependencies_exist) when
+                  skipped_pkgs is non-empty and not (force or no_deps), and batch conflict check
+                  (assert_no_cross_package_conflicts), collecting failures in global_errors
+                * Per-package readiness & delivery planning: assert_packages_install_ready
+                  (full_universe_deps=None, hook existence gated on --no-hooks via
+                  resolve_options_hook_flags), PackageInstallContext.from_package, and
+                  plan_package_install (with target_migrated_from)
 
-4. Workspace Deploy Preview Orchestration [Layer 4]:
-   - preview_deploy: Public coordinator calling sub-stages and compiling WorkspaceDeployPreview.
+    3. Preview Assembly & Status Aggregation:
+        assemble_package_deploy_preview(...) [Layer 3]
+            - Combines reverse_sync_plan, render_plan, stage_plan, install_plan, first phase error,
+              and host drift_warning (filter_display_actions) into PackageDeployPreview
+        preview_deploy [Layer 4]
+            - Aggregates package_previews, drift_warnings, and global_errors into
+              WorkspaceDeployPreview (status: "FAILED" | "DRIFT_DETECTED" | "SUCCESS")
+
+-------------------------------------------------------------------------------
+Layers (ordered bottom-up by dependency):
+    Layer 1: Inspection, Metadata Loading & Host Drift Audit
+        check_midway_states
+        load_source_package_metadata
+        audit_host_drift
+    Layer 2: Ephemeral Sandbox Topology & Multi-Phase Planning
+        enter_plan_sandbox
+        execute_sandbox_render_phase
+        execute_sandbox_stage_phase
+        execute_sandbox_install_phase
+    Layer 3: Single Package Preview Assembly
+        assemble_package_deploy_preview
+    Layer 4: Workspace Deploy Preview Orchestration
+        preview_deploy
+===============================================================================
 """
 
 from __future__ import annotations
@@ -53,7 +101,7 @@ from ..models import (
     PackageInstallPlan,
 )
 from ..render.render_package import render_package, RenderOptions
-from ..hooks.lifecycle_hooks import HookExecFlags, resolve_options_hook_flags
+from ..hooks.lifecycle_hooks import resolve_options_hook_flags
 from .package_assertions import (
     assert_no_cross_package_conflicts,
     assert_required_package_dependencies_exist,
@@ -314,7 +362,6 @@ def execute_sandbox_stage_phase(
 
 def execute_sandbox_install_phase(
     sandbox_workspace_config: WorkspaceConfig,
-    real_workspace_config: WorkspaceConfig,
     packages_order: Sequence[str],
     pkg_metadata: Dict[str, PackageConfig],
     options: DeployOptions,
@@ -623,7 +670,6 @@ def preview_deploy(
         # Phase 3: Physical Install Planning
         install_plans, install_errors, install_global_errors = execute_sandbox_install_phase(
             sandbox_workspace_config=sandbox_workspace,
-            real_workspace_config=workspace_config,
             packages_order=packages_install_order,
             pkg_metadata=pkg_metadata,
             options=opts,

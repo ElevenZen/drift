@@ -1,6 +1,102 @@
+"""Unified CLI command handlers, global context container, and dispatch table.
+
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+This module sits between the dual parser backends (`typer_backend.py` and
+`argparse_backend.py`) and the shared action layer (`actions.py`). Every public
+`handle_*` function accepts a backend context (`DriftCLIContext` or a Typer
+`Context` wrapping one), wraps execution in `cli_error_boundary`, performs
+CLI-boundary validation and string-to-enum normalization, discovers the Drift
+workspace root when required, and delegates to `actions.execute_*`.
+
+Pipeline Architecture:
+    typer_backend.py / argparse_backend.py
+      -> CLI_HANDLERS[command](ctx, **kwargs)
+      -> _extract_cli_context(ctx) -> DriftCLIContext
+      -> cli_error_boundary(json_mode, use_rich, raw_errors)
+           - Boundary validation & enum normalization:
+               * InstallMethod.from_str (handle_new)
+               * RollbackPolicy.from_val (handle_deploy, handle_apply)
+               * PackageTier.from_str (handle_health, handle_hook)
+               * WorkspaceDiffType selection (handle_diff)
+               * Mutual-exclusion guards (--no-render/--with-render in handle_adopt;
+                 --no-hooks/--with-hooks in handle_plan and handle_render)
+               * Timeout validation (_parse_single_timeout in handle_health)
+           - Dry-run rerouting:
+               * handle_deploy(..., dry_run=True) -> handle_plan(..., command_name="deploy")
+           - Workspace root discovery:
+               * DriftCLIContext.get_drift_root() -> resolve_drift_workspace_root()
+               * DriftCLIContext.get_start_dir()  [handle_init only]
+               * None                             [handle_clone, handle_help, handle_complete, handle_install]
+           - Action delegation -> actions.py execute_*()
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: Unified CLI Context & Extraction
+        - DriftCLIContext(directory, json_mode, use_rich, raw_errors, verbose)
+            * validate(): Enforces strict str/None directory and bool flag invariants
+            * with_subcommand_flags(json_mode, raw_errors, verbose, trace):
+              Identity-preserving immutable rebinding for movable subcommand flags
+            * get_start_dir(): Absolute -C/--directory or cwd
+            * get_drift_root(): Marker-based upward workspace root discovery
+            * print_message(rich_text, plain_text): Rich/plain output honoring json_mode
+        - _extract_cli_context(ctx) -> DriftCLIContext:
+          Unwraps DriftCLIContext directly or from a Typer Context `.obj`
+
+    Layer 2: Shared Handler Helpers
+        - _handle_packages_enable(ctx, packages, enabled, local, dry_run):
+          Shared error-bounded delegator backing handle_enable and handle_disable
+
+    Layer 3: Command Boundary Handlers (26 handle_* entry points)
+        - Workspace & Package Lifecycle:
+            * handle_clone(ctx, git_url, destination, branch, depth, no_repair)
+            * handle_init(ctx, force) -- uses get_start_dir() literally
+            * handle_new(ctx, package_name, force, target, method) -- InstallMethod.from_str
+            * handle_enable(ctx, packages, local, dry_run)
+            * handle_disable(ctx, packages, local, dry_run)
+            * handle_add(ctx, package_name, paths, dry_run, no_hooks)
+            * handle_adopt(ctx, packages, interactive, accept_conflicts, force,
+              dry_run, no_hooks, no_render, with_render, no_reverse_sync)
+              -- validates --no-render/--with-render mutex
+            * handle_deploy(ctx, packages, force, adhoc, gc, no_hooks, reinstall,
+              no_deps, no_cache, dry_run, rollback)
+              -- reroutes dry_run=True -> handle_plan; RollbackPolicy.from_val
+            * handle_plan(ctx, packages, force, adhoc, gc, reinstall, no_hooks,
+              with_hooks, no_deps, no_cache, show_all, command_name)
+              -- validates --no-hooks/--with-hooks mutex; builds DeployOptions(dry_run=True)
+            * handle_health(ctx, packages, timeout, from_tier)
+              -- validates timeout via _parse_single_timeout; PackageTier.from_str
+            * handle_uninstall(ctx, packages, force, adhoc, dry_run, detach,
+              no_hooks, no_deps)
+            * handle_rollback(ctx, packages, force, no_hooks)
+            * handle_status(ctx, packages, list_only)
+            * handle_diff(ctx, packages, template, system, side_by_side, stat)
+              -- maps flags to WorkspaceDiffType
+            * handle_gc(ctx, dry_run, no_hooks)
+            * handle_repair(ctx, dry_run)
+        - Static Docs, Completion & Guidance Stub (no workspace discovery):
+            * handle_help(ctx, topic) -- forces json_mode=False in error boundary
+            * handle_complete(ctx, shell, install)
+            * handle_install(ctx, packages, force, dry_run) -- didactic stub
+        - Low-Level Primitive Handlers:
+            * handle_reverse_sync(ctx, packages)
+            * handle_render(ctx, packages, no_hooks, no_cache, dry_run, with_hooks)
+              -- validates --no-hooks/--with-hooks mutex
+            * handle_render_commit(ctx, message, packages)
+            * handle_stage(ctx, packages, force, no_deps, dry_run, no_hooks)
+            * handle_apply(ctx, packages, force, reinstall, no_hooks, no_deps,
+              dry_run, rollback) -- RollbackPolicy.from_val
+            * handle_install_commit(ctx, message, packages)
+            * handle_hook(ctx, package, hook_name, from_tier) -- PackageTier.from_str
+
+    Layer 4: Backend Dispatch Map
+        - CLI_HANDLERS: Mapping of all 26 CLI subcommand names to their handle_* functions
+===============================================================================
+"""
+
 import re
 from dataclasses import dataclass, replace
-from itertools import chain
 from pathlib import Path
 from typing import Optional, List, Any, Dict, Callable, Sequence
 
@@ -38,7 +134,7 @@ from ..hooks.lifecycle_hooks import HookExecFlags
 from ..models import WorkspaceDiffType
 from ..primitives.deploy_repo import DeployOptions
 from ..utils.config_utils import check_bool_fields, check_field_types
-from ..utils.func_utils import branch, choose, when_none, when_not_none
+from ..utils.func_utils import branch, when_none, when_not_none
 from ..utils.workspace_root import resolve_drift_workspace_root
 from .error_boundary import cli_error_boundary
 
@@ -270,7 +366,6 @@ def handle_adopt(
     pkgs = packages or ()
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         if no_render and with_render:
-            from ..core.exceptions import ConfigError
             raise ConfigError("Cannot specify both --no-render and --with-render.")
         drift_root = cli_ctx.get_drift_root()
         execute_adopt(
