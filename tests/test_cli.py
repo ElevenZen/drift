@@ -94,7 +94,8 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         finally:
             sys.stdout = original_stdout
 
-        self.assertIn_stripped("✨ Successfully rendered all enabled packages!", stdout.getvalue())
+        self.assertIn_stripped("✨ Successfully rendered 1 package(s): pkg_a", stdout.getvalue())
+        self.assertNotIn("pkg_b", stdout.getvalue())
 
         # pkg_a is enabled -> should be rendered
         self.assertTrue(os.path.exists(os.path.join(self.drift_root, "render", "pkg_a", "file.txt")))
@@ -112,7 +113,7 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         finally:
             sys.stdout = original_stdout
 
-        self.assertIn_stripped("✨ Successfully rendered package", stdout.getvalue())
+        self.assertIn_stripped("✨ Successfully rendered 1 package(s): pkg_b", stdout.getvalue())
 
         # pkg_b was explicitly requested -> should be rendered even if disabled in bulk
         self.assertTrue(os.path.exists(os.path.join(self.drift_root, "render", "pkg_b", "file.txt")))
@@ -180,7 +181,7 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         finally:
             sys.stdout = original_stdout
 
-        self.assertIn_stripped("✨ Successfully rendered package", stdout.getvalue())
+        self.assertIn_stripped("✨ Successfully rendered 1 package(s): pkg_a", stdout.getvalue())
 
     def test_render_outside_workspace_raises_friendly_error(self) -> None:
         """Verifies that running render outside any drift workspace prints our friendly error message."""
@@ -357,7 +358,7 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         install_file = os.path.join(self.drift_root, "install", "pkg_a", "file.txt")
         with open(install_file, "r", encoding="utf-8") as f:
             self.assertEqual(f.read(), "modified on host")
-        self.assertIn_stripped("Successfully reverse-synced package", stdout.getvalue())
+        self.assertIn_stripped("✨ Successfully reverse-synced 1 package(s): pkg_a", stdout.getvalue())
 
     def test_cli_new_with_target_and_method(self) -> None:
         """Verifies that 'new' command with target and method options works in both Typer and Argparse backends."""
@@ -452,7 +453,7 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         finally:
             sys.stdout = original_stdout
 
-        self.assertIn("✨ Successfully rendered all enabled packages!", stdout.getvalue())
+        self.assertIn_stripped("✨ Successfully rendered 1 package(s): pkg_a", stdout.getvalue())
 
 
     def test_cli_no_hooks_flags_across_commands(self) -> None:
@@ -683,6 +684,8 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         self.assertIn("[WRITE_CACHE]", output)
         self.assertIn("src/pkg_a/file.txt -> render/pkg_a/file.txt", output)
         self.assertIn("1 config, 1 cache, 2 to create", output)
+        self.assertIn("Render simulation completed for 1 package(s): pkg_a", output)
+        self.assertNotIn("Successfully rendered", output)
 
         # Verify that render/pkg_a/file.txt was NOT created
         self.assertFalse(os.path.exists(render_file))
@@ -1396,6 +1399,160 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         finally:
             pkg_toml.write_text(orig_toml, encoding="utf-8")
             shutil.rmtree(hooks_dir)
+
+    def test_cli_render_and_reverse_sync_accurate_package_summaries(self) -> None:
+        """Verifies render and reverse-sync report exact rendered/synced, skipped, failed, and empty package lists."""
+        import shutil
+        from drift.cli import run_argparse_cli
+        from drift.cli.cli_handlers import _format_render_summary, _format_reverse_sync_summary
+        from drift.models import (
+            PackageRenderResult,
+            PackageReverseSyncResult,
+            RenderResult,
+            ReverseSyncResult,
+        )
+
+        # 1. Pure formatter unit coverage across all edge cases
+        root_p = Path(self.drift_root).resolve()
+        self.assertEqual(
+            _format_render_summary(RenderResult(packages=[]))[1],
+            "ℹ️  No enabled packages to render.",
+        )
+        self.assertEqual(
+            _format_render_summary(
+                RenderResult(
+                    packages=[
+                        PackageRenderResult(package="pkg_only_skip", drift_root=root_p, status="SKIPPED", skip_reason="os mismatch"),
+                    ]
+                )
+            )[1],
+            "ℹ️  No packages rendered (skipped 1: pkg_only_skip).",
+        )
+        self.assertEqual(
+            _format_render_summary(
+                RenderResult(
+                    packages=[
+                        PackageRenderResult(package="pkg_a", drift_root=root_p, status="SUCCESS"),
+                        PackageRenderResult(package="pkg_skip", drift_root=root_p, status="SKIPPED", skip_reason="os mismatch"),
+                    ]
+                )
+            )[1],
+            "✨ Successfully rendered 1 package(s): pkg_a (skipped 1: pkg_skip)",
+        )
+        self.assertEqual(
+            _format_reverse_sync_summary(ReverseSyncResult(packages=[]))[1],
+            "ℹ️  No enabled installed packages to reverse-sync.",
+        )
+        self.assertEqual(
+            _format_reverse_sync_summary(
+                ReverseSyncResult(
+                    packages=[
+                        PackageReverseSyncResult(package="pkg_skip", target_directory="/tmp", status="SKIPPED"),
+                        PackageReverseSyncResult(package="pkg_fail", target_directory="", status="FAILED", error="bad toml"),
+                    ]
+                )
+            )[1],
+            "ℹ️  No packages reverse-synced (skipped 1: pkg_skip; failed 1: pkg_fail).",
+        )
+        self.assertEqual(
+            _format_reverse_sync_summary(
+                ReverseSyncResult(
+                    packages=[
+                        PackageReverseSyncResult(package="pkg_a", target_directory="/tmp", status="SUCCESS"),
+                        PackageReverseSyncResult(package="pkg_skip", target_directory="/tmp", status="SKIPPED"),
+                    ]
+                )
+            )[1],
+            "✨ Successfully reverse-synced 1 package(s): pkg_a (skipped 1: pkg_skip)",
+        )
+
+        # 2. End-to-end render: mix of enabled + requirement-skipped package across both CLI backends
+        skip_pkg_dir = Path(self.src_dir) / "pkg_skip"
+        skip_pkg_dir.mkdir(parents=True, exist_ok=True)
+        (skip_pkg_dir / "drift_package.toml").write_text(
+            '[package]\nname = "pkg_skip"\n[package.requirements]\nos = ["plan9_nonexistent"]\n',
+            encoding="utf-8",
+        )
+        ws_cfg = Path(self.drift_root) / "config" / "drift_workspace.toml"
+        orig_ws = ws_cfg.read_text(encoding="utf-8")
+        ws_cfg.write_text(
+            "[workspace]\nsource_directory = 'src'\n[packages.enable]\npkg_a = true\npkg_skip = true\npkg_b = false\n",
+            encoding="utf-8",
+        )
+        try:
+            for runner in (main, run_argparse_cli):
+                # Mixed rendered + skipped
+                buf_mix = StringIO()
+                with patch("sys.stdout", buf_mix), patch("sys.stderr", StringIO()):
+                    runner(["-C", self.drift_root, "render"])
+                self.assertIn_stripped("✨ Successfully rendered 1 package(s): pkg_a (skipped 1: pkg_skip)", buf_mix.getvalue())
+
+                # Explicitly targeting only the skipped package -> must NOT claim "Successfully rendered"
+                buf_skip = StringIO()
+                with patch("sys.stdout", buf_skip), patch("sys.stderr", StringIO()):
+                    runner(["-C", self.drift_root, "render", "pkg_skip"])
+                self.assertIn_stripped("ℹ️ No packages rendered (skipped 1: pkg_skip).", buf_skip.getvalue())
+                self.assertNotIn("Successfully rendered", buf_skip.getvalue())
+
+                # Dry-run with mixed rendered + skipped -> shows SKIPPED detail and single summary line
+                buf_dry = StringIO()
+                with patch("sys.stdout", buf_dry), patch("sys.stderr", StringIO()):
+                    runner(["-C", self.drift_root, "render", "--dry-run"])
+                self.assertIn_stripped("Package 'pkg_skip': SKIPPED", buf_dry.getvalue())
+                self.assertIn_stripped(
+                    "Render simulation completed for 1 package(s): pkg_a (skipped 1: pkg_skip)",
+                    buf_dry.getvalue(),
+                )
+                self.assertNotIn("Successfully rendered", buf_dry.getvalue())
+
+            # Zero enabled packages -> clear info message
+            ws_cfg.write_text(
+                "[workspace]\nsource_directory = 'src'\n[packages.enable]\npkg_a = false\npkg_b = false\npkg_skip = false\n",
+                encoding="utf-8",
+            )
+            for runner in (main, run_argparse_cli):
+                buf_empty = StringIO()
+                with patch("sys.stdout", buf_empty), patch("sys.stderr", StringIO()):
+                    runner(["-C", self.drift_root, "render"])
+                self.assertIn_stripped("ℹ️ No enabled packages to render.", buf_empty.getvalue())
+                self.assertNotIn("Successfully rendered", buf_empty.getvalue())
+
+            # 3. End-to-end reverse-sync: 0 enabled installed packages, then 1 enabled installed package (unfiltered)
+            for runner in (main, run_argparse_cli):
+                buf_rs_empty = StringIO()
+                with patch("sys.stdout", buf_rs_empty), patch("sys.stderr", StringIO()):
+                    runner(["-C", self.drift_root, "reverse-sync"])
+                self.assertIn_stripped("ℹ️ No enabled installed packages to reverse-sync.", buf_rs_empty.getvalue())
+                self.assertNotIn("Successfully reverse-synced", buf_rs_empty.getvalue())
+
+            ws_cfg.write_text(
+                "[workspace]\nsource_directory = 'src'\n[packages.enable]\npkg_a = true\npkg_b = false\n",
+                encoding="utf-8",
+            )
+            target_dir = Path(self.temp_dir.name) / "rs_target"
+            target_dir.mkdir(parents=True, exist_ok=True)
+            pkg_a_toml = Path(self.src_dir) / "pkg_a" / "drift_package.toml"
+            orig_pkg_a = pkg_a_toml.read_text(encoding="utf-8")
+            pkg_a_toml.write_text(
+                f'[package]\nname = "pkg_a"\ninstall_method = "copy"\ntarget_directory = "{target_dir.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            try:
+                with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                    main(["-C", self.drift_root, "render", "pkg_a"])
+                    main(["-C", self.drift_root, "stage", "pkg_a"])
+                    main(["-C", self.drift_root, "apply", "pkg_a"])
+
+                for runner in (main, run_argparse_cli):
+                    buf_rs_all = StringIO()
+                    with patch("sys.stdout", buf_rs_all), patch("sys.stderr", StringIO()):
+                        runner(["-C", self.drift_root, "reverse-sync"])
+                    self.assertIn_stripped("✨ Successfully reverse-synced 1 package(s): pkg_a", buf_rs_all.getvalue())
+            finally:
+                pkg_a_toml.write_text(orig_pkg_a, encoding="utf-8")
+        finally:
+            ws_cfg.write_text(orig_ws, encoding="utf-8")
+            shutil.rmtree(skip_pkg_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

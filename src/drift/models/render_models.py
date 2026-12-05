@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import List, Optional, TYPE_CHECKING, Union
+from typing import List, Optional, Tuple, TYPE_CHECKING, Union
 
 from ..core.file_action import (
     FileAction,
@@ -16,6 +16,7 @@ from ..core.file_action import (
 )
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
+from ..utils.func_utils import branch, partition
 
 if TYPE_CHECKING:
     from ..config.workspace_config import SettingsConfig
@@ -113,6 +114,13 @@ class PackageRenderResult(SerializableModel):
 
     def format_text(self, verbose: bool = False) -> str:
         """Formats the render plan for human-readable terminal output."""
+        if self.status == "SKIPPED":
+            reason = branch(
+                bool(self.skip_reason),
+                lambda: f" ({self.skip_reason})",
+                lambda: "",
+            )
+            return f"📦 Package '{self.package}': SKIPPED{reason}"
         lines = [f"📦 Package '{self.package}':"]
         display_actions = filter_display_actions(self.actions, verbose=verbose)
         if not display_actions:
@@ -148,12 +156,30 @@ class RenderResult(SerializableModel):
                 lines.append(pkg_res.format_text(verbose=verbose))
                 lines.append("")
             total_actions = sum(len(p.actions) for p in self.packages)
+            rendered_pkgs, skipped_pkgs = partition(lambda p: p.is_success, self.packages)
+            rendered_names: Tuple[str, ...] = tuple(map(lambda p: p.package, rendered_pkgs))
+            skipped_names: Tuple[str, ...] = tuple(map(lambda p: p.package, skipped_pkgs))
             lines.append("=" * 60)
-            lines.append(
-                f"✨ [DRY-RUN] Render simulation completed for {len(self.packages)} package(s). "
-                f"Total planned actions: {total_actions}."
+            skip_suffix = branch(
+                bool(skipped_names),
+                lambda: f" (skipped {len(skipped_names)}: {', '.join(skipped_names)})",
+                lambda: "",
             )
+            summary_line = branch(
+                bool(rendered_names),
+                lambda: (
+                    f"✨ [DRY-RUN] Render simulation completed for {len(rendered_names)} package(s): "
+                    f"{', '.join(rendered_names)}{skip_suffix}. Total planned actions: {total_actions}."
+                ),
+                lambda: f"ℹ️  [DRY-RUN] No packages to render{skip_suffix}.",
+            )
+            lines.append(summary_line)
             return "\n".join(lines)
         return "\n".join(
-            f"📦 Package '{p.package}': {format_action_summary(p.actions)}" for p in self.packages
+            branch(
+                p.status == "SKIPPED",
+                lambda p=p: p.format_text(verbose=verbose),
+                lambda p=p: f"📦 Package '{p.package}': {format_action_summary(p.actions)}",
+            )
+            for p in self.packages
         )

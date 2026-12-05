@@ -92,6 +92,8 @@ from ..primitives.workspace_init import init_drift_workspace
 from ..models import (
     WorkspaceDiffType,
     PackageEnableResult,
+    RenderResult,
+    ReverseSyncResult,
 )
 
 logger = logging.getLogger(__name__)
@@ -232,7 +234,7 @@ def execute_render(
     dry_run: bool = False,
     with_hooks: bool = False,
     verbose: bool = False,
-) -> None:
+) -> RenderResult:
     """Core function to execute template rendering (for specific packages, or all enabled packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.render_repo import run_primitive_2_render_packages, RenderOptions
     from ..hooks.lifecycle_hooks import HookExecFlags
@@ -254,6 +256,7 @@ def execute_render(
             print(text)
     if res.status != "SUCCESS":
         raise RuntimeError(res.error_message or "Template rendering failed.")
+    return res
 
 
 def execute_stage(
@@ -390,7 +393,7 @@ def execute_install_commit(drift_root: Path, message: str, package_names: Sequen
         )
 
 
-def execute_reverse_sync(drift_root: Path, package_names: Sequence[str] = (), json_mode: bool = False) -> None:
+def execute_reverse_sync(drift_root: Path, package_names: Sequence[str] = (), json_mode: bool = False) -> ReverseSyncResult:
     """Core function to execute reverse sync from host to install/ (for specific packages, or all installed packages when package_names is empty), shared by both CLI backends."""
     from ..primitives.reverse_sync import run_primitive_1_reverse_sync
 
@@ -402,6 +405,7 @@ def execute_reverse_sync(drift_root: Path, package_names: Sequence[str] = (), js
         print(res.to_json())
     if res.status != "SUCCESS":
         raise RuntimeError(res.error_message or "Reverse sync failed.")
+    return res
 
 
 def execute_new_package(

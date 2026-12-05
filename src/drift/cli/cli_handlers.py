@@ -47,6 +47,10 @@ Layers (ordered bottom-up by dependency):
     Layer 2: Shared Handler Helpers
         - _handle_packages_enable(ctx, packages, enabled, local, dry_run):
           Shared error-bounded delegator backing handle_enable and handle_disable
+        - _format_render_summary(res) -> Tuple[str, str]:
+          Builds Rich/plain render completion summary listing rendered and skipped packages
+        - _format_reverse_sync_summary(res) -> Tuple[str, str]:
+          Builds Rich/plain reverse-sync completion summary listing synced, skipped, and failed packages
 
     Layer 3: Command Boundary Handlers (26 handle_* entry points)
         - Workspace & Package Lifecycle:
@@ -98,7 +102,7 @@ Layers (ordered bottom-up by dependency):
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Optional, List, Any, Dict, Callable, Sequence
+from typing import Optional, List, Any, Dict, Callable, Sequence, Tuple
 
 from .actions import (
     execute_render,
@@ -131,10 +135,10 @@ from ..core.constants import InstallMethod, PackageTier, RollbackPolicy
 from ..core.exceptions import ConfigError
 from ..core.mixins import AlwaysTruthy
 from ..hooks.lifecycle_hooks import HookExecFlags
-from ..models import WorkspaceDiffType
+from ..models import RenderResult, ReverseSyncResult, WorkspaceDiffType
 from ..primitives.deploy_repo import DeployOptions
 from ..utils.config_utils import check_bool_fields, check_field_types
-from ..utils.func_utils import branch, when_none, when_not_none
+from ..utils.func_utils import branch, partition, when_none, when_not_none
 from ..utils.workspace_root import resolve_drift_workspace_root
 from .error_boundary import cli_error_boundary
 
@@ -620,6 +624,84 @@ def handle_complete(
         execute_complete(shell=shell, install=install, json_mode=cli_ctx.json_mode)
 
 
+def _format_render_summary(res: RenderResult) -> Tuple[str, str]:
+    """Formats Rich and plain-text render summaries listing rendered and skipped package names."""
+    if not res.packages:
+        return (
+            "[bold blue]ℹ️[/bold blue]  No enabled packages to render.",
+            "ℹ️  No enabled packages to render.",
+        )
+    rendered_pkgs, skipped_pkgs = partition(lambda p: p.is_success, res.packages)
+    rendered_names: Tuple[str, ...] = tuple(map(lambda p: p.package, rendered_pkgs))
+    skipped_names: Tuple[str, ...] = tuple(map(lambda p: p.package, skipped_pkgs))
+
+    skip_plain = branch(
+        bool(skipped_names),
+        lambda: f" (skipped {len(skipped_names)}: {', '.join(skipped_names)})",
+        lambda: "",
+    )
+    skip_rich = branch(
+        bool(skipped_names),
+        lambda: f" [dim](skipped {len(skipped_names)}: {', '.join(skipped_names)})[/dim]",
+        lambda: "",
+    )
+    if not rendered_names:
+        return (
+            f"[bold blue]ℹ️[/bold blue]  No packages rendered{skip_rich}.",
+            f"ℹ️  No packages rendered{skip_plain}.",
+        )
+    rendered_list = ", ".join(rendered_names)
+    return (
+        f"[bold yellow]✨[/bold yellow] [bold green]Successfully rendered {len(rendered_names)} package(s): {rendered_list}[/bold green]{skip_rich}",
+        f"✨ Successfully rendered {len(rendered_names)} package(s): {rendered_list}{skip_plain}",
+    )
+
+
+def _format_reverse_sync_summary(res: ReverseSyncResult) -> Tuple[str, str]:
+    """Formats Rich and plain-text reverse-sync summaries listing synced, skipped, and failed package names."""
+    if not res.packages:
+        return (
+            "[bold blue]ℹ️[/bold blue]  No enabled installed packages to reverse-sync.",
+            "ℹ️  No enabled installed packages to reverse-sync.",
+        )
+    synced_pkgs, non_ok_pkgs = partition(lambda p: p.status == "SUCCESS", res.packages)
+    skipped_pkgs, failed_pkgs = partition(lambda p: p.status == "SKIPPED", non_ok_pkgs)
+    synced_names: Tuple[str, ...] = tuple(map(lambda p: p.package, synced_pkgs))
+    skipped_names: Tuple[str, ...] = tuple(map(lambda p: p.package, skipped_pkgs))
+    failed_names: Tuple[str, ...] = tuple(map(lambda p: p.package, failed_pkgs))
+
+    detail_parts: Tuple[str, ...] = tuple(
+        filter(
+            None,
+            (
+                branch(
+                    bool(skipped_names),
+                    lambda: f"skipped {len(skipped_names)}: {', '.join(skipped_names)}",
+                    lambda: None,
+                ),
+                branch(
+                    bool(failed_names),
+                    lambda: f"failed {len(failed_names)}: {', '.join(failed_names)}",
+                    lambda: None,
+                ),
+            ),
+        )
+    )
+    detail_plain = branch(bool(detail_parts), lambda: f" ({'; '.join(detail_parts)})", lambda: "")
+    detail_rich = branch(bool(detail_parts), lambda: f" [dim]({'; '.join(detail_parts)})[/dim]", lambda: "")
+
+    if not synced_names:
+        return (
+            f"[bold blue]ℹ️[/bold blue]  No packages reverse-synced{detail_rich}.",
+            f"ℹ️  No packages reverse-synced{detail_plain}.",
+        )
+    synced_list = ", ".join(synced_names)
+    return (
+        f"[bold yellow]✨[/bold yellow] [bold green]Successfully reverse-synced {len(synced_names)} package(s): {synced_list}[/bold green]{detail_rich}",
+        f"✨ Successfully reverse-synced {len(synced_names)} package(s): {synced_list}{detail_plain}",
+    )
+
+
 def handle_reverse_sync(
     ctx: Any,
     packages: Optional[Sequence[str]] = None
@@ -629,13 +711,9 @@ def handle_reverse_sync(
     pkgs = packages or ()
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         drift_root = cli_ctx.get_drift_root()
-        execute_reverse_sync(drift_root, pkgs, json_mode=cli_ctx.json_mode)
-        if not cli_ctx.json_mode:
-            if pkgs:
-                pkgs_str = ", ".join(pkgs)
-                cli_ctx.print_message(f"[bold yellow]✨[/bold yellow] [bold green]Successfully reverse-synced package(s) '{pkgs_str}'![/bold green]", f"✨ Successfully reverse-synced package(s) '{pkgs_str}'!")
-            else:
-                cli_ctx.print_message("[bold yellow]✨[/bold yellow] [bold green]Successfully reverse-synced all enabled packages![/bold green]", "✨ Successfully reverse-synced all enabled packages!")
+        res = execute_reverse_sync(drift_root, pkgs, json_mode=cli_ctx.json_mode)
+        if not cli_ctx.json_mode and isinstance(res, ReverseSyncResult):
+            cli_ctx.print_message(*_format_reverse_sync_summary(res))
 
 
 def handle_render(
@@ -653,7 +731,7 @@ def handle_render(
         if no_hooks and with_hooks:
             raise ValueError("Cannot specify both --no-hooks and --with-hooks.")
         drift_root = cli_ctx.get_drift_root()
-        execute_render(
+        res = execute_render(
             drift_root,
             pkgs,
             json_mode=cli_ctx.json_mode,
@@ -663,13 +741,8 @@ def handle_render(
             with_hooks=with_hooks,
             verbose=cli_ctx.verbose,
         )
-        if not cli_ctx.json_mode:
-            prefix = "[DRY-RUN] " if dry_run else ""
-            if pkgs:
-                pkgs_str = ", ".join(pkgs)
-                cli_ctx.print_message(f"[bold yellow]✨[/bold yellow] [bold green]{prefix}Successfully rendered package(s) '{pkgs_str}'![/bold green]", f"✨ {prefix}Successfully rendered package(s) '{pkgs_str}'!")
-            else:
-                cli_ctx.print_message(f"[bold yellow]✨[/bold yellow] [bold green]{prefix}Successfully rendered all enabled packages![/bold green]", f"✨ {prefix}Successfully rendered all enabled packages!")
+        if not cli_ctx.json_mode and not dry_run and isinstance(res, RenderResult):
+            cli_ctx.print_message(*_format_render_summary(res))
 
 
 def handle_render_commit(
