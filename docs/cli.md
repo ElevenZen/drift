@@ -359,11 +359,11 @@ Executes runtime health check probes on packages to verify if deployed services,
 ### O. Shell Tab-Completion Generation: `drift complete [<shell>] [--install] [--json]`
 Generates zero-latency native shell tab-completion scripts compiled directly from the authoritative CLI schema, or installs them directly into user completion directories.
 *   **Command Signature**: `drift complete [shell] [--install / -i] [--json]`
-*   **Supported Shells**: `bash`, `zsh`, `fish`, `nu` (or `nushell`). (If omitted, auto-detects from `$SHELL`).
+*   **Supported Shells**: `bash`, `zsh`, `fish`, `nu` (or `nushell`). (If omitted, auto-detects from active shell environment variables before falling back to `$SHELL`).
 *   **Auto-Installation to Standard Directories (`--install`)**:
     ```bash
     drift complete --install          # Installs completion files for all supported shells (bash, zsh, fish, nu)
-    drift complete nu --install       # Installs directly to ~/.config/nushell/completions/drift.nu
+    drift complete nu --install       # Installs directly into Nushell's autoload dir (e.g. ~/.config/nushell/autoload/drift.nu)
     drift complete fish --install     # Installs directly to ~/.config/fish/completions/drift.fish
     drift complete bash --install     # Installs directly to ~/.local/share/bash-completion/completions/drift
     drift complete zsh --install      # Installs directly to ~/.local/share/zsh/site-functions/_drift
@@ -378,8 +378,8 @@ Generates zero-latency native shell tab-completion scripts compiled directly fro
     # Fish (~/.config/fish/config.fish)
     drift complete fish | source
 
-    # Nushell (~/.config/nushell/config.nu)
-    use ~/.config/nushell/completions/drift.nu *
+    # Nushell (0.99+ autoloads autoload/drift.nu automatically; older versions in config.nu):
+    source "~/.config/nushell/autoload/drift.nu"
     ```
 
 ---
@@ -502,7 +502,7 @@ To maintain absolute consistency between the CLI runtime, interactive help, argu
 - Implements unified `handle_<command>()` functions wrapped with `cli_error_boundary` to guarantee identical error handling, formatting, and exit codes across all backends.
 
 ### 5. Shell Tab-Completion Generators (`src/drift/cli/completion/`)
-- **Bash Generator (`bash.py`)**: Produces native `_drift_completion()` with `_drift_packages()` dynamic package scanning and positional argument counters.
-- **Zsh Generator (`zsh.py`)**: Produces `#compdef drift` using `_arguments` and `_describe` with interactive documentation menus.
-- **Fish Generator (`fish.py`)**: Produces declarative `complete -c drift` rules with condition predicates (`__fish_use_subcommand` / `__fish_seen_subcommand_from`).
-- **Nushell Generator (`nushell.py`)**: Produces native `export extern "drift ..."` signatures with custom `nu-complete drift-*` completers for packages, hooks, tiers, shells, rollback policies, and help topics.
+- **Bash Generator (`bash.py`)**: Produces Bash 3.2-compatible, injection-free `_drift_completion()` with tier-aware `_drift_packages()`, read-only `_drift_hooks()`, and mutex-aware flag/positional parsing.
+- **Zsh Generator (`zsh.py`)**: Produces dual-mode `#compdef drift` (`fpath` autoload + `eval`) using `_arguments`, `_describe`, `_wanted`, native globbing, and read-only `_drift_hooks()`.
+- **Fish Generator (`fish.py`)**: Produces declarative `complete -c drift` rules with pure-Fish context predicates (`__drift_is_root`, `__drift_using_command`, `__drift_pos_count`, `__drift_not_seen_mutex`), deduplicated choice helpers, and read-only `__drift_hooks`.
+- **Nushell Generator (`nushell.py`)**: Produces native `export extern "drift"` / `"drift <subcmd>"` signatures (without hijacking `--help`) with context-aware `nu-complete drift-*` completers for packages, hooks, tiers, shells, rollback policies, and help topics.

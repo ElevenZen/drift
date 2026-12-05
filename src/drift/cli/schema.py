@@ -6,7 +6,8 @@ from typing import List, Optional, Dict, Any
 class SourceType(Enum):
     """Specifies the data source for resolving argument completion candidates."""
     NONE = auto()             # Free-text or no completions
-    DYNAMIC_PACKAGES = auto() # Evaluates package folders dynamically (e.g., `ls src/`)
+    DYNAMIC_PACKAGES = auto() # Evaluates package folders dynamically (tier-aware)
+    DYNAMIC_HOOKS = auto()    # Built-in lifecycle hooks + read-only custom hooks from package TOML
     FIXED_CHOICES = auto()    # Set of predefined static Choice items
     FILES = auto()            # Filesystem files
     DIRECTORIES = auto()      # Filesystem directories
@@ -42,12 +43,14 @@ class PositionalSpec:
     name: str                             # e.g., "package", "hook_name", "paths"
     description: str                      # Help / hint text for interactive menus and help output
     source_type: SourceType = SourceType.NONE
-    choices: List[Choice] = field(default_factory=list) # Choices when source_type == FIXED_CHOICES
+    choices: List[Choice] = field(default_factory=list) # Choices when source_type == FIXED_CHOICES or DYNAMIC_HOOKS
     nargs: Optional[str] = None           # Explicit nargs override (e.g. "?", "*", "+")
     default: Any = None                   # Default value if optional
     repeatable: bool = False              # True if accepts 1 or more / 0 or more arguments
     required: bool = True                 # True if at least 1 positional argument is mandatory
     allow_free_text: bool = False         # True if accepts free text or existing packages (e.g. `new`)
+    package_tier: Optional[str] = None    # Tier hint for DYNAMIC_PACKAGES: 'source', 'render', 'install', 'auto_from', 'auto_from_all'
+    extra_choices: List[Choice] = field(default_factory=list) # Extra static choices merged with DYNAMIC_PACKAGES (e.g. DEFAULT)
 
 
 @dataclass
@@ -302,7 +305,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="+",
                         repeatable=True,
-                        required=True
+                        required=True,
+                        extra_choices=[Choice("DEFAULT", "Set default workspace package enablement policy")],
                     )
                 ],
                 options=[
@@ -324,7 +328,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="+",
                         repeatable=True,
-                        required=True
+                        required=True,
+                        extra_choices=[Choice("DEFAULT", "Set default workspace package enablement policy")],
                     )
                 ],
                 options=[
@@ -519,7 +524,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="*",
                         repeatable=True,
-                        required=False
+                        required=False,
+                        package_tier="auto_from",
                     )
                 ],
                 options=[
@@ -551,7 +557,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="+",
                         repeatable=True,
-                        required=True
+                        required=True,
+                        package_tier="install",
                     )
                 ],
                 options=[
@@ -591,7 +598,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="*",
                         repeatable=True,
-                        required=False
+                        required=False,
+                        package_tier="install",
                     )
                 ],
                 options=[
@@ -733,7 +741,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="*",
                         repeatable=True,
-                        required=False
+                        required=False,
+                        package_tier="install",
                     )
                 ],
                 options=[]
@@ -786,7 +795,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="*",
                         repeatable=True,
-                        required=False
+                        required=False,
+                        package_tier="render",
                     )
                 ],
                 options=[
@@ -808,7 +818,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="*",
                         repeatable=True,
-                        required=False
+                        required=False,
+                        package_tier="render",
                     )
                 ],
                 options=[
@@ -843,7 +854,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="*",
                         repeatable=True,
-                        required=False
+                        required=False,
+                        package_tier="install",
                     )
                 ],
                 options=[
@@ -891,7 +903,8 @@ def build_completion_schema() -> CompletionSchema:
                         source_type=SourceType.DYNAMIC_PACKAGES,
                         nargs="*",
                         repeatable=True,
-                        required=False
+                        required=False,
+                        package_tier="install",
                     )
                 ],
                 options=[
@@ -911,12 +924,13 @@ def build_completion_schema() -> CompletionSchema:
                         name="package",
                         description="Package name to trigger hook for",
                         source_type=SourceType.DYNAMIC_PACKAGES,
-                        required=True
+                        required=True,
+                        package_tier="auto_from_all",
                     ),
                     PositionalSpec(
                         name="hook_name",
                         description="Name of the lifecycle or custom hook to execute",
-                        source_type=SourceType.FIXED_CHOICES,
+                        source_type=SourceType.DYNAMIC_HOOKS,
                         choices=LIFECYCLE_HOOKS,
                         required=True,
                         allow_free_text=True,

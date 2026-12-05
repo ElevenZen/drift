@@ -624,6 +624,7 @@ class CommandStepResult:
         command: Full execution command token sequence passed to the OS process.
         cwd: Working directory in which the command executed.
     """
+    # TODO: should we call it executable_path instead of resolved_target? It may be more clear to users.
     resolved_target: Path
     command: Tuple[str, ...]
     cwd: Path
@@ -874,26 +875,32 @@ class CompletionInstallResult(SerializableModel):
 
     def format_text(self) -> str:
         """Formats installed completion file paths and shell-specific setup hints."""
-        installed_lines = map(
-            lambda item: f"✨ Installed {item.shell} completion script to:\n   {item.path.as_posix()}",
-            self.installed,
+        installed_lines = tuple(
+            map(
+                lambda item: f"✨ Installed {item.shell} completion script to:\n   {item.path.as_posix()}",
+                self.installed,
+            )
         )
-        zsh_note = choose(
-            any(map(lambda item: item.shell == "zsh", self.installed)),
-            (
+        zsh_entry = next(filter(lambda item: item.shell == "zsh", self.installed), None)
+        zsh_note = branch(
+            zsh_entry is not None,
+            lambda: (
                 "\n💡 [NOTE for Zsh]: Ensure your ~/.zshrc contains the following before compinit:\n"
-                "   fpath=(~/.local/share/zsh/site-functions $fpath)\n"
+                f'   fpath=("{zsh_entry.path.parent.as_posix()}" $fpath)\n'  # type: ignore[union-attr]
                 "   autoload -Uz compinit && compinit",
             ),
-            (),
+            lambda: (),
         )
-        nu_note = choose(
-            any(map(lambda item: item.shell in ("nu", "nushell"), self.installed)),
-            (
-                "\n💡 [NOTE for Nushell]: Ensure your ~/.config/nushell/config.nu contains:\n"
-                "   use ~/.config/nushell/completions/drift.nu *",
+        nu_entry = next(filter(lambda item: item.shell in ("nu", "nushell"), self.installed), None)
+        nu_note = branch(
+            nu_entry is not None,
+            lambda: (
+                "\n💡 [NOTE for Nushell]: Nushell 0.99+ automatically loads scripts from "
+                f"'{nu_entry.path.parent.as_posix()}' on startup.\n"  # type: ignore[union-attr]
+                f"   For older Nushell versions, add to your config.nu:\n"
+                f"   source \"{nu_entry.path.as_posix()}\"",  # type: ignore[union-attr]
             ),
-            (),
+            lambda: (),
         )
         return "\n".join(chain(installed_lines, zsh_note, nu_note))
 

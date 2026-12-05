@@ -5,12 +5,20 @@
 This document specifies the technical design, command taxonomy, declarative schema model, and **compiler-based code generation architecture** for **Interactive Tab-Completions** in Drift across `bash`, `zsh`, `fish`, and `nu` / `nushell` (filtering out `hidden=True` error stubs and emitting all `--long` option aliases).
 
 ### Core Architectural Principles:
-1. **Single Source of Truth (`src/drift/cli/schema.py`)**: All commands, flags, descriptions, positional patterns, and choice hints live in a declarative Python schema. Shell scripts and CLI parser backends are compiled programmatically from this data model.
-2. **Rich Interactive Hints**: Shells with interactive menu support (Zsh, Fish, and Nushell) automatically display detailed documentation descriptions for subcommands, options, and fixed choices (e.g. lifecycle hooks, package tiers, manual topics, install methods).
-3. **Dynamic Discovery**: Package names are queried live on `<TAB>` by walking upward from the cwd (or `-C / --directory` in Bash/Zsh/Fish; `$env.PWD` in Nushell) to the nearest workspace root and listing its `src/`. The marker test is generated from `WORKSPACE_ROOT_MARKER_FILE_NAMES` via [`workspace_markers.py`](../../src/drift/cli/completion/workspace_markers.py), so it always matches the CLI's own discovery ([`resolve_drift_workspace_root`](../../src/drift/utils/workspace_root.py)).
-4. **Dual-Mode `new` Command**: Seamlessly accepts free-text for brand-new packages or completes existing folders in `src/` to scaffold missing configuration files.
-5. **Zero-Latency Execution**: Generated shell scripts execute entirely in native shell memory, eliminating Python interpreter startup overhead during `<TAB>`.
-6. **Movable Global Flags**: Options designated in `MOVABLE_GLOBAL_FLAGS` (such as `--json` and `-v/--verbose`) are supported both before and after subcommands across all shell engines and CLI backends.
+1. **Single Source of Truth (`src/drift/cli/schema.py`)**: All commands, flags, descriptions, positional patterns, tier hints, and choice registries live in a declarative Python schema. Shell scripts and CLI parser backends are compiled programmatically from this data model.
+2. **Rich Interactive Hints**: Shells with interactive menu support (Zsh, Fish, and Nushell) automatically display detailed documentation descriptions for subcommands, options, and fixed/dynamic choices (e.g. lifecycle hooks, custom hooks, package tiers, rollback policies, manual topics, install methods).
+3. **Context-Aware, Tier-Aware Dynamic Discovery**: Package names are queried live on `<TAB>` across all 4 shells (including Nushell via `[context: string]`):
+   * Walks upward from `-C / --directory` (unquoted and `~`-expanded) or cwd to the nearest workspace root using markers generated from `WORKSPACE_ROOT_MARKER_FILE_NAMES` via [`workspace_markers.py`](../../src/drift/cli/completion/workspace_markers.py), matching [`resolve_drift_workspace_root`](../../src/drift/utils/workspace_root.py).
+   * Honors `[workspace]` custom directory settings (`source_directory`, `render_directory`, `install_directory`) from `config/drift_workspace.toml` and `config/drift_workspace.local.toml`.
+   * Enumerates subdirectories only and excludes `FORBIDDEN_PACKAGE_NAMES` (matching `WorkspaceConfig.get_package_names_from_dir`).
+   * Routes by command tier: `source` (default), `render` (`stage`, `render-commit`), `install` + `install/state.toml` entries (`uninstall`, `rollback`, `reverse-sync`, `apply`, `install-commit`), `auto_from` (`health`, switches on `--from`), and `auto_from_all` (`hook`, unions `install` + `source` when `--from` is omitted).
+   * Surfaces command-specific extra targets such as `DEFAULT` for `enable` and `disable`.
+4. **Read-Only, Zero-Render Custom Hook Discovery (`SourceType.DYNAMIC_HOOKS`)**: On `drift hook <package> <TAB>`, all 4 shells always offer the 10 built-in `LIFECYCLE_HOOKS` unioned with custom hooks discovered purely read-only:
+   * For compiled tiers (`install/` default or `--from render`), reads the already-compiled `.drift/drift_package.toml` (which already contains merged `.envst.toml`, `.local.toml`, and `drift_package.py` hooks).
+   * For `--from source` (or pre-deploy fallback when `install/<pkg>/.drift/drift_package.toml` does not exist yet), performs a strictly read-only text scan of `src/<pkg>/drift_package*.toml` for literal identifier keys (`^[A-Za-z0-9_-]+$`) under `[hooks.custom.*]`, `[hooks.windows.custom.*]`, `[hooks.custom]`, and `custom.<name> =`, skipping unrendered template placeholders (`${...}`, `{{...}}`) without **ever** rendering templates, executing `drift_package.py`, or decrypting secrets.
+5. **Dual-Mode `new` Command**: Seamlessly accepts free-text for brand-new packages or completes existing folders in `src/` to scaffold missing configuration files.
+6. **Zero-Latency, Injection-Free Execution**: Generated shell scripts execute entirely in native shell memory without Python startup overhead, never invoke `compgen -W` / `eval` on untrusted filenames, and wrap Nushell I/O in `try`/`catch`.
+7. **Movable Global Flags**: Options designated in `MOVABLE_GLOBAL_FLAGS` (`--json`, `-v/--verbose`, `--raw-errors`, `--trace`) are supported both before and after subcommands across all shell engines and CLI backends.
 
 ---
 
@@ -21,29 +29,30 @@ Drift commands are categorized into **8 distinct positional argument patterns**:
 | Category | Positional Pattern | Drift Commands | `<TAB>` Completion Source |
 | :--- | :--- | :--- | :--- |
 | **A. None** | `None` | `init`, `gc`, `repair` | Command flags only |
-| **B. Optional Pkgs** | `[packages...]` | `deploy`, `status`, `diff`, `adopt`, `rollback`, `health`, `plan`, etc. | Dynamic package names from `src/` |
-| **C. Required Pkgs** | `<packages...>` | `uninstall`, `enable`, `disable` | Dynamic package names from `src/` (1+) |
-| **D. Pkg + Hook** | `<package> <hook>` | `hook` | Arg 1: `src/` pkg; Arg 2: lifecycle or custom hook |
+| **B. Optional Pkgs** | `[packages...]` | `deploy`, `status`, `diff`, `adopt`, `plan`, `render`, `stage`, `apply`, `rollback`, `health`, `reverse-sync`, `render-commit`, `install-commit` | Tier-aware dynamic packages (`source`, `render`, `install` + `state.toml`, or `--from`) |
+| **C. Required Pkgs** | `<packages...>` | `uninstall`, `enable`, `disable` | `install` + `state.toml` (`uninstall`), or `DEFAULT` + `src/` (`enable`, `disable`) |
+| **D. Pkg + Hook** | `<package> <hook>` | `hook` | Arg 1: `auto_from_all` pkgs; Arg 2: `LIFECYCLE_HOOKS` + read-only `[hooks.custom*]` |
 | **E. Pkg + Paths** | `<package> <paths...>` | `add` | Arg 1: `src/` pkg; Arg 2+: host paths |
 | **F. New / Existing** | `<package_name>` | `new` | Free-text or existing `src/` folder |
 | **G. Fixed Choices** | `[topic]` / `[shell]` | `help`, `complete` | Static manual topics or shell targets |
 | **H. URL + Dest** | `<git_url> [dest]` | `clone` | Arg 1: free-text URL; Arg 2: directory |
 
 * **Positional Pattern Notes**:
-  * **Category B (`[packages...]`)**: Includes `deploy`, `status`, `diff`, `adopt`, `rollback`, `health`, `plan`, `render`, `stage`, `apply`, `reverse-sync`, `render-commit`, and `install-commit`.
+  * **Tier Routing**: `stage` and `render-commit` query `render/`; `uninstall`, `rollback`, `reverse-sync`, `apply`, and `install-commit` query `install/` unioned with `[packages.*]` from `install/state.toml`; `health` defaults to `install/` and switches on `--from`; `hook` unions `install/` and `src/` unless narrowed by `--from`.
   * **Category F (`new`)**: Accepts either a brand-new package name (free-text) or an existing folder in `src/` to scaffold a missing `drift_package.toml`, alongside `-m/--method` (`symlink`/`copy`) and `-t/--target` (directory).
 
 ---
 
 ## 3. End-to-End System Architecture
 
-* **Single Source of Truth**: [`src/drift/cli/schema.py`](../../src/drift/cli/schema.py) (`CommandSpec`, `OptionSpec`, `CompletionSchema`)
+* **Single Source of Truth**: [`src/drift/cli/schema.py`](../../src/drift/cli/schema.py) (`CommandSpec`, `OptionSpec`, `PositionalSpec`, `CompletionSchema`)
   * **CLI Parser Layer**:
     * [`src/drift/cli/argparse_backend.py`](../../src/drift/cli/argparse_backend.py) (`generate_argparse_parser`)
     * [`src/drift/cli/typer_backend.py`](../../src/drift/cli/typer_backend.py) (`generate_typer_app`)
     * $\rightarrow$ **Router / Dispatcher**: [`src/drift/cli/cli_handlers.py`](../../src/drift/cli/cli_handlers.py) (`DriftCLIContext & handle_*`)
     * $\rightarrow$ **Action Execution**: [`src/drift/cli/actions.py`](../../src/drift/cli/actions.py) (`execute_*`)
   * **Shell Completion Generators**:
+    * [`src/drift/cli/completion/workspace_markers.py`](../../src/drift/cli/completion/workspace_markers.py) (shared marker, layout, and forbidden-name snippets derived from `core.constants`)
     * [`src/drift/cli/completion/bash.py`](../../src/drift/cli/completion/bash.py) (`BashGenerator`)
     * [`src/drift/cli/completion/zsh.py`](../../src/drift/cli/completion/zsh.py) (`ZshGenerator`)
     * [`src/drift/cli/completion/fish.py`](../../src/drift/cli/completion/fish.py) (`FishGenerator`)
@@ -54,24 +63,21 @@ Drift commands are categorized into **8 distinct positional argument patterns**:
 
 ## 4. The Declarative Schema Model (`src/drift/cli/schema.py`)
 
-All completion metadata, hints, and structural relationships are encapsulated in clean Python dataclasses:
+All completion metadata, hints, and structural relationships are encapsulated in Python dataclasses:
 
 ```python
-from dataclasses import dataclass, field
-from enum import Enum, auto
-from typing import List, Optional, Dict, Any, Sequence
-
 class SourceType(Enum):
     NONE = auto()             # No completion / free text
-    DYNAMIC_PACKAGES = auto() # Evaluates live package list (e.g. `ls src/`)
-    FIXED_CHOICES = auto()    # Predefined static Choice items (e.g. hooks, topics, shells)
+    DYNAMIC_PACKAGES = auto() # Tier-aware live package list (src/render/install + state.toml)
+    DYNAMIC_HOOKS = auto()    # LIFECYCLE_HOOKS unioned with read-only [hooks.custom*] scan
+    FIXED_CHOICES = auto()    # Predefined static Choice items (topics, shells)
     FILES = auto()            # Filesystem files
     DIRECTORIES = auto()      # Filesystem directories
 
 @dataclass(frozen=True)
 class Choice:
     value: str
-    description: str          # Interactive hint displayed in Zsh/Fish menus
+    description: str          # Interactive hint displayed in Zsh/Fish/Nushell menus
 
 @dataclass
 class OptionSpec:
@@ -83,144 +89,84 @@ class OptionSpec:
     type: Optional[Any] = None
     required: bool = False
     action: Optional[str] = None
-    choices: List[Choice] = field(default_factory=list) # Predefined allowed values for this option
+    choices: List[Choice] = field(default_factory=list)
     is_directory: bool = False
     is_file: bool = False
     mutex_group: Optional[str] = None
 
 @dataclass
 class PositionalSpec:
-    name: str                 # e.g. "package", "hook_name", "paths"
-    description: str          # Argument description hint
-    source_type: SourceType = SourceType.NONE
-    choices: List[Choice] = field(default_factory=list) # Choices when source_type == FIXED_CHOICES
-    nargs: Optional[str] = None
-    default: Any = None
-    repeatable: bool = False  # True for `packages...` or `paths...`
-    required: bool = True     # False if optional (e.g. `[packages...]`)
-    allow_free_text: bool = False # True for 'new' command
-
-@dataclass
-class CommandSpec:
     name: str
     description: str
-    positionals: List[PositionalSpec] = field(default_factory=list)
-    options: List[OptionSpec] = field(default_factory=list)
-    hidden: bool = False
-
-@dataclass
-class CompletionSchema:
-    cli_name: str
-    description: str
-    global_options: List[OptionSpec]
-    commands: Dict[str, CommandSpec]
+    source_type: SourceType = SourceType.NONE
+    choices: List[Choice] = field(default_factory=list)
+    nargs: Optional[str] = None
+    default: Any = None
+    repeatable: bool = False
+    required: bool = True
+    allow_free_text: bool = False
+    package_tier: Optional[str] = None  # "source", "render", "install", "auto_from", "auto_from_all"
+    extra_choices: List[Choice] = field(default_factory=list)  # e.g. Choice("DEFAULT", ...)
 ```
 
 ### Choice Registries & Movable Global Flags
-
-```python
-LIFECYCLE_HOOKS: List[Choice] = [
-    Choice("probe", "Run pre-flight dynamic requirement probe"),
-    Choice("prepare_source", "Run before reading source templates"),
-    Choice("post_render", "Run after sandbox compilation"),
-    Choice("pre_install", "Run before first-time installation"),
-    Choice("post_install", "Run after successful first-time installation"),
-    Choice("pre_update", "Run before update deployment"),
-    Choice("post_update", "Run after successful update deployment"),
-    Choice("pre_uninstall", "Run before uninstallation"),
-    Choice("post_uninstall", "Run after uninstallation"),
-    Choice("health", "Run runtime health check probe"),
-]
-
-HELP_TOPICS: List[Choice] = [
-    Choice("overall", "High-level architectural model and loop overview"),
-    Choice("package", "Package structure, directory layouts, and configuration"),
-    Choice("src", "Declarative source templates and dot-prefix rules"),
-    Choice("render", "Sandbox rendering zone, compilers, and DAG pipelines"),
-    Choice("install", "State database mechanics, delta staging, and collision guards"),
-    Choice("deploy", "End-to-end composite deployment pipeline, flags, and safeguards"),
-    Choice("fcd", "Fully-Controlled Directories, wild file tracking, and adoption"),
-    Choice("ignore", "PCRE ignore pattern rules and .drift_ignore mechanics"),
-    Choice("drift_package.toml", "Package-level configuration reference"),
-    Choice("drift_workspace.toml", "Workspace-level configuration reference"),
-    Choice("workspace", "Multi-machine workflows, host profiling, and local overrides"),
-    Choice("health", "Package runtime health check probes and hooks"),
-    Choice("rollback", "Transactional WAL rollback recovery and auto-rollback configuration"),
-    Choice("clone", "Workspace cloning, bootstrap self-healing, and legacy migration"),
-    Choice("faq", "Frequently asked questions and troubleshooting guides"),
-]
-
-INSTALL_METHODS: List[Choice] = [
-    Choice("symlink", "Symlink-based deployment (ideal for user dotfiles)"),
-    Choice("copy", "Direct physical copy deployment (ideal for system configs)"),
-]
-
-SHELLS: List[Choice] = [
-    Choice("bash", "GNU Bourne-Again Shell completion script"),
-    Choice("zsh", "Z Shell completion script with rich descriptions"),
-    Choice("fish", "Fish Shell declarative completion script"),
-    Choice("nu", "Nushell custom completion module"),
-    Choice("nushell", "Nushell custom completion module (alias)"),
-]
-
-GLOBAL_OPTIONS: List[OptionSpec] = [
-    OptionSpec(["-C", "--directory"], "Run in <directory> instead of current working directory", takes_value=True, is_directory=True),
-    OptionSpec(["-v", "--verbose"], "Enable verbose (DEBUG) logging output"),
-    OptionSpec(["--json"], "Output results in structured machine-readable JSON format"),
-    OptionSpec(["--raw-errors"], "Bypass CLI error boundary to print raw exceptions and full stack trace", dest="raw_errors"),
-    OptionSpec(["--trace"], "Enable trace/debug logging and bypass CLI error boundary for full stack traces", dest="trace"),
-]
-
-MOVABLE_GLOBAL_FLAGS: List[str] = [
-    "--json",
-    "-v",
-    "--verbose",
-    "--raw-errors",
-    "--trace",
-]
-```
+* `LIFECYCLE_HOOKS`: `probe`, `prepare_source`, `post_render`, `pre_install`, `post_install`, `pre_update`, `post_update`, `pre_uninstall`, `post_uninstall`, `health`.
+* `PACKAGE_TIERS`: `install`, `render`, `source`.
+* `ROLLBACK_POLICIES`: `auto`, `always`, `yes`, `never`, `no`.
+* `HELP_TOPICS`: `overall`, `package`, `src`, `render`, `install`, `deploy`, `fcd`, `ignore`, `drift_package.toml`, `drift_workspace.toml`, `workspace`, `health`, `rollback`, `clone`, `faq`.
+* `INSTALL_METHODS`: `symlink`, `copy`.
+* `SHELLS`: `bash`, `zsh`, `fish`, `nu`, `nushell`.
+* `GLOBAL_OPTIONS`: `-C/--directory`, `-v/--verbose`, `--json`, `--raw-errors`, `--trace`.
+* `MOVABLE_GLOBAL_FLAGS`: `--json`, `-v`, `--verbose`, `--raw-errors`, `--trace`.
 
 ---
 
 ## 5. Shell Code Generators (`src/drift/cli/completion/`)
 
-The generator suite translates `CompletionSchema` into native shell completion scripts:
-
 ### 1. Bash Generator (`src/drift/cli/completion/bash.py`)
-- Employs standard `_init_completion` and `compgen` builtins.
-- Implements `_drift_packages()` helper scanning `src/` dynamically with `-C / --directory` and upward workspace root detection.
-- Generates command parsing loops and positional argument tracking based on `pos_count`.
+* **Injection-Free Filtering**: Never calls `compgen -W` (which evaluates word strings through shell expansion); uses pure-Bash `_drift_add_words` / `_drift_filter_stdin` and guards `compopt -o filenames` for macOS Bash 3.2 compatibility.
+* **Accurate Command-Line Parsing**: Uses `_init_completion -s` when available and includes a Bash 3.2 fallback rejoining `=`-split tokens; handles `-C <dir>` / `--directory=<dir>` / `-C<dir>` before subcommand, `--opt=val`, short-flag clusters (e.g. `-vm`), `--` end-of-options, `-h`/`--help`, and `mutex_group` suppression.
+* **Zero-Fork Root Walk & Read-Only Discovery**: Unquotes/`~`-expands `-C`, walks upward using `${_cur_path%/*}`, honors `[workspace]` custom directories, enumerates directories only excluding `FORBIDDEN_PACKAGE_NAMES`, merges `install/state.toml`, surfaces `DEFAULT` for `enable`/`disable`, and scans custom hooks read-only via `_drift_hooks()`.
 
 ### 2. Zsh Generator (`src/drift/cli/completion/zsh.py`)
-- Uses native Zsh `compsys` with `#compdef drift`, `_arguments -C -s`, and state transitions (`1: :->command`, `*:: :->args`).
-- Emits dedicated choice functions (e.g. `_drift_hook_name_choices()`, `_drift_topic_choices()`) rendering multi-column interactive selection menus with colon-separated documentation (`value:Description`).
+* **Dual-Mode Registration**: Emits `#compdef drift` at line 1 for `fpath` autoloading AND a guarded footer (`if [[ "$funcstack[1]" == "_drift" ]]; then _drift "$@"; elif (( $+functions[compdef] )); then compdef _drift drift; fi`) so `eval "$(drift complete zsh)"` also registers cleanly.
+* **Strict `_arguments` Specs**: Uses outer `_arguments -C -s -S -A "-*"`, captures `drift_dir` before inner subcommand `_arguments -s -S`, annotates value-taking options with `=` (long) and `+` (short), enforces `mutex_group` exclusions (e.g. `'(-t --template -s --system)-t['`), propagates `ret=1`, and escapes `\` first in `_escape_zsh_desc`.
+* **Native Zsh Discovery**: Uses native glob qualifiers (`"$target_dir"/*(N/:t)`) with zero external `ls` forks, passes package names via `_wanted ... compadd -a -- pkgs` (immune to `:` in descriptions), invokes zero-arg wrapper functions (`_drift_packages_source`, `_drift_packages_enable`, `_drift_hooks`), and deduplicates choice registries.
 
 ### 3. Fish Generator (`src/drift/cli/completion/fish.py`)
-- Emits declarative `complete -c drift` rules with condition predicates (`__fish_use_subcommand` and `__fish_seen_subcommand_from`).
-- Defines `__drift_packages` helper and registers positional completions via token counting tests (`test (count (commandline -poc)) -eq N`).
+* **Accurate Pure-Fish Context Helpers**: Replaces Fish's built-in `__fish_use_subcommand` / `__fish_seen_subcommand_from` / raw token counting with `__drift_subcommand`, `__drift_is_root`, `__drift_using_command`, `__drift_pos_count`, `__drift_first_pos`, `__drift_drift_dir`, `__drift_from_tier`, and `__drift_not_seen_mutex` (immune to `-C <dir>`, colliding topic/package names, and `--`).
+* **Clean Quoting & Single-Rule Choice Menus**: Escapes `\`, `$`, `"` in double-quoted `-d "..."` (without corrupting `'`), emits deduplicated `__drift_choices_<name>` helper functions referenced from a single `complete -x -a "(__drift_choices_<name>)"` rule (avoiding duplicate `-d` overrides), and omits stray `-r` on positional directory rules (`clone`).
 
 ### 4. Nushell Generator (`src/drift/cli/completion/nushell.py`)
-- Emits strongly-typed Nushell `export extern "drift ..."` command declarations with long and short flag bindings (`--force(-f)`).
-- Defines custom completer commands (`def "nu-complete drift-packages" []`, `def "nu-complete drift-shells" []`) returning record lists with `{ value: "...", description: "..." }` for rich dropdown menus.
-- Binds completers to positional parameters (`string@"nu-complete drift-packages"`).
+* **Native Autoload & `--help` Pass-Through**: Declares `export extern "drift"` (not `"main"`) so the generated file works directly inside Nushell's native autoload directory (`autoload/drift.nu`) and via `source`. Intentionally omits `--help(-h)` from `extern` blocks so `drift --help` and `drift <subcmd> --help` pass through to the real Drift executable.
+* **Context-Aware Dynamic Completers**: All dynamic package and hook completers take `[context: string]`, tokenize and parse `-C`/`--directory`, `--from`, and `<package>`, read `[workspace]` and `install/state.toml` via native `from toml` (with read-only line-scan fallback for unrendered `.envst.toml` templates), wrap all filesystem/TOML I/O in `try`/`catch`, and use strongly-typed annotations (`: directory`, `: int`, `: number`, `...rest`).
+* **Static `extern` Boundary Note**: Nushell dispatches `export extern "drift <subcmd>"` when `<subcmd>` immediately follows `drift`. Movable global flags placed *after* `<subcmd>` (e.g. `drift deploy -v <TAB>`) are fully completed; flags placed *before* `<subcmd>` match only the root `export extern "drift"`.
 
 ---
 
 ## 6. User Integration & Execution (`drift complete`)
 
-The `drift complete` command prints or directly installs compiled shell completion scripts:
+The `drift complete` command prints or atomically installs LF-only (`\n`) shell completion scripts:
 
-### A. Automatic File Installation (`--install` / `-i`)
-Automatically writes completion scripts into standard user-level XDG directories (no `sudo` required):
+### A. Active Shell Detection (`detect_active_shell`)
+When `<shell>` is omitted, Drift checks live interactive shell variables **first** (`NU_VERSION`, `FISH_VERSION`, `ZSH_VERSION`, `BASH_VERSION`), then falls back to `$SHELL`'s executable stem (e.g. `nu.exe` $\rightarrow$ `nu`), and defaults to `bash`.
+
+### B. Automatic File Installation (`--install` / `-i`)
+Writes completion scripts atomically (via temporary file + `os.replace`, never following destination symlinks, always using LF line endings) into standard XDG/OS user directories (no `sudo` required):
+* **Bash**: `${BASH_COMPLETION_USER_DIR:-${XDG_DATA_HOME:-~/.local/share}/bash-completion}/completions/drift`
+* **Zsh**: `${XDG_DATA_HOME:-~/.local/share}/zsh/site-functions/_drift`
+* **Fish**: `${XDG_CONFIG_HOME:-~/.config}/fish/completions/drift.fish`
+* **Nushell**: Native `autoload/drift.nu` (`~/.config/nushell/autoload/drift.nu` or `$XDG_CONFIG_HOME/nushell/autoload/drift.nu` on Linux, `~/Library/Application Support/nushell/autoload/drift.nu` on macOS when `XDG_CONFIG_HOME` is unset, `%APPDATA%\nushell\autoload\drift.nu` on Windows).
+
 ```bash
-drift complete --install          # Installs completion scripts for all supported shells (bash, zsh, fish, nu)
-drift complete nu --install       # Installs to ~/.config/nushell/completions/drift.nu
+drift complete --install          # Installs completion scripts for all canonical shells (bash, zsh, fish, nu)
+drift complete nu --install       # Installs directly into Nushell's user autoload directory
 drift complete fish --install     # Installs to ~/.config/fish/completions/drift.fish
 drift complete bash --install     # Installs to ~/.local/share/bash-completion/completions/drift
 drift complete zsh --install      # Installs to ~/.local/share/zsh/site-functions/_drift
 ```
 
-### B. Dynamic Startup Evaluation (Shell RC)
+### C. Dynamic Startup Evaluation (Shell RC)
 ```bash
 # Bash setup (~/.bashrc):
 eval "$(drift complete bash)"
@@ -231,10 +177,11 @@ eval "$(drift complete zsh)"
 # Fish setup (~/.config/fish/config.fish):
 drift complete fish | source
 
-# Nushell setup (~/.config/nushell/config.nu):
-use ~/.config/nushell/completions/drift.nu *
+# Nushell setup (Nushell 0.99+ autoloads autoload/drift.nu automatically;
+# for older Nushell versions, add to config.nu):
+source "~/.config/nushell/autoload/drift.nu"
 
-# Auto-detect from $SHELL:
+# Auto-detect active shell:
 drift complete
 
 # Machine-readable JSON output:

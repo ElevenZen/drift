@@ -614,7 +614,7 @@ def handle_complete(
     shell: Optional[str] = None,
     install: bool = False
 ) -> None:
-    """Generate or install interactive shell tab-completion scripts for bash, zsh, or fish."""
+    """Generate or install interactive shell tab-completion scripts for bash, zsh, fish, or nu."""
     cli_ctx = _extract_cli_context(ctx)
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         execute_complete(shell=shell, install=install, json_mode=cli_ctx.json_mode)

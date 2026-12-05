@@ -20,8 +20,8 @@
 ## 3. Module & Public API Catalog
 
 ### [`schema.py`](schema.py) — Single Source of Truth CLI & Completion Schema
-* `SourceType(Enum)`: `NONE`, `DYNAMIC_PACKAGES`, `FIXED_CHOICES`, `FILES`, `DIRECTORIES`.
-* `Choice(value: str, description: str)`, `OptionSpec`, `PositionalSpec`, `CommandSpec`, `CompletionSchema`.
+* `SourceType(Enum)`: `NONE`, `DYNAMIC_PACKAGES`, `DYNAMIC_HOOKS`, `FIXED_CHOICES`, `FILES`, `DIRECTORIES`.
+* `Choice(value: str, description: str)`, `OptionSpec`, `PositionalSpec` (including `package_tier` and `extra_choices`), `CommandSpec`, `CompletionSchema`.
 * `build_completion_schema() -> CompletionSchema`: Declarative registry of all global options, movable flags (`--json`, `-v/--verbose`, `--raw-errors`, `--trace`), high-level commands, and low-level primitive commands (with `hidden=True` commands such as the `install` guidance stub excluded from shell completion generators).
 
 ### [`cli_handlers.py`](cli_handlers.py) & [`actions.py`](actions.py) — Unified Command Routing & Execution
@@ -42,10 +42,12 @@
 * `get_help_page(topic: Optional[str]) -> str` & `print_help_document(topic: Optional[str] = None) -> None`: Loads and renders markdown manuals from [`help_docs/`](help_docs/) (`overall.md`, `package.md`, `src.md`, `render.md`, `install.md`, `deploy.md`, `fcd.md`, `ignore.md`, `drift_package_toml.md`, `drift_workspace_toml.md`, `workspace.md`, `health.md`, `rollback.md`, `clone.md`, `faq.md`).
 
 ### [`completion/`](completion/) — Shell Tab-Completion Generators & Installer (`drift complete`)
+* [`completion/workspace_markers.py`](completion/workspace_markers.py): Single-source-of-truth shell snippet helpers derived from `core.constants` (workspace markers, config paths, `FORBIDDEN_PACKAGE_NAMES`, `.drift/drift_package.toml`, `state.toml`).
+* [`completion/bash.py`](completion/bash.py), [`completion/zsh.py`](completion/zsh.py), [`completion/fish.py`](completion/fish.py), [`completion/nushell.py`](completion/nushell.py): Schema-compiled generators supporting tier-aware dynamic package discovery (with `[workspace]` overrides, `install/state.toml`, and `DEFAULT`), read-only zero-render custom hook scanning (`DYNAMIC_HOOKS`), `mutex_group` exclusions, Bash 3.2-safe injection-free completion, Zsh dual-mode `fpath` + `eval` registration, Fish pure-Fish context helpers, and Nushell `export extern "drift"` autoload + `[context: string]` completers without hijacking `--help`.
 * [`completion/completion_ops.py`](completion/completion_ops.py) (re-exported via thin [`completion/__init__.py`](completion/__init__.py) facade):
-  * `generate_completion_script(shell: str, schema: Optional[CompletionSchema] = None) -> str`: Compiles native tab-completion scripts for `bash` (`BashGenerator`), `zsh` (`ZshGenerator`), `fish` (`FishGenerator`), and `nu` / `nushell` (`NushellGenerator`) from a single unified shell spec table (`_SHELL_SPECS`).
-  * `detect_active_shell() -> str` & `get_default_completion_path(shell: str) -> Path`: Resolves the active interactive shell (`.stem.lower()` on `$SHELL` + `$NU_VERSION`, defaulting to `bash`) and standard user-level completion destination under `$HOME`.
-  * `render_completion_script(shell=None, schema=None) -> CompletionScriptResult` & `install_completion_scripts(shell=None, schema=None) -> CompletionInstallResult` (using models from [`../models/workspace_models.py`](../models/workspace_models.py)): Typed `SerializableModel` entry points invoked by `execute_complete`, deduplicating canonical shells (`CANONICAL_COMPLETION_SHELLS`) during `--install` and formatting post-install Zsh (`fpath`) and Nushell (`use ...`) setup hints via `.format_text()`.
+  * `generate_completion_script(shell: str, schema: Optional[CompletionSchema] = None) -> str`: Compiles native tab-completion scripts for `bash`, `zsh`, `fish`, and `nu` / `nushell` via `_resolve_shell_spec()` (canonicalizing aliases/case to `bash`/`zsh`/`fish`/`nu` and rejecting empty strings).
+  * `detect_active_shell() -> str` & `get_default_completion_path(shell: str) -> Path`: Detects the active shell by prioritizing live session env vars (`NU_VERSION`, `FISH_VERSION`, `ZSH_VERSION`, `BASH_VERSION`) before login `$SHELL`, and resolves XDG/OS-aware install destinations (`BASH_COMPLETION_USER_DIR`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, and native Nushell `autoload/drift.nu` across Linux/macOS/Windows).
+  * `render_completion_script(shell=None, schema=None) -> CompletionScriptResult` & `install_completion_scripts(shell=None, schema=None) -> CompletionInstallResult` (using models from [`../models/workspace_models.py`](../models/workspace_models.py)): Typed `SerializableModel` entry points invoked by `execute_complete`, installing atomically with LF-only bytes (never following symlinks, refusing directory collisions), deduplicating canonical shells (`CANONICAL_COMPLETION_SHELLS`), and formatting dynamic Zsh (`fpath`) and Nushell (`autoload` + `source`) setup hints via `.format_text()`.
 
 ---
 

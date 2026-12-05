@@ -89,7 +89,7 @@ pip install --user .
 Drift features built-in, zero-latency tab-completion generators for **Bash**, **Zsh**, **Fish**, and **Nushell** with rich inline documentation hints and dynamic package discovery.
 
 ### Automatic Installation (Standard User Directories)
-Run `drift complete --install` to automatically install completion scripts for all supported shells into standard user directories (`~/.local/share/bash-completion/completions/drift`, `~/.local/share/zsh/site-functions/_drift`, `~/.config/fish/completions/drift.fish`, `~/.config/nushell/completions/drift.nu`), or specify a single shell (e.g. `drift complete nu --install`):
+Run `drift complete --install` to automatically install completion scripts for all supported shells into standard XDG/OS user directories (`~/.local/share/bash-completion/completions/drift`, `~/.local/share/zsh/site-functions/_drift`, `~/.config/fish/completions/drift.fish`, and Nushell's native `autoload/drift.nu`), or specify a single shell (e.g. `drift complete nu --install`):
 ```bash
 drift complete --install
 ```
@@ -109,7 +109,7 @@ Alternatively, evaluate or source completions in your shell configuration:
     ```fish
     drift complete fish | source
     ```
-*   **Nushell** (`~/.config/nushell/config.nu`):
+*   **Nushell** (Nushell 0.99+ automatically loads `autoload/drift.nu`; for older versions, add to `config.nu`):
     ```nu
-    use ~/.config/nushell/completions/drift.nu *
+    source "~/.config/nushell/autoload/drift.nu"
     ```
