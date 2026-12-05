@@ -5,9 +5,7 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Pipeline Architecture:
-    1. Scalar & Tokenization Primitives
-       ├─ _parse_single_timeout: parses positive finite numbers or disable sentinels
-       │    (False, -1, '-1', '-1.0', 'false', 'none', 'disable') -> Optional[float].
+    1. Tokenization & Raw Command Primitives
        ├─ _split_hook_command_tokens: shlex tokenization with posix=True for
        │    [hooks] / [hooks.custom] and posix=False (with _strip_outer_quotes)
        │    for [hooks.windows] / [hooks.windows.custom].
@@ -30,8 +28,8 @@ Pipeline Architecture:
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
-    Layer 1: Scalar Parsers, Tokenization & Path Containment Helpers
-        TokenizedRawCommand, _parse_single_timeout, _strip_outer_quotes,
+    Layer 1: Tokenization & Path Containment Helpers
+        TokenizedRawCommand, _strip_outer_quotes,
         _split_hook_command_tokens, _format_drift_hooks_isolation_error,
         _is_valid_internal_relpath, _raw_hook_item_to_str,
         _validate_raw_hook_value, _normalize_raw_hook_commands
@@ -51,7 +49,6 @@ import dataclasses
 from dataclasses import dataclass
 from enum import Enum
 from itertools import chain, starmap
-import math
 import os
 from pathlib import Path
 import shlex
@@ -68,6 +65,7 @@ from ..core.mixins import AlwaysTruthy
 from ..utils.config_utils import (
     capture_config_error,
     check_bool_fields,
+    check_is_valid_hook_timeout,
     partition_config_outcomes,
 )
 from ..utils.func_utils import branch, choose, when_none, when_not_none
@@ -87,48 +85,12 @@ TokenizedRawCommand = Tuple[str, Tuple[str, ...]]
 
 _INSTALLATION_HOOK_NAME_SET: FrozenSet[str] = frozenset(INSTALLATION_HOOK_NAMES)
 _DISABLED_HOOK_KEYWORDS: FrozenSet[str] = frozenset({"", "disable", "disabled"})
-_DISABLED_TIMEOUT_STRINGS: FrozenSet[str] = frozenset({"false", "none", "disable"})
 _INVALID_DIR_EXE_TOKENS: FrozenSet[str] = frozenset({"~", ".", ".."})
 
 
 # =============================================================================
-# Layer 1: Scalar Parsers, Tokenization & Path Containment Helpers
+# Layer 1: Tokenization & Path Containment Helpers
 # =============================================================================
-
-def _parse_single_timeout(
-    raw_val: Any,
-    label: str,
-    package_name: str,
-) -> Optional[float]:
-    """Parses a hook timeout into a positive finite float, or None when explicitly disabled.
-
-    Accepted disable values: `False`, `-1`, or case-insensitive `'false'`, `'none'`, `'disable'` (and `'-1'`, `'-1.0'`).
-    All other booleans (`True`), zero, negative numbers (`!= -1`), non-finite floats, and unknown strings raise ConfigError.
-    """
-    invalid_msg = (
-        f"{label} must be a positive number, false, -1, or one of 'false'/'none'/'disable' "
-        f"for package '{package_name}', got {raw_val!r}."
-    )
-    if raw_val is False:
-        return None
-    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float, str)):
-        raise ConfigError(invalid_msg)
-    if isinstance(raw_val, str):
-        stripped = raw_val.strip().lower()
-        if stripped in _DISABLED_TIMEOUT_STRINGS:
-            return None
-        if stripped in ("-1", "-1.0"):
-            return None
-    elif raw_val == -1:
-        return None
-
-    try:
-        val = float(raw_val)
-    except ValueError as e:
-        raise ConfigError(invalid_msg) from e
-    if not math.isfinite(val) or val <= 0:
-        raise ConfigError(invalid_msg)
-    return val
 
 
 def _strip_outer_quotes(token: str) -> str:
@@ -760,9 +722,7 @@ class HookSpec(AlwaysTruthy):
             lambda: f"Hook '{label_name}' must contain at least one command for package '{pkg_name}'.",
             lambda: None,
         )
-        is_valid_timeout = self.timeout is None or (
-            isinstance(self.timeout, float) and math.isfinite(self.timeout) and self.timeout > 0
-        )
+        is_valid_timeout = check_is_valid_hook_timeout(self.timeout)
         timeout_err = branch(
             is_valid_timeout,
             lambda: None,

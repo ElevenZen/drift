@@ -146,7 +146,7 @@ APP_DATA_DIR = "${HOME}/.local/share/${drift_package_name}"
 # All hooks run in user space with full environment variable inheritance (all 6 tiers).
 # If a hook command requires root privileges, use 'sudo' explicitly inside the hook script.
 # Package-wide scalar hook defaults (accept native bool/number or ${VAR}-stitched strings):
-timeout = 120          # Seconds (positive number), or false / -1 / "none" / "disable" to disable timeout
+timeout = 120          # Optional seconds (positive number), or false / -1 / "none" / "disable" to disable (defaults to [settings] hook_timeout, or unlimited)
 preflight_check = true
 # Control whether installation hook failure is treated as a fatal deployment error requiring rollback (default: true).
 failure_is_fatal = true

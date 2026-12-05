@@ -531,7 +531,7 @@ def build_completion_schema() -> CompletionSchema:
                 options=[
                     OptionSpec(
                         flags=["-t", "--timeout"],
-                        description="Custom execution timeout in seconds per probe, or -1 to disable timeout (default: package hook timeout or 120s)",
+                        description="Custom execution timeout in seconds per probe, or -1 to disable timeout (default: package/workspace hook timeout, or unlimited)",
                         takes_value=True,
                         type=float,
                         default=None

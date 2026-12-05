@@ -43,7 +43,7 @@ target_directory = "~/.config/tmux"
 # Path to executable probe script (relative to package root, e.g. inside drift_hooks/)
 health = "drift_hooks/health_check.sh"
 
-# Timeout in seconds for the probe execution (optional, default 120)
+# Timeout in seconds for the probe execution (optional; defaults to [settings] hook_timeout, or unlimited)
 timeout = 15
 ```
 

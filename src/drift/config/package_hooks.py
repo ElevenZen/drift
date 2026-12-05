@@ -531,6 +531,7 @@ class PackageHooks(AlwaysTruthy):
         data: Dict[str, Any],
         ctx: PackageContext,
         tier: PackageTier = PackageTier.SOURCE,
+        default_timeout: Optional[float] = None,
     ) -> "PackageHooks":
         """Parses, validates, and resolves a tier-bound PackageHooks instance from a `[hooks]` dictionary."""
         if not isinstance(ctx, PackageContext):
@@ -543,7 +544,7 @@ class PackageHooks(AlwaysTruthy):
 
         return cls.create(
             ctx=ctx,
-            specs=compile_hook_specs_from_dict(data, ctx=ctx, tier=tier),
+            specs=compile_hook_specs_from_dict(data, ctx=ctx, tier=tier, default_timeout=default_timeout),
             tier=tier,
         )
 

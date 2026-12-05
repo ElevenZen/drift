@@ -66,7 +66,7 @@ install_method = "{install_method}"  # Options: "symlink" (symlink) or "copy" (p
 # If you want to install hook files or files needed by hooks, create a symlink inside 'drift_hooks/'.
 # Drift automatically resolves and renders matching template files into .drift/hooks/ before executing hooks.
 [hooks]
-# timeout             = 120          # Default scalar timeout in seconds across hooks
+# timeout             = false        # Hook timeout in seconds (e.g. 120); omit to inherit [settings] hook_timeout (default: false / unlimited), or set false/-1/"none"/"disable" to disable
 # preflight_check     = true         # Default pre-flight binary/path existence verification
 # failure_is_fatal    = true         # Default rollback fatality for installation hooks (pre/post_install, pre/post_update)
 # probe               = "drift_hooks/check_deps.sh" # Pre-flight requirement check (Exit 0 = Met, Exit != 0 = Unmet)

@@ -7,7 +7,7 @@ This document provides a comprehensive reference for all global workspace config
 1. **Directory Topology & Defaults (`[workspace]`)**: Relative locations of source templates (`src/`), compilation sandbox (`render/`), deployment database (`install/`), backup archive (`backup/`), global default destination path (`default_target_directory`), default install method (`default_install_method = "symlink" | "copy"`), and custom Python workspace hooks (`hook_file`).
 2. **Unified 6-Tier Environment Variables & `[secrets]` (`[env]`, `[secrets]`)**: Symmetrical workspace variables across 4 sub-tables (`[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`) plus in-memory secret decryption (`[secrets]` / `config/secrets.env`), evaluated via Kahn's topological sort algorithm with cyclic dependency detection, host fact injection, and cross-section referencing.
 3. **Template Rendering Engine DAGs (`[render.<name>]`)**: Multi-level template compilation engines (e.g. `envsubst`, `mustache`, `jinja2`) with dependency resolution and `.drift/render/` sandboxing.
-4. **Behavioral Settings (`[settings]`)**: Global workspace runtime flags including non-interactive hook environment injection, source hook executable normalization (`ensure_hooks_executable_in_src`), Windows symlink opt-in (`enable_symlink_on_windows`), hook output decoding (`hook_output_encoding`), auto-rollback policy (`rollback`), and optional Git identity configuration (`git_user_name`, `git_user_email`).
+4. **Behavioral Settings (`[settings]`)**: Global workspace runtime flags including non-interactive hook environment injection, source hook executable normalization (`ensure_hooks_executable_in_src`), Windows symlink opt-in (`enable_symlink_on_windows`), hook output decoding (`hook_output_encoding`), optional workspace-wide default hook timeout (`hook_timeout`), auto-rollback policy (`rollback`), and optional Git identity configuration (`git_user_name`, `git_user_email`).
 5. **Active Packages Registry (`[packages.enable]`)**: Declarative enablement and disablement of package folders, supporting explicit keys and fallback `DEFAULT = true | false`.
 6. **Dynamic Python Workspace Hooks (`drift_workspace.py`)**: Programmatic preprocessor executed before variable stitching—the best place to dynamically download global configuration or secrets from remote servers and inject them into `[env.default]` / `[env.secrets]`.
 
@@ -151,6 +151,11 @@ render_command = "mustache %i %s"
 
 # Character encoding used to decode hook stdout/stderr ("system" uses locale encoding, or explicit codec like "utf-8").
 # hook_output_encoding = "system"
+
+# Workspace-wide default timeout in seconds for all lifecycle, custom, and health hooks (default: false / unlimited).
+# Set a positive number (e.g. 120) to enforce a global timeout, or false / -1 / "none" / "disable" to disable.
+# Can be overridden per package via [hooks] timeout, per hook via [hooks.<name>] timeout, or on CLI via 'drift health --timeout'.
+# hook_timeout = false
 
 # Optional Git identity for render/ and install/ auto-commits.
 # Useful on machines without a global Git user or to use a separate identity.

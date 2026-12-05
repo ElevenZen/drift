@@ -8,8 +8,9 @@ Pipeline Architecture:
     1. Section Parsing & Normalization (SettingsConfig & WorkspaceSectionConfig)
        ├─ SettingsConfig.from_dict / create -> validate: parses `[settings]`
        │    (`hook_inject_non_interactive_envs`, `ensure_hooks_executable_in_src`,
-       │    `enable_symlink_on_windows`, `hook_output_encoding`, `git_user_name`,
-       │    `git_user_email`, `rollback`) using `_normalize_hook_output_encoding`,
+       │    `enable_symlink_on_windows`, `hook_output_encoding`, `hook_timeout`,
+       │    `git_user_name`, `git_user_email`, `rollback`) using
+       │    `_normalize_hook_output_encoding`, `parse_hook_timeout`,
        │    `_normalize_settings_rollback`, and `_parse_optional_settings_str`.
        └─ WorkspaceSectionConfig.from_dict / create -> validate: parses `[workspace]`
             (`source_directory`, `render_directory`, `install_directory`,
@@ -41,8 +42,8 @@ Layers (ordered bottom-up by dependency):
     Layer 2: Workspace Section & Settings Models
         SettingsConfig
             - Fields: hook_inject_non_interactive_envs, ensure_hooks_executable_in_src,
-              enable_symlink_on_windows, hook_output_encoding, git_user_name,
-              git_user_email, rollback
+              enable_symlink_on_windows, hook_output_encoding, hook_timeout,
+              git_user_name, git_user_email, rollback
             - create(), validate(), from_dict()
         WorkspaceSectionConfig
             - Fields: source_directory, render_directory, install_directory,
@@ -120,10 +121,12 @@ from ..utils.config_utils import (
     capture_config_error,
     check_bool_fields,
     check_field_types,
+    check_is_valid_hook_timeout,
     get_nested_from,
     load_known_table_fields,
     parse_bool_value,
     parse_config_path,
+    parse_hook_timeout,
     parse_optional_config_path,
     partition_config_outcomes,
     validate_known_keys,
@@ -188,6 +191,7 @@ class SettingsConfig(AlwaysTruthy):
         "ensure_hooks_executable_in_src",
         "enable_symlink_on_windows",
         "hook_output_encoding",
+        "hook_timeout",
         "git_user_name",
         "git_user_email",
         "rollback",
@@ -197,6 +201,7 @@ class SettingsConfig(AlwaysTruthy):
     ensure_hooks_executable_in_src: bool = True
     enable_symlink_on_windows: bool = False
     hook_output_encoding: str = field(default_factory=lambda: locale.getpreferredencoding(False) or "utf-8")
+    hook_timeout: Optional[float] = None
     git_user_name: Optional[str] = None
     git_user_email: Optional[str] = None
     rollback: RollbackPolicy = RollbackPolicy.AUTO
@@ -212,16 +217,18 @@ class SettingsConfig(AlwaysTruthy):
         ensure_hooks_executable_in_src: bool = True,
         enable_symlink_on_windows: bool = False,
         hook_output_encoding: Any = "system",
+        hook_timeout: Any = None,
         git_user_name: Optional[str] = None,
         git_user_email: Optional[str] = None,
         rollback: Any = RollbackPolicy.AUTO,
     ) -> "SettingsConfig":
-        """Normalizes raw encoding and rollback values, then constructs a validated SettingsConfig."""
+        """Normalizes raw encoding, timeout, and rollback values, then constructs a validated SettingsConfig."""
         return cls(
             hook_inject_non_interactive_envs=hook_inject_non_interactive_envs,
             ensure_hooks_executable_in_src=ensure_hooks_executable_in_src,
             enable_symlink_on_windows=enable_symlink_on_windows,
             hook_output_encoding=_normalize_hook_output_encoding(hook_output_encoding),
+            hook_timeout=parse_hook_timeout(hook_timeout, "hook_timeout", "under [settings]", allow_none=True),
             git_user_name=git_user_name,
             git_user_email=git_user_email,
             rollback=_normalize_settings_rollback(rollback),
@@ -232,6 +239,7 @@ class SettingsConfig(AlwaysTruthy):
         - `hook_inject_non_interactive_envs`, `ensure_hooks_executable_in_src`, and `enable_symlink_on_windows`
           must be strict `bool` instances.
         - `hook_output_encoding` must be a non-empty, trimmed, valid Python codec name (not raw `'system'`).
+        - `hook_timeout` must be `None` or a positive finite `float`.
         - `git_user_name` and `git_user_email` must each be `None` or a `str`.
         - `rollback` must be a `RollbackPolicy` enum instance.
         Collects all independent errors and raises ConfigError.
@@ -266,6 +274,14 @@ class SettingsConfig(AlwaysTruthy):
                 )
             return None
 
+        timeout_err = branch(
+            check_is_valid_hook_timeout(self.hook_timeout),
+            lambda: None,
+            lambda: (
+                "hook_timeout under [settings] must be a positive finite float or None, "
+                f"got {self.hook_timeout!r}."
+            ),
+        )
         opt_str_errs = map(
             lambda f: branch(
                 getattr(self, f) is None or isinstance(getattr(self, f), str),
@@ -279,7 +295,7 @@ class SettingsConfig(AlwaysTruthy):
             lambda: None,
             lambda: f"rollback under [settings] must be a RollbackPolicy enum instance, got {type(self.rollback).__name__}.",
         )
-        errors = tuple(filter(None, chain(bool_errs, (_check_encoding(),), opt_str_errs, (rollback_err,))))
+        errors = tuple(filter(None, chain(bool_errs, (_check_encoding(), timeout_err), opt_str_errs, (rollback_err,))))
         if errors:
             raise ConfigError("\n".join(errors))
 
@@ -313,6 +329,7 @@ class SettingsConfig(AlwaysTruthy):
                     context="[settings] enable_symlink_on_windows",
                 ),
                 "hook_output_encoding": lambda v: _normalize_hook_output_encoding(when_none(v, "system")),
+                "hook_timeout": lambda v: parse_hook_timeout(v, "'hook_timeout' in [settings]", allow_none=True),
                 "git_user_name": lambda v: _parse_optional_settings_str(v, "git_user_name"),
                 "git_user_email": lambda v: _parse_optional_settings_str(v, "git_user_email"),
                 "rollback": lambda v: _normalize_settings_rollback(when_none(v, RollbackPolicy.AUTO)),

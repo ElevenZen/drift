@@ -443,9 +443,6 @@ DRY_RUN_ENABLED_HOOKS = (
     "prepare_source",
 )
 
-DEFAULT_HOOK_TIMEOUT: float = 120.0
-DEFAULT_HOOK_TIMEOUT_SECONDS: float = DEFAULT_HOOK_TIMEOUT
-
 IN_TEST_MODE: bool = os.environ.get("drift_test_mode", os.environ.get("DRIFT_TEST_MODE", "0")) == "1"
 
 DEFAULT_HOOK_COMMON_ENVS: Dict[str, str] = {

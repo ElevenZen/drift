@@ -745,13 +745,71 @@ exit 0
                 self.assertEqual(parsed["packages"][0]["status"], "HEALTHY")
                 self.assertIn(f"EXT_CWD={pkg_ext_install.as_posix()}", parsed["packages"][0]["stdout"])
 
-        # Invalid CLI timeout values (0, -2) exit with code 2 on both backends
+        # Invalid CLI timeout values (0, -2) exit with code 2 on both backends and emit a clean error without empty package context
         for bad_to in ("0", "-2"):
             for runner in (main, run_argparse_cli):
-                with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with patch("sys.stdout", StringIO()) as out_bad, patch("sys.stderr", StringIO()) as err_bad:
                     with self.assertRaises(SystemExit) as cm_bad_to:
                         runner(["-C", self.drift_root.as_posix(), "health", pkg_ext, "--timeout", bad_to])
                     self.assertEqual(cm_bad_to.exception.code, 2)
+                    combined = out_bad.getvalue() + err_bad.getvalue()
+                    self.assertIn("CLI --timeout", combined)
+                    self.assertNotIn("for package ''", combined)
+
+    def test_health_workspace_settings_hook_timeout_precedence(self):
+        """Verifies [settings] hook_timeout acts as workspace default for health probes and is overridden by [hooks] timeout or CLI --timeout."""
+        from drift.config.workspace_config import SettingsConfig
+        from drift.core.state_registry import load_state_registry, save_state_registry
+
+        slow_probe = self.base_path / "slow_ws_timeout_probe.py"
+        slow_probe.write_text(
+            "import sys, time\n"
+            "time.sleep(0.25)\n"
+            "print('OK')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        reg = load_state_registry(self.install_dir / "state.toml")
+
+        # 1. Package without [hooks] timeout inherits workspace [settings] hook_timeout (None = unlimited by default)
+        pkg_inherit = "pkg_ws_inherit"
+        pkg_inherit_install = self.install_dir / pkg_inherit
+        (pkg_inherit_install / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_inherit_install / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_inherit}"\n[hooks]\nhealth = "{slow_probe.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        reg.set_package_state(pkg_inherit, "installed")
+
+        # 2. Package explicitly disabling timeout with [hooks] timeout = false ignores short workspace hook_timeout
+        pkg_disable = "pkg_ws_disable"
+        pkg_disable_install = self.install_dir / pkg_disable
+        (pkg_disable_install / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_disable_install / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_disable}"\n[hooks]\ntimeout = false\nhealth = "{slow_probe.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        reg.set_package_state(pkg_disable, "installed")
+        save_state_registry(reg)
+
+        # Default workspace (hook_timeout=None): probe completes without timing out
+        res_unlimited = run_primitive_health_checks(self.workspace_config, package_names=[pkg_inherit])
+        self.assertEqual(res_unlimited.packages[0].status, PackageHealthStatus.HEALTHY)
+
+        # Workspace with short [settings] hook_timeout = 0.05: inheriting package times out, explicit false package succeeds
+        ws_short = WorkspaceConfig(
+            self.drift_root,
+            workspace=self.workspace_config.workspace,
+            settings=SettingsConfig(hook_timeout=0.05),
+            packages_enable=self.workspace_config.packages_enable,
+        )
+        res_ws_short = run_primitive_health_checks(ws_short, package_names=[pkg_inherit, pkg_disable])
+        self.assertEqual(res_ws_short.packages[0].status, PackageHealthStatus.TIMEOUT)
+        self.assertEqual(res_ws_short.packages[1].status, PackageHealthStatus.HEALTHY)
+
+        # CLI / primitive timeout_override = -1 overrides workspace [settings] hook_timeout = 0.05
+        res_override_off = run_primitive_health_checks(ws_short, package_names=[pkg_inherit], timeout_override=-1)
+        self.assertEqual(res_override_off.packages[0].status, PackageHealthStatus.HEALTHY)
 
 
 if __name__ == "__main__":

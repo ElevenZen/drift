@@ -1087,7 +1087,12 @@ class PackageConfig(AlwaysTruthy):
             source_payload_subdir=package_section.source_directory,
             enable_render=package_section.enable_render,
         )
-        hooks = PackageHooks.from_dict(hooks_data, ctx=ctx, tier=tier)
+        hooks = PackageHooks.from_dict(
+            hooks_data,
+            ctx=ctx,
+            tier=tier,
+            default_timeout=workspace_config.settings.hook_timeout,
+        )
         if isinstance(source_files, (str, bytes, bytearray)) or not isinstance(source_files, Sequence):
             raise ConfigError(f"source_files must be a sequence of Path objects for package '{package_name}'.")
         return cls(

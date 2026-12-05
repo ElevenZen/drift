@@ -149,7 +149,7 @@ Implemented across [`src/drift/config/hook_table_parser.py`](../../src/drift/con
 
 ```toml
 [hooks]
-timeout = 120                 # positive finite number/numeric str, or false/-1/"none"/"disable"
+timeout = 120                 # optional positive finite number/str, or false/-1/"none"/"disable" (defaults to [settings] hook_timeout, or unlimited)
 failure_is_fatal = true       # strict bool or boolean string (installation hooks only)
 preflight_check = true        # strict bool or boolean string
 prepare_source = "drift_hooks/prepare.sh"
@@ -185,8 +185,8 @@ reload = "disable"            # explicitly disables `reload` on Windows
   * `[hooks.custom]` and `[hooks.windows.custom]` reject platform sub-tables (`_DISALLOWED_CUSTOM_PLATFORM_NAMES = {"windows", "win", "win32", "winos"}`, guiding users to `[hooks.windows.custom]`) and reserved option/lifecycle names (`_RESERVED_CUSTOM_HOOK_NAMES`).
   * Unknown keys are checked via `validate_known_keys`, emitting `"Did you mean '...'?"` suggestions via `suggest_closest_key`.
 * **Command Disable Sentinels (`_DISABLED_HOOK_KEYWORDS`)**: `None`, `""`, `"disable"`, `"disabled"` (case-insensitive), or `[]` disable a hook cleanly. Empty strings or disable keywords *inside* a command list raise `ConfigError` with 1-based command numbering (`Command #2 in hook '...'`).
-* **Timeout Parsing (`_parse_single_timeout`)**:
-  * Disables timeout (`None`): `False`, `-1`, or case-insensitive `"false"`, `"none"`, `"disable"`, `"-1"`, `"-1.0"`.
+* **Timeout Parsing (`parse_hook_timeout` in [`src/drift/utils/config_utils.py`](../../src/drift/utils/config_utils.py))**:
+  * Disables timeout (`None`): `False`, `-1`, or case-insensitive `"false"`, `"none"`, `"disable"`, `"-1"`, `"-1.0"` (plus `None` when `allow_none=True`, used for `[settings] hook_timeout`).
   * Rejects `True`, `0`, negatives other than `-1`, `NaN`, `inf`, and non-numeric strings.
 
 ### 3.2 Single-Pass Cross-OS Tokenization & Containment
@@ -218,7 +218,7 @@ reload = "disable"            # explicitly disables `reload` on Windows
   1. `_parse_validated_hook_table` parses and validates **both** `[hooks]` (`root_parsed`) and `[hooks.windows]` (`win_parsed`).
   2. `_resolve_effective_hook_table` returns `root_parsed.overlay(win_parsed)` iff `sys.platform == "win32" and win_parsed is not None`, else `root_parsed`.
   3. Table-level defaults resolve as:
-     * `default_timeout`: effective table `timeout` if `has_timeout` else `DEFAULT_HOOK_TIMEOUT` (`120.0`).
+     * `effective_default_timeout`: effective table `timeout` if `has_timeout` else the optional workspace `default_timeout` (`workspace_config.settings.hook_timeout`, default `None` = unlimited).
      * `default_fatal`: effective table `failure_is_fatal` if set else `True`.
      * `default_preflight`: effective table `preflight_check` if set else `True`.
   4. Each active `_PartialHookEntry` promotes via `.to_spec(...)`:
@@ -380,11 +380,12 @@ Inside `execute_hook_spec`, two nested environment scopes activate before spawni
 
 | Layer | Module | Core Responsibilities |
 | :--- | :--- | :--- |
-| **Layer 1** | [`src/drift/core/constants.py`](../../src/drift/core/constants.py) | `PackageTier`, `LIFECYCLE_HOOK_NAMES`, `LIFECYCLE_HOOK_DEFAULT_TIERS`, `INSTALLATION_HOOK_NAMES`, `UNINSTALL_HOOK_NAMES`, `DRY_RUN_ENABLED_HOOKS`, `DEFAULT_HOOK_TIMEOUT`, `DEFAULT_HOOK_COMMON_ENVS`, `DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS`, `ExitCode` |
+| **Layer 0** | [`src/drift/utils/config_utils.py`](../../src/drift/utils/config_utils.py) | `check_is_valid_hook_timeout`, `parse_hook_timeout` |
+| **Layer 1** | [`src/drift/core/constants.py`](../../src/drift/core/constants.py) | `PackageTier`, `LIFECYCLE_HOOK_NAMES`, `LIFECYCLE_HOOK_DEFAULT_TIERS`, `INSTALLATION_HOOK_NAMES`, `UNINSTALL_HOOK_NAMES`, `DRY_RUN_ENABLED_HOOKS`, `DEFAULT_HOOK_COMMON_ENVS`, `DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS`, `ExitCode` |
 | **Layer 1** | [`src/drift/core/exceptions.py`](../../src/drift/core/exceptions.py) | `HookMissingError`, `HookBinaryMissingError`, `HookExecutionError(is_fatal, exit_code)` |
 | **Layer 1** | [`src/drift/models/workspace_models.py`](../../src/drift/models/workspace_models.py) | `CommandStepResult`, `HookResult`, `PackageHealthStatus`, `PackageHealthResult`, `HealthResult` |
 | **Layer 2** | [`src/drift/config/package_context.py`](../../src/drift/config/package_context.py) | Acyclic `PackageContext` (`tier_dir`, `hooks_dir`, `override_env_keys`, `package_envs`) |
-| **Layer 2** | [`src/drift/config/hook_models.py`](../../src/drift/config/hook_models.py) | Scalar parsers (`_parse_single_timeout`, `_split_hook_command_tokens`), `HookCommandKind`, `HookCommand`, `HookSpec` |
+| **Layer 2** | [`src/drift/config/hook_models.py`](../../src/drift/config/hook_models.py) | Tokenization helpers (`_split_hook_command_tokens`), `HookCommandKind`, `HookCommand`, `HookSpec` |
 | **Layer 2** | [`src/drift/config/hook_table_parser.py`](../../src/drift/config/hook_table_parser.py) | Cross-OS `[hooks]` / `[hooks.windows]` / `[hooks.custom]` parser, `_PartialHookEntry`, `_ParsedHookTable`, `compile_hook_specs_from_dict` |
 | **Layer 2** | [`src/drift/config/package_hooks.py`](../../src/drift/config/package_hooks.py) | `PackageHooks` registry, `render_sandbox`, `check_missing_hooks`, `trigger` & `trigger_*` facade |
 | **Layer 2** | [`src/drift/hooks/lifecycle_hooks.py`](../../src/drift/hooks/lifecycle_hooks.py) | `HookExecFlags`, `resolve_options_hook_flags`, interpreter resolution, `execute_hook_spec`, `compile_source_hook_spec`, `execute_source_hook_spec` |
@@ -409,7 +410,7 @@ Inside `execute_hook_spec`, two nested environment scopes activate before spawni
 
 * Defaults to `from_tier = PackageTier.INSTALL` (switchable via `--from`), resolving flags with `fallback=HookExecFlags(streaming=False)` and `override=HookExecFlags(raise_on_error=False)`.
 * Reports legacy root `drift_package.toml` in `render/` or `install/` explicitly as `PackageHealthStatus.ERROR` with a `drift repair` hint; missing config maps to `NO_HOOK` (`SOURCE`) or `NOT_INSTALLED` (`RENDER`/`INSTALL`).
-* Translates primitive `timeout_override` cleanly: `None` preserves the package's configured timeout, while any non-`None` override (including `-1` to disable) runs through `_parse_single_timeout` and `spec.with_timeout(...)`.
+* Translates primitive `timeout_override` cleanly: `None` preserves the package's configured timeout (which itself falls back to `[settings] hook_timeout`, default unlimited), while any non-`None` override (including `-1` to disable) runs through `parse_hook_timeout` and `spec.with_timeout(...)`.
 * Maps `HookResult` and `HookMissingError` / `HookBinaryMissingError` into `PackageHealthStatus` (`HEALTHY`, `UNHEALTHY`, `TIMEOUT`, `MISSING_HOOK`, `NO_HOOK`, `NOT_INSTALLED`, `ERROR`) and exits with `ExitCode.HEALTH_CHECK_FAILED` (`6`) if any probe fails.
 
 ### 6.4 Pipeline Integration Points

@@ -23,7 +23,7 @@ Pipeline Architecture:
                * WorkspaceDiffType selection (handle_diff)
                * Mutual-exclusion guards (--no-render/--with-render in handle_adopt;
                  --no-hooks/--with-hooks in handle_plan and handle_render)
-               * Timeout validation (_parse_single_timeout in handle_health)
+               * Timeout validation (parse_hook_timeout in handle_health)
            - Dry-run rerouting:
                * handle_deploy(..., dry_run=True) -> handle_plan(..., command_name="deploy")
            - Workspace root discovery:
@@ -66,7 +66,7 @@ Layers (ordered bottom-up by dependency):
               with_hooks, no_deps, no_cache, show_all, command_name)
               -- validates --no-hooks/--with-hooks mutex; builds DeployOptions(dry_run=True)
             * handle_health(ctx, packages, timeout, from_tier)
-              -- validates timeout via _parse_single_timeout; PackageTier.from_str
+              -- validates timeout via parse_hook_timeout; PackageTier.from_str
             * handle_uninstall(ctx, packages, force, adhoc, dry_run, detach,
               no_hooks, no_deps)
             * handle_rollback(ctx, packages, force, no_hooks)
@@ -492,8 +492,8 @@ def handle_health(
     pkgs = packages or ()
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         if timeout is not None:
-            from ..config.hook_models import _parse_single_timeout
-            _parse_single_timeout(timeout, "CLI --timeout", "")
+            from ..utils.config_utils import parse_hook_timeout
+            parse_hook_timeout(timeout, "CLI --timeout")
         resolved_tier = PackageTier.from_str(from_tier)
         drift_root = cli_ctx.get_drift_root()
         execute_health(drift_root, pkgs, json_mode=cli_ctx.json_mode, verbose=cli_ctx.verbose, timeout=timeout, from_tier=resolved_tier)

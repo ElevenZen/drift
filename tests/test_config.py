@@ -12,7 +12,6 @@ from drift.core.constants import (
     WORKSPACE_CONFIG_FILE_NAME,
     PACKAGE_CONFIG_FILE_NAME,
     DRIFT_INTERNAL_DIR_NAME,
-    DEFAULT_HOOK_TIMEOUT,
     InstallMethod,
     PackageTier,
     set_test_mode,
@@ -2836,6 +2835,7 @@ class TestSettingsConfig(unittest.TestCase):
         self.assertFalse(settings.enable_symlink_on_windows)
         expected_sys_enc = locale.getpreferredencoding(False) or "utf-8"
         self.assertEqual(settings.hook_output_encoding, expected_sys_enc)
+        self.assertIsNone(settings.hook_timeout)
 
     def test_settings_config_from_dict(self) -> None:
         from drift.config.workspace_config import SettingsConfig
@@ -2844,11 +2844,24 @@ class TestSettingsConfig(unittest.TestCase):
             "ensure_hooks_executable_in_src": False,
             "enable_symlink_on_windows": True,
             "hook_output_encoding": "gbk",
+            "hook_timeout": 90,
         })
         self.assertFalse(s1.hook_inject_non_interactive_envs)
         self.assertFalse(s1.ensure_hooks_executable_in_src)
         self.assertTrue(s1.enable_symlink_on_windows)
         self.assertEqual(s1.hook_output_encoding, "gbk")
+        self.assertIsInstance(s1.hook_timeout, float)
+        self.assertEqual(s1.hook_timeout, 90.0)
+
+        for disable_val in (None, False, -1, -1.0, "false", "FALSE", "none", "None", "disable", "DISABLE", "-1", "-1.0"):
+            with self.subTest(disable_val=disable_val):
+                self.assertIsNone(SettingsConfig.from_dict({"hook_timeout": disable_val}).hook_timeout)
+
+        for raw_val, expected in ((15, 15.0), (2.5, 2.5), ("45", 45.0), (" 12.5 ", 12.5)):
+            with self.subTest(raw_val=raw_val):
+                parsed_to = SettingsConfig.from_dict({"hook_timeout": raw_val}).hook_timeout
+                self.assertIsInstance(parsed_to, float)
+                self.assertEqual(parsed_to, expected)
 
     def test_settings_config_from_dict_aliases(self) -> None:
         import locale
@@ -2873,6 +2886,9 @@ class TestSettingsConfig(unittest.TestCase):
             ("hooks_output_encoding", "hook_output_encoding"),
             ("hook_encoding", "hook_output_encoding"),
             ("hooks_encoding", "hook_output_encoding"),
+            ("default_hook_timeout", "hook_timeout"),
+            ("hooks_timeout", "hook_timeout"),
+            ("timeout", "hook_timeout"),
             ("inject_hook_non_interactive_envs", "hook_inject_non_interactive_envs"),
         ):
             with self.assertRaises(ConfigError) as cm_removed:
@@ -2941,6 +2957,11 @@ class TestSettingsConfig(unittest.TestCase):
             SettingsConfig.from_dict({"hook_output_encoding": ""})
         with self.assertRaises(ConfigError):
             SettingsConfig.from_dict({"hook_output_encoding": 123})
+        for bad_to in (True, 0, "0", -0.5, -2, "nan", "inf", "-inf", "abc", "", "off", "disabled", [1]):
+            with self.subTest(bad_to=bad_to):
+                with self.assertRaises(ConfigError) as to_ctx:
+                    SettingsConfig.from_dict({"hook_timeout": bad_to})
+                self.assertIn("'hook_timeout' in [settings]", str(to_ctx.exception))
 
     def test_workspace_config_with_settings(self) -> None:
         toml_content = """
@@ -4879,7 +4900,7 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
         self.assertEqual(spec.tier, PackageTier.INSTALL)
         self.assertTrue(all(cmd.tier == PackageTier.INSTALL for cmd in spec.commands))
 
-        # 2. List -> multiple commands; custom table -> is_custom with DEFAULT_HOOK_TIMEOUT
+        # 2. List -> multiple commands; custom table -> is_custom with unlimited (None) default timeout
         spec_list = PackageHooks.from_dict(
             {"custom": {"reload": ["drift_hooks/a.sh", "echo done"]}},
             ctx=ctx,
@@ -4888,7 +4909,7 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
         assert spec_list is not None
         self.assertEqual(len(spec_list.commands), 2)
         self.assertTrue(spec_list.is_custom)
-        self.assertEqual(spec_list.timeout, DEFAULT_HOOK_TIMEOUT)
+        self.assertIsNone(spec_list.timeout)
 
         # 3. Unset / disabled / empty list -> omitted from compiled specs
         for raw in (None, "", "  ", "disable", "DISABLED", []):
@@ -5000,11 +5021,97 @@ class TestHooksShlexTierAndCustomArchitecture(unittest.TestCase):
                     )
                 self.assertIn("must be a positive number, false, -1, or one of 'false'/'none'/'disable'", str(cm_sub.exception))
 
-        # Default timeout when unset is a float
+        # Default timeout when unset across workspace and package is None (unlimited)
         hooks_default = make_package_hooks({"post_install": "drift_hooks/a.sh"}, package_name="p", workspace_config=ws)
         assert hooks_default.post_install is not None
-        self.assertIsInstance(hooks_default.post_install.timeout, float)
-        self.assertEqual(hooks_default.post_install.timeout, DEFAULT_HOOK_TIMEOUT)
+        self.assertIsNone(hooks_default.post_install.timeout)
+
+        # Workspace [settings] hook_timeout acts as fallback, overridden by [hooks] / [hooks.<name>] (including explicit false/-1 disable)
+        ws_with_to = WorkspaceConfig(
+            Path("/workspace").resolve(),
+            settings=SettingsConfig(hook_timeout=75.0),
+        )
+        pkg_inherited = PackageConfig.from_dict(
+            {
+                "package": {"name": "p"},
+                "hooks": {
+                    "pre_install": "drift_hooks/pre.sh",
+                    "post_install": {"command": "drift_hooks/post.sh", "timeout": 12},
+                    "health": {"command": "drift_hooks/health.sh", "timeout": False},
+                    "custom": {"reload": "drift_hooks/reload.sh"},
+                },
+            },
+            package_name="p",
+            workspace_config=ws_with_to,
+        )
+        assert pkg_inherited.hooks.pre_install is not None
+        assert pkg_inherited.hooks.post_install is not None
+        assert pkg_inherited.hooks.health is not None
+        reload_spec = pkg_inherited.hooks.get("reload")
+        assert reload_spec is not None
+        self.assertEqual(pkg_inherited.hooks.pre_install.timeout, 75.0)
+        self.assertEqual(pkg_inherited.hooks.post_install.timeout, 12.0)
+        self.assertIsNone(pkg_inherited.hooks.health.timeout)
+        self.assertEqual(reload_spec.timeout, 75.0)
+
+        # Package [hooks] timeout = false explicitly disables workspace [settings] hook_timeout
+        pkg_pkg_disabled = PackageConfig.from_dict(
+            {
+                "package": {"name": "p"},
+                "hooks": {
+                    "timeout": False,
+                    "pre_install": "drift_hooks/pre.sh",
+                    "post_install": {"command": "drift_hooks/post.sh", "timeout": 20},
+                },
+            },
+            package_name="p",
+            workspace_config=ws_with_to,
+        )
+        assert pkg_pkg_disabled.hooks.pre_install is not None and pkg_pkg_disabled.hooks.post_install is not None
+        self.assertIsNone(pkg_pkg_disabled.hooks.pre_install.timeout)
+        self.assertEqual(pkg_pkg_disabled.hooks.post_install.timeout, 20.0)
+
+        # Windows [hooks.windows] timeout overrides workspace [settings] hook_timeout on win32 only
+        with patch("sys.platform", "win32"):
+            pkg_win_to = PackageConfig.from_dict(
+                {
+                    "package": {"name": "p"},
+                    "hooks": {
+                        "pre_install": "drift_hooks/pre.sh",
+                        "windows": {"timeout": 180},
+                    },
+                },
+                package_name="p",
+                workspace_config=ws_with_to,
+            )
+            assert pkg_win_to.hooks.pre_install is not None
+            self.assertEqual(pkg_win_to.hooks.pre_install.timeout, 180.0)
+        with patch("sys.platform", "linux"):
+            pkg_linux_to = PackageConfig.from_dict(
+                {
+                    "package": {"name": "p"},
+                    "hooks": {
+                        "pre_install": "drift_hooks/pre.sh",
+                        "windows": {"timeout": 180},
+                    },
+                },
+                package_name="p",
+                workspace_config=ws_with_to,
+            )
+            assert pkg_linux_to.hooks.pre_install is not None
+            self.assertEqual(pkg_linux_to.hooks.pre_install.timeout, 75.0)
+
+        # Non-canonical default_timeout passed directly to PackageHooks.from_dict raises ConfigError
+        ctx_p = PackageContext.create(package_name="p", workspace_config=ws)
+        for bad_default in (10, True, 0.0, -1.0, float("nan"), float("inf"), "10"):
+            with self.subTest(bad_default=bad_default):
+                with self.assertRaises(ConfigError):
+                    PackageHooks.from_dict(
+                        {"pre_install": "drift_hooks/pre.sh"},
+                        ctx=ctx_p,
+                        tier=PackageTier.SOURCE,
+                        default_timeout=bad_default,  # type: ignore[arg-type]
+                    )
 
     def test_hooks_windows_partial_override_merging_and_cross_os_validation(self) -> None:
         """Verifies [hooks.<win>] and [hooks.<win>.<hook>] partial override merging and cross-OS validation."""
@@ -5390,12 +5497,18 @@ class TestValidateOnConstruction(unittest.TestCase):
         import locale
         from drift.core.constants import RollbackPolicy
 
-        # 1. Normalization happens in SettingsConfig.create (encoding strip / "system" / rollback coercion)
+        # 1. Normalization happens in SettingsConfig.create (encoding strip / "system" / timeout / rollback coercion)
         self.assertEqual(SettingsConfig.create(hook_output_encoding="  utf-8 ").hook_output_encoding, "utf-8")
         self.assertEqual(
             SettingsConfig.create(hook_output_encoding=" SYSTEM ").hook_output_encoding,
             locale.getpreferredencoding(False) or "utf-8",
         )
+        self.assertEqual(SettingsConfig.create(hook_timeout=30).hook_timeout, 30.0)
+        self.assertIsInstance(SettingsConfig.create(hook_timeout=30).hook_timeout, float)
+        self.assertEqual(SettingsConfig.create(hook_timeout="15.5").hook_timeout, 15.5)
+        self.assertIsNone(SettingsConfig.create(hook_timeout=False).hook_timeout)
+        self.assertIsNone(SettingsConfig.create(hook_timeout=-1).hook_timeout)
+        self.assertIsNone(SettingsConfig.create(hook_timeout="disable").hook_timeout)
         self.assertEqual(SettingsConfig.create(rollback="always").rollback, RollbackPolicy.ALWAYS)
         self.assertEqual(SettingsConfig.create(rollback=False).rollback, RollbackPolicy.NEVER)
 
@@ -5409,6 +5522,14 @@ class TestValidateOnConstruction(unittest.TestCase):
             {"hook_output_encoding": "   "},
             {"hook_output_encoding": "  utf-8 "},
             {"hook_output_encoding": "no-such-codec-xyz"},
+            {"hook_timeout": 30},
+            {"hook_timeout": True},
+            {"hook_timeout": False},
+            {"hook_timeout": 0.0},
+            {"hook_timeout": -1.0},
+            {"hook_timeout": float("nan")},
+            {"hook_timeout": float("inf")},
+            {"hook_timeout": "30"},
             {"git_user_name": 5},
             {"git_user_email": ["a@b"]},
             {"rollback": "always"},

@@ -48,6 +48,10 @@ Layers (ordered bottom-up by dependency):
           Aggregates all unknown keys and attaches suggest_closest_key hints
         - parse_bool_value(val, default, strict, context) -> bool:
           Coerces bool/numeric/string flags with optional strict ConfigError rejection
+        - check_is_valid_hook_timeout(val) -> bool:
+          Returns True iff val is None or a positive finite float (rejecting bool and int)
+        - parse_hook_timeout(raw_val, label, context, *, allow_none) -> Optional[float]:
+          Parses positive finite timeout numbers or disable sentinels (false/-1/none/disable) into Optional[float]
         - parse_string_or_list_field(raw_val, field_name, *, context, suffix) -> Tuple[str, ...]:
           Normalizes optional scalar str or list/tuple of non-empty strings
         - parse_command_tokens(raw_cmd, field_name, context) -> List[str]:
@@ -73,10 +77,11 @@ Layers (ordered bottom-up by dependency):
 from collections import Counter
 import difflib
 from itertools import starmap
+import math
 from pathlib import Path
 import shlex
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Hashable, Iterable, List, Optional, Mapping, Sequence, Tuple, Type, TypeVar, Union, cast
+from typing import Any, Callable, Dict, FrozenSet, Hashable, Iterable, List, Optional, Mapping, Sequence, Tuple, Type, TypeVar, Union, cast
 
 from ..core.exceptions import ConfigError
 from .func_utils import (
@@ -118,6 +123,9 @@ _COMMON_KEY_SYNONYMS: Mapping[str, str] = MappingProxyType(
         "hook_encoding": "hook_output_encoding",
         "hooks_encoding": "hook_output_encoding",
         "hooks_output_encoding": "hook_output_encoding",
+        "default_hook_timeout": "hook_timeout",
+        "hooks_timeout": "hook_timeout",
+        "timeout": "hook_timeout",
         "inject_hook_non_interactive_envs": "hook_inject_non_interactive_envs",
         "inject_hook_non_interactive_env": "hook_inject_non_interactive_envs",
         "hook_inject_non_interactive_env": "hook_inject_non_interactive_envs",
@@ -604,6 +612,55 @@ def parse_config_toml(
         raise ConfigError(
             format_toml_parse_error(e, source_path=source_path, is_rendered_template=is_rendered_template)
         ) from e
+
+
+_DISABLED_TIMEOUT_STRINGS: FrozenSet[str] = frozenset({"false", "none", "disable"})
+
+
+def check_is_valid_hook_timeout(val: Any) -> bool:
+    """Returns True iff `val` is `None` or a strictly canonical positive finite `float`."""
+    return val is None or (isinstance(val, float) and math.isfinite(val) and val > 0)
+
+
+def parse_hook_timeout(
+    raw_val: Any,
+    label: str,
+    context: str = "",
+    *,
+    allow_none: bool = False,
+) -> Optional[float]:
+    """Parses a hook timeout into a positive finite float, or None when disabled.
+
+    Accepted disable values: `False`, `-1`, or case-insensitive `'false'`, `'none'`, `'disable'`
+    (and `'-1'`, `'-1.0'`), plus `None` when `allow_none=True`.
+    All other booleans (`True`), zero, negative numbers (`!= -1`), non-finite floats,
+    and unknown strings raise ConfigError.
+    """
+    if allow_none and raw_val is None:
+        return None
+    ctx_suffix = branch(bool(context), lambda: f" {context.strip()}", lambda: "")
+    invalid_msg = (
+        f"{label} must be a positive number, false, -1, or one of 'false'/'none'/'disable'"
+        f"{ctx_suffix}, got {raw_val!r}."
+    )
+    if raw_val is False:
+        return None
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float, str)):
+        raise ConfigError(invalid_msg)
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip().lower()
+        if stripped in _DISABLED_TIMEOUT_STRINGS or stripped in ("-1", "-1.0"):
+            return None
+    elif raw_val == -1:
+        return None
+
+    try:
+        val = float(raw_val)
+    except ValueError as e:
+        raise ConfigError(invalid_msg) from e
+    if not math.isfinite(val) or val <= 0:
+        raise ConfigError(invalid_msg)
+    return val
 
 
 def check_duplicate_keys(

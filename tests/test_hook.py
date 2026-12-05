@@ -1154,7 +1154,6 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
         """Verifies PackageHooks.from_dict requires ctx and PackageConfig.from_dict requires workspace_config."""
         from drift.config.package_config import PackageConfig
         from drift.config.package_hooks import PackageHooks
-        from drift.core.constants import DEFAULT_HOOK_TIMEOUT
         from drift.core.exceptions import ConfigError
 
         # 1. Empty hooks dict with workspace_config
@@ -1201,6 +1200,8 @@ echo "CUSTOM_PKG_VAR=$CUSTOM_PKG_VAR"
             workspace_config=self.workspace_config,
         )
         self.assertEqual(pkg_cfg.name, "test_pkg")
+        assert pkg_cfg.hooks.pre_install is not None
+        self.assertIsNone(pkg_cfg.hooks.pre_install.timeout)
         self.assertEqual(pkg_cfg.hooks.pre_install.commands[0].install_path, (self.drift_root / "install" / "test_pkg" / ".drift/hooks/pre_install.sh").resolve())
 
     def test_external_shared_hook_trigger_with_render(self) -> None:

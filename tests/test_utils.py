@@ -122,4 +122,9 @@ def make_package_hooks(
     from drift.config.package_hooks import PackageHooks
 
     ctx = PackageContext.create(package_name=package_name, workspace_config=workspace_config)
-    return PackageHooks.from_dict(data, ctx=ctx, tier=tier)
+    return PackageHooks.from_dict(
+        data,
+        ctx=ctx,
+        tier=tier,
+        default_timeout=workspace_config.settings.hook_timeout,
+    )

@@ -157,6 +157,11 @@ backup_directory = "backup"
 # [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 inside the script.
 # hook_output_encoding = "system"
 
+# Workspace-wide default execution timeout (in seconds) for lifecycle, custom, and health hooks (default: false / unlimited).
+# Set a positive number (e.g. 120) to enforce a global timeout, or false / -1 / "none" / "disable" to disable.
+# Individual packages can override or disable this via [hooks] timeout or [hooks.<name>] timeout.
+# hook_timeout = false
+
 # Optional Git identity for render/ and install/ auto-commits.
 # Useful on machines without a global Git user or to use a separate identity.
 # Applied to render/.git/config and install/.git/config during 'drift repair'.

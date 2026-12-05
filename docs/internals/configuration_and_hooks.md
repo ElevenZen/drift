@@ -15,7 +15,7 @@ Rather than scanning the filesystem blindly, the Drift engine relies on a centra
 
 It orchestrates four core responsibilities:
 1. **Workspace Paths & Rendering Engines**: Defines directories (`source_directory`, `render_directory`, `install_directory`, `backup_directory`, `default_target_directory`, `default_install_method`) and template engines with their file suffixes and rendering commands.
-2. **Global Execution Settings (`[settings]`)**: Configures workspace-level operational policies (`rollback = "auto" | "always" | "never"`, `ensure_hooks_executable_in_src`, `enable_symlink_on_windows`, `hook_inject_non_interactive_envs`, `hook_output_encoding = "system"`, `git_user_name`, `git_user_email`).
+2. **Global Execution Settings (`[settings]`)**: Configures workspace-level operational policies (`rollback = "auto" | "always" | "never"`, `ensure_hooks_executable_in_src`, `enable_symlink_on_windows`, `hook_inject_non_interactive_envs`, `hook_output_encoding = "system"`, `hook_timeout` (optional, unset = unlimited), `git_user_name`, `git_user_email`).
 3. **Secrets Provider (`[secrets]`)**: Configures external secret decryption (`decrypt_command` with `%i`/`%s` tokens, `secrets_file`, `key_file`) or falls back to `config/secrets.env`.
 4. **Enabled Packages Registry (`[packages.enable]`)**: Declares which package subfolders under `src/` are globally active (strict booleans `true` / `false`, plus optional `DEFAULT = true | false`).
 
@@ -38,6 +38,7 @@ ensure_hooks_executable_in_src = true
 enable_symlink_on_windows = false
 hook_inject_non_interactive_envs = true
 hook_output_encoding = "system"
+# hook_timeout = false        # default unlimited; set positive seconds (e.g. 120) to enforce a workspace default
 rollback = "auto"
 
 [secrets]
@@ -157,7 +158,7 @@ binary = ["curl", "git"]
 # ip = ["192.168.1.*", "10.0.0.0/8", "fe80::/10"]
 
 [hooks]
-timeout = 120                       # positive finite number or numeric string (package-wide default)
+timeout = 120                       # optional positive finite number/str, or false/-1/"none"/"disable" (defaults to [settings] hook_timeout, or unlimited)
 failure_is_fatal = true             # strict bool or boolean string (default for installation hooks)
 preflight_check = true              # strict bool or boolean string (internal drift_hooks/ scripts are always checked)
 probe = "drift_hooks/probe.bash --check"
@@ -197,7 +198,7 @@ command = "drift_hooks/build.sh"
   1. Parses `PackageSectionConfig` (resolving default `target_directory` from `workspace_config.default_target_path` when omitted).
   2. Parses `render_engine_overrides` (`RenderEngineOverride`) and computes `effective_engines`.
   3. Parses `requirements` and `env_resolve` (extracting `override_env_keys = frozenset(env_resolve.effective.override.keys())`).
-  4. Builds `PackageContext.create(...)` (target directory, effective render engines, `env_resolve`, `source_payload_subdir`, `enable_render`) and parses `PackageHooks.from_dict(hooks_data, ctx=ctx, tier=tier)`.
+  4. Builds `PackageContext.create(...)` (target directory, effective render engines, `env_resolve`, `source_payload_subdir`, `enable_render`) and parses `PackageHooks.from_dict(hooks_data, ctx=ctx, tier=tier, default_timeout=workspace_config.settings.hook_timeout)`.
 * **Command Classification (`HookCommandKind` & `HookCommand.from_tokens`)**:
   * Each hook accepts either a single command string or a `List[str]` of sequential commands parsed with `shlex.split(raw_cmd, posix=True)` under `[hooks]` / `[hooks.custom]` and `posix=False` under `[hooks.windows]` / `[hooks.windows.custom]`.
   * **`INTERNAL_SCRIPT`**: Relative path under `drift_hooks/<sub_rel>` (or an absolute path inside `src/<pkg>/drift_hooks/`). Stores `internal_script_relpath: Path` and resolves `source_path`, `render_path`, `install_path`, and `script_path` dynamically via `PackageContext`.
@@ -205,7 +206,7 @@ command = "drift_hooks/build.sh"
   * **`SYSTEM_BINARY`**: Bare command name without path separators (`script_path = None`, `binary_name = token`), resolved via `shutil.which` against the active package `PATH`.
 * **Custom Hooks (`[hooks.custom]`)**: Pure custom-hook namespace (supporting shorthand values or `[hooks.custom.<name>]` sub-tables with `command`, `tier` via `PackageTier.from_str` defaulting to `PackageTier.INSTALL`, `timeout`, and `preflight_check`, plus `[hooks.windows.custom]` / `[hooks.windows.custom.<name>]` partial overrides; `[hooks.custom.windows]` and reserved policy/command/tier keys directly under `[hooks.custom]` are rejected). Triggered via `drift hook <pkg> <custom_hook_name> [--from source|render|install]`: `drift hook` enforces `assert_workspace_healthy` (and exits `7` on `SKIPPED`), loads staged configuration strictly from `PackageTier.INSTALL` when `--from` is omitted (with zero cross-tier fallback), and dispatches to `HookSpec.default_tier`; passing `--from <tier>` (`--from-tier`) inspects and executes strictly in `<tier>`. By contrast, `drift health` intentionally bypasses `assert_workspace_healthy`, reports legacy root `drift_package.toml` in `render/`/`install/` as `ERROR`, and exits `6` (`HEALTH_CHECK_FAILED`) on `UNHEALTHY`, `TIMEOUT`, `MISSING_HOOK`, or `ERROR`.
 * **Unified Co-Located Schema, Partial Windows Overrides & Pre-Flight Policies**:
-  * **Top-level `[hooks]` & `[hooks.windows]` defaults**: `timeout` accepts a positive finite `int | float | str` (or `false`, `-1`, `-1.0`, `'false'`, `'-1'`, `'-1.0'`, `'none'`, `'disable'` to disable the timeout); `preflight_check` and `failure_is_fatal` accept strict `bool | str` booleans.
+  * **Top-level `[hooks]` & `[hooks.windows]` defaults**: `timeout` accepts a positive finite `int | float | str` (or `false`, `-1`, `-1.0`, `'false'`, `'-1'`, `'-1.0'`, `'none'`, `'disable'` to disable the timeout); when omitted, hooks fall back to workspace `[settings] hook_timeout` (default `None` = unlimited). `preflight_check` and `failure_is_fatal` accept strict `bool | str` booleans.
   * **Per-hook sub-tables (`[hooks.<name>]`, `[hooks.custom.<name>]`)**: Accept `command` (`str | list[str]`; `"disable"`, `"disabled"`, `""`, or `[]` disables the hook), `timeout`, `preflight_check`, `failure_is_fatal` (allowed **only** on `INSTALLATION_HOOK_NAMES`: `pre_install`, `post_install`, `pre_update`, `post_update`), and `tier` (allowed **only** on custom hooks; lifecycle hooks have fixed `LIFECYCLE_HOOK_DEFAULT_TIERS`).
   * **Cross-OS validation & field-level Windows merging**: `[hooks.windows]` (and `[package] target_directory_windows`) is validated on every OS using `posix=False` tokenization / `PureWindowsPath` checks (with `suggest_closest_key` hints for typos). On Windows (`sys.platform == "win32"`), `[hooks.windows.<name>]` and `[hooks.windows.custom.<name>]` merge field-by-field over their base hook entries (`command` is optional when overriding an existing base hook, required otherwise; `"disable"` / `"disabled"` / `""` / `[]` disables the hook).
   * `preflight_check`: `INTERNAL_SCRIPT` commands are always verified on disk; `EXTERNAL_SCRIPT` (allowing payload-delivered target files only when `will_install_payload and metadata.package.enable_install` on `post_install`, `post_update`, `pre_uninstall`, `health`, and `INSTALL`-tier custom hooks, while always rejecting `post_uninstall` scripts inside the package's own payload since payload removal precedes `post_uninstall`) and `SYSTEM_BINARY` commands are verified when `preflight_check` is enabled. Dry-run pre-flight checks aggregate **all** failing command steps into `HookResult.steps` and `HookExecutionError`.

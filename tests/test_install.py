@@ -497,10 +497,26 @@ class TestInstallRepo(unittest.TestCase):
             )
             with self.assertRaises(RuntimeError) as ctx:
                 config.hooks.trigger("post_install")
+            self.assertIsNone(mock_run.call_args.kwargs.get("timeout"))
             self.assertIn("failed with exit code 5", str(ctx.exception))
             self.assertIn("Some severe error output", str(ctx.exception))
 
-        # 2. Test TimeoutExpired
+        # 2. Test TimeoutExpired with explicit hook timeout (default is None / unlimited)
+        config_with_timeout = PackageConfig.from_dict(
+            {
+                "package": {
+                    "name": pkg,
+                    "target_directory": self.system_target_dir.as_posix(),
+                },
+                "hooks": {
+                    "post_install": hook_path.as_posix(),
+                    "timeout": 120,
+                },
+            },
+            package_name=pkg,
+            workspace_config=self.workspace_config,
+            tier=PackageTier.INSTALL,
+        )
         with patch("drift.hooks.lifecycle_hooks.run_command") as mock_run:
             mock_run.side_effect = subprocess.TimeoutExpired(
                 cmd=["dummy.sh"],
@@ -509,7 +525,11 @@ class TestInstallRepo(unittest.TestCase):
                 stderr="Standard timeout stderr",
             )
             with self.assertRaises(RuntimeError) as ctx:
-                config.hooks.trigger("post_install")
+                config_with_timeout.hooks.trigger("post_install")
+            passed_timeout = mock_run.call_args.kwargs.get("timeout")
+            self.assertIsNotNone(passed_timeout)
+            self.assertGreater(passed_timeout, 0)
+            self.assertLessEqual(passed_timeout, 120.0)
             self.assertIn("timed out after 120 seconds", str(ctx.exception))
             self.assertIn("Standard timeout stderr", str(ctx.exception))
 

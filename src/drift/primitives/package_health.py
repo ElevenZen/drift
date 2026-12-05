@@ -31,7 +31,7 @@ Pipeline Architecture:
                   SOURCE -> NO_HOOK and RENDER/INSTALL -> NOT_INSTALLED
             - Loads PackageConfig.from_tier (parse failure -> PackageHealthStatus.ERROR)
             - Returns PackageHealthStatus.NO_HOOK when pkg_config.hooks.health is None
-            - Applies timeout_override via _parse_single_timeout + spec.with_timeout and dispatches execution:
+            - Applies timeout_override via parse_hook_timeout + spec.with_timeout and dispatches execution:
                 * PackageTier.SOURCE  -> execute_source_hook_spec (renders on-the-fly with render_cache)
                 * RENDER / INSTALL    -> execute_hook_spec (runs compiled/static hook directly)
             - Wraps invocation in _catch_health_probe_errors [Layer 1]
@@ -62,7 +62,6 @@ Layers (ordered bottom-up by dependency):
 import logging
 from typing import Callable, List, Optional, Sequence
 
-from ..config.hook_models import _parse_single_timeout
 from ..config.package_config import PackageConfig
 from ..config.package_loader import assert_package_tier_has_config
 from ..config.workspace_config import WorkspaceConfig
@@ -80,6 +79,7 @@ from ..models import (
     PackageHealthResult,
     PackageHealthStatus,
 )
+from ..utils.config_utils import parse_hook_timeout
 from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.path_utils import as_posix
 
@@ -238,7 +238,7 @@ def run_one_package_health_probe(
     active_spec = branch(
         timeout_override is None,
         lambda: spec,
-        lambda: spec.with_timeout(_parse_single_timeout(timeout_override, "Hook timeout", pkg)),
+        lambda: spec.with_timeout(parse_hook_timeout(timeout_override, "Hook timeout", f"for package '{pkg}'")),
     )
     trigger_fn = choose(
         tier == PackageTier.SOURCE,

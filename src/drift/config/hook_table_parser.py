@@ -23,8 +23,9 @@ Pipeline Architecture:
        ├─ _resolve_effective_hook_table: applies _ParsedHookTable.overlay selectively
        │    when sys.platform == "win32" using _PartialHookEntry.merge.
        └─ compile_hook_specs_from_dict: promotes active lifecycle and custom entries
-            into tier-bound HookSpecs via _PartialHookEntry.to_spec without
-            re-tokenizing command strings.
+            into tier-bound HookSpecs via _PartialHookEntry.to_spec (falling back to
+            the optional workspace `default_timeout`, default `None` = unlimited)
+            without re-tokenizing command strings.
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -55,7 +56,6 @@ from types import MappingProxyType
 from typing import Any, Dict, FrozenSet, Iterator, Mapping, Optional, Sequence, Tuple
 
 from ..core.constants import (
-    DEFAULT_HOOK_TIMEOUT,
     DRIFT_HOOKS_DIR_NAME,
     INSTALLATION_HOOK_NAMES,
     LIFECYCLE_HOOK_NAMES,
@@ -64,7 +64,9 @@ from ..core.constants import (
 from ..core.exceptions import ConfigError
 from ..utils.config_utils import (
     capture_config_error,
+    check_is_valid_hook_timeout,
     parse_bool_value,
+    parse_hook_timeout,
     partition_config_outcomes,
     validate_known_keys,
 )
@@ -81,7 +83,6 @@ from .hook_models import (
     _INVALID_DIR_EXE_TOKENS,
     _format_drift_hooks_isolation_error,
     _normalize_raw_hook_commands,
-    _parse_single_timeout,
     _split_hook_command_tokens,
     _validate_raw_hook_value,
     parse_hook_commands_from_tokens,
@@ -176,7 +177,11 @@ def _parse_hook_policy_fields(
     parsed_timeout, timeout_err = branch(
         has_raw_timeout,
         lambda: capture_config_error(
-            lambda: _parse_single_timeout(table["timeout"], f"'timeout' in {table_label}", package_name)
+            lambda: parse_hook_timeout(
+                table["timeout"],
+                f"'timeout' in {table_label}",
+                f"for package '{package_name}'",
+            )
         ),
         lambda: (None, None),
     )
@@ -759,15 +764,21 @@ def compile_hook_specs_from_dict(
     data: _RawHookTable,
     ctx: PackageContext,
     tier: PackageTier = PackageTier.SOURCE,
+    default_timeout: Optional[float] = None,
 ) -> Dict[str, HookSpec]:
     """Validates `[hooks]`, applies platform overrides, and compiles active entries into `HookSpec`s."""
+    if not check_is_valid_hook_timeout(default_timeout):
+        raise ConfigError(
+            f"default_timeout must be a positive finite float or None for package '{ctx.package_name}', "
+            f"got {default_timeout!r}."
+        )
     root_parsed, win_parsed = _parse_validated_hook_table(data, package_name=ctx.package_name)
     effective_table = _resolve_effective_hook_table(root_parsed, win_parsed)
 
-    default_timeout: Optional[float] = choose(
+    effective_default_timeout: Optional[float] = choose(
         effective_table.has_timeout,
         effective_table.timeout,
-        float(DEFAULT_HOOK_TIMEOUT),
+        default_timeout,
     )
     default_fatal = when_none(effective_table.failure_is_fatal, True)
     default_preflight = when_none(effective_table.preflight_check, True)
@@ -784,7 +795,7 @@ def compile_hook_specs_from_dict(
                 ctx=ctx,
                 tier=tier,
                 is_custom=is_custom,
-                default_timeout=default_timeout,
+                default_timeout=effective_default_timeout,
                 default_fatal=default_fatal,
                 default_preflight=default_preflight,
             ),
