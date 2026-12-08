@@ -99,7 +99,7 @@ import datetime
 import shlex
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Mapping, Iterable
+from typing import Dict, List, Optional, Sequence, Mapping, Iterable, Tuple
 
 from ..config.workspace_config import WorkspaceConfig
 from ..config.package_config import (
@@ -447,7 +447,7 @@ def install_one_package(
         )
 
     if context.sudo:
-        assert_can_escalate()
+        assert_can_escalate((context.pkg_name,), operation="installation")
 
     hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
     return execute_package_install(
@@ -735,9 +735,9 @@ def execute_install(
         )
 
     # Check privilege escalation upfront ONLY if any non-skipped package requires sudo
-    needs_sudo = any(plan.contexts[pkg].sudo for pkg in plan.packages_install_order)
-    if needs_sudo:
-        assert_can_escalate()
+    sudo_pkgs: Tuple[str, ...] = tuple(filter(lambda pkg: plan.contexts[pkg].sudo, plan.packages_install_order))
+    if sudo_pkgs:
+        assert_can_escalate(sudo_pkgs, operation="installation")
 
     hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
     rollback_policy = opts.resolve_rollback_policy(settings=workspace_config.settings)

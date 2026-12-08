@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
+from itertools import starmap
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -100,7 +101,7 @@ from ..models import (
 )
 from ..core.state_registry import PackageState, StateRegistry, load_state_registry
 from ..hooks.lifecycle_hooks import HookExecFlags
-from ..utils.func_utils import partition
+from ..utils.func_utils import partition, star_filter
 from ..utils.file_ops import prune_empty_parents, remove_tree
 from ..utils.path_utils import decode_dot_prefix, encode_dot_prefix, is_relative_to
 from ..utils.process_utils import assert_can_escalate
@@ -442,12 +443,17 @@ def assert_packages_uninstall_ready(
 
     # 2. Host privilege escalation check (skipped in dry-run) and hook existence pre-check
     if not options.dry_run:
-        needs_sudo = any(
-            (state.sudo or (pkg_config_map[pkg].package.sudo if pkg in pkg_config_map else False))
-            for pkg, state in packages_to_uninstall.items()
+        sudo_pkgs: Tuple[str, ...] = tuple(
+            starmap(
+                lambda pkg, _state: pkg,
+                star_filter(
+                    lambda pkg, state: state.sudo or (pkg in pkg_config_map and pkg_config_map[pkg].package.sudo),
+                    packages_to_uninstall.items(),
+                ),
+            )
         )
-        if needs_sudo:
-            assert_can_escalate()
+        if sudo_pkgs:
+            assert_can_escalate(sudo_pkgs, operation="uninstallation")
 
     if not options.detach and not hook_flags.no_hooks:
         assert_packages_hooks_exist(

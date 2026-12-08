@@ -10,7 +10,7 @@ Centralizes external command invocation with strict `List[str]` argument lists
 
 Pipeline Architecture:
     Pre-flight Privilege Check:
-        assert_can_escalate()
+        assert_can_escalate(packages=(), operation=None)
           - Windows: has_admin_privileges() -> AdminPrivilegeError if not elevated
           - POSIX:   `sudo -v` (fallback `sudo true`) if euid != 0 -> PermissionError
 
@@ -44,7 +44,7 @@ Layers (ordered bottom-up by dependency):
     Layer 2: Privilege Guards & Windows Process Normalization
         - Privilege Checks:
             * has_admin_privileges() -> bool (IsUserAnAdmin on Windows, euid == 0 on POSIX)
-            * assert_can_escalate() -> None (pre-flight Admin/sudo authentication probe)
+            * assert_can_escalate(packages=(), operation=None) -> None (pre-flight Admin/sudo authentication probe)
         - Windows Shell & Environment Normalization:
             * _WINDOWS_SHELL_STEMS: Bare shell stems resolved via effective PATH
               (bash, zsh, fish, nu, pwsh, powershell)
@@ -67,7 +67,7 @@ import shlex
 import logging
 import subprocess
 import shutil
-from typing import Optional, Union, List, Dict, Mapping, Any, FrozenSet
+from typing import Optional, Union, List, Dict, Mapping, Any, FrozenSet, Sequence, Tuple
 
 from .func_utils import branch, choose, star_filter, when_not_none
 
@@ -144,27 +144,54 @@ def has_admin_privileges() -> bool:
         return os.geteuid() == 0
 
 
-def assert_can_escalate() -> None:
-    """Checks if administrative/root privileges are available before staging or installing.
+def assert_can_escalate(
+    packages: Sequence[str] = (),
+    operation: Optional[str] = None,
+) -> None:
+    """Checks if administrative/root privileges are available before privileged operations.
+
+    Args:
+        packages: Optional sequence of package names that require elevated privileges
+            (included in logs and error diagnostics when provided).
+        operation: Optional lifecycle operation label (e.g. 'staging', 'installation',
+            'uninstallation') included in POSIX sudo verification logs.
 
     On Windows: ensures the current process is running in an elevated Administrator terminal.
     On POSIX: executes a test probe ('sudo -v' or 'sudo true') to authenticate and prompt the user early.
     If the user fails to authenticate, interrupts, or is not an administrator, raises PermissionError
     (specifically AdminPrivilegeError on Windows).
     """
+    if isinstance(packages, str):
+        raise TypeError("packages must be a sequence of package names, not str.")
+    pkg_names: Tuple[str, ...] = tuple(dict.fromkeys(filter(None, map(str.strip, packages))))
+    pkg_suffix = branch(
+        bool(pkg_names),
+        lambda: f" (required by: {', '.join(pkg_names)})",
+        lambda: "",
+    )
 
     if sys.platform == "win32":
         if not has_admin_privileges():
             from ..core.exceptions import AdminPrivilegeError
+            win_subject = branch(
+                bool(pkg_names),
+                lambda: f"Package(s) {', '.join(pkg_names)} require",
+                lambda: "One or more packages require",
+            )
             raise AdminPrivilegeError(
-                "One or more packages require elevated Administrator privileges (sudo = true).\n"
+                f"{win_subject} elevated Administrator privileges (sudo = true).\n"
                 "Please run Drift from an elevated Administrator PowerShell / Command Prompt window."
             )
     else:
         if os.geteuid() == 0:
             return
 
-        logger.info("Verifying sudo credentials before staging and installation...")
+        op_phrase = branch(
+            bool(operation),
+            lambda: f" before {operation}",
+            lambda: "",
+        )
+        logger.info(f"Verifying sudo credentials{op_phrase}{pkg_suffix}...")
         try:
             # check=False is intentional: we inspect returncode to fall back to 'sudo true' before raising.
             res = subprocess.run(["sudo", "-v"], check=False)
@@ -172,11 +199,11 @@ def assert_can_escalate() -> None:
                 res = subprocess.run(["sudo", "true"], check=False)
             if res.returncode != 0:
                 raise PermissionError(
-                    "Failed to acquire sudo credentials. Operation aborted before modifying files."
+                    f"Failed to acquire sudo credentials{pkg_suffix}. Operation aborted before modifying files."
                 )
         except (subprocess.SubprocessError, FileNotFoundError, KeyboardInterrupt) as e:
             raise PermissionError(
-                f"Sudo privilege check failed ({e}). Operation aborted."
+                f"Sudo privilege check failed{pkg_suffix} ({e}). Operation aborted."
             ) from e
 
 

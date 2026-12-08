@@ -944,11 +944,11 @@ class TestStageRepo(unittest.TestCase):
         self.workspace_config.packages_enable["pkg_sudo"] = True
         render_package(self.workspace_config, pkg_sudo_src)
 
-        # Initial staging: changes exist, so assert_can_escalate MUST be called
+        # Initial staging: changes exist, so assert_can_escalate MUST be called with the sudo package(s)
         with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo:
             changes1 = run_primitive_4_stage_render_to_install(self.workspace_config, ["pkg_sudo"])
             self.assertEqual(len(changes1), 1)
-            mock_sudo.assert_called_once_with()
+            mock_sudo.assert_called_once_with(("pkg_sudo",), operation="staging")
 
         # Second staging with ZERO changes: assert_can_escalate must NOT be called
         with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo:

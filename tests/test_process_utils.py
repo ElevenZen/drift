@@ -301,6 +301,51 @@ class TestProcessUtils(unittest.TestCase):
                 assert_can_escalate()
             self.assertIsInstance(ctx2.exception, DriftError)
             self.assertIsInstance(ctx2.exception, PermissionError)
+            self.assertIn("One or more packages require elevated Administrator privileges", str(ctx2.exception))
+
+            with self.assertRaises(AdminPrivilegeError) as ctx3:
+                assert_can_escalate(("sysctl", "udev"), operation="installation")
+            self.assertIn("Package(s) sysctl, udev require elevated Administrator privileges", str(ctx3.exception))
+
+    def test_assert_can_escalate_logs_packages_and_operation(self) -> None:
+        from io import StringIO
+        from unittest.mock import MagicMock
+        from drift.core.constants import set_test_mode
+
+        with self.assertRaises(TypeError):
+            assert_can_escalate("sysctl")  # type: ignore[arg-type]
+
+        try:
+            set_test_mode(True, enable_logging=True)
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), \
+                 patch.object(sys, "platform", "linux"), \
+                 patch("os.geteuid", return_value=1000, create=True), \
+                 patch("subprocess.run", return_value=MagicMock(returncode=0)):
+                with self.assertLogs("drift.utils.process_utils", level="INFO") as logs_op:
+                    assert_can_escalate(("sysctl", "udev", "sysctl"), operation="staging")
+                self.assertTrue(
+                    any(
+                        "Verifying sudo credentials before staging (required by: sysctl, udev)..." in m
+                        for m in logs_op.output
+                    ),
+                    logs_op.output,
+                )
+
+                with self.assertLogs("drift.utils.process_utils", level="INFO") as logs_plain:
+                    assert_can_escalate()
+                self.assertTrue(
+                    any("Verifying sudo credentials..." in m for m in logs_plain.output),
+                    logs_plain.output,
+                )
+        finally:
+            set_test_mode(True, enable_logging=False)
+
+        with patch.object(sys, "platform", "linux"), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch("subprocess.run", return_value=MagicMock(returncode=1)):
+            with self.assertRaises(PermissionError) as ctx_err:
+                assert_can_escalate(("sysctl",), operation="installation")
+            self.assertIn("(required by: sysctl)", str(ctx_err.exception))
 
     def test_decode_process_stream(self) -> None:
         from drift.utils.process_utils import decode_process_stream

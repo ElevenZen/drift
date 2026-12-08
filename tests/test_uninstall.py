@@ -959,6 +959,22 @@ fi
         self.assertTrue(context.sudo)
         self.assertTrue(context.file_action_context.sudo)
 
+        from unittest.mock import patch
+        from drift.hooks.lifecycle_hooks import HookExecFlags
+        from drift.primitives.uninstall_repo import assert_packages_uninstall_ready
+        from drift.models import UninstallOptions
+
+        state_registry = load_state_registry(self.install_dir / "state.toml")
+        with patch("drift.primitives.uninstall_repo.assert_can_escalate") as mock_sudo:
+            assert_packages_uninstall_ready(
+                workspace_config=self.workspace_config,
+                packages_to_uninstall={pkg: state},
+                pkg_config_map={pkg: pkg_config},
+                state_registry=state_registry,
+                options=UninstallOptions(dry_run=False, no_deps=True, flags=HookExecFlags(no_hooks=True)),
+            )
+            mock_sudo.assert_called_once_with((pkg,), operation="uninstallation")
+
     def test_uninstall_detach_copy_package_produces_zero_host_actions(self):
         """Verifies that detaching a COPY package produces zero host mutations and unregisters cleanly."""
         pkg = "pkg_detach_copy"

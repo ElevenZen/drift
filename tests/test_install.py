@@ -3794,7 +3794,7 @@ class TestInstallRepo(unittest.TestCase):
              patch("drift.primitives.install_repo.execute_package_actions"):
             res_live = execute_install(self.workspace_config, plan)
             self.assertEqual(res_live.status, "SUCCESS")
-            mock_sudo.assert_called_once()
+            mock_sudo.assert_called_once_with(("pkg_sudo",), operation="installation")
 
         # 5. Second live execution with ZERO changes (reinstall=False): assert_can_escalate must NOT be called
         # Simulate that sudo_file.txt is now deployed on host matching install/
@@ -3844,7 +3844,7 @@ class TestInstallRepo(unittest.TestCase):
                 metadata,
                 options=InstallOptions(reinstall=True),
             )
-            mock_sudo.assert_called_once()
+            mock_sudo.assert_called_once_with(("pkg_sudo",), operation="installation")
 
     def test_prepare_install_excludes_skipped_packages(self) -> None:
         """Verifies that prepare_install excludes packages without mutations from packages_install_order."""

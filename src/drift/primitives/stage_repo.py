@@ -63,7 +63,7 @@ Layers (ordered bottom-up by dependency):
 
 import logging
 from pathlib import Path
-from typing import Optional, Sequence, Dict, Mapping
+from typing import Optional, Sequence, Dict, Mapping, Tuple
 
 from ..config.workspace_config import WorkspaceConfig
 from ..config.package_config import PackageConfig, PackageDependencies
@@ -205,9 +205,11 @@ def stage_modified_packages(
         return
 
     # 1. Check sudo privilege ONLY if any package with actual changes requires sudo
-    needs_sudo = any(pkg_metadata[p.package].package.sudo for p in packages_to_stage)
-    if needs_sudo:
-        assert_can_escalate()
+    sudo_pkgs: Tuple[str, ...] = tuple(
+        map(lambda p: p.package, filter(lambda p: pkg_metadata[p.package].package.sudo, packages_to_stage))
+    )
+    if sudo_pkgs:
+        assert_can_escalate(sudo_pkgs, operation="staging")
 
     # 2. Set state of packages with changes to "staging" before staging to prevent partial staging issues
     for p in packages_to_stage:
