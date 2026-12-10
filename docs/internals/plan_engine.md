@@ -14,10 +14,10 @@ Traditional dotfile managers and configuration orchestrators suffer from acute d
 * **Silent Host Overwrite Hazards**: If a user hot-edits a file directly on the host system (e.g. via a GUI preferences menu or emergency edit), running deployment without prior drift visibility results in silent, catastrophic overwrites.
 
 ### 1.2 The Full-Cycle Dry-Run Mission
-Drift's planning engine solves these problems by providing an **end-to-end, zero-mutation simulation** of the complete deployment pipeline:
-1. **Four-Phase Completeness**: Simultaneously simulates Phase 0 (Host Drift Inspection), Phase 1 (Sandbox Template Compilation), Phase 2 (Delta Staging), and Phase 3 (Physical Host Installation).
-2. **Ephemeral Sandbox Isolation**: Isolates template compilation in a disposable temporary directory (`tmp_sandbox/render/`), guaranteeing that real `render/.git` and `install/.git` repositories remain 100% untouched.
-3. **Path Masking for Symlink Identity**: Bridges the path divergence between temporary sandbox files and canonical `install/` paths, ensuring existing host symlinks evaluate as `SKIP_IDENTICAL` rather than triggering false conflict overwrites.
+Drift's planning engine solves these problems by providing an **end-to-end, host-and-state-preserving simulation** of the complete deployment pipeline:
+1. **Four-Phase Completeness**: Simultaneously executes Phase 0 (Host Drift Inspection), Phase 1 (Template Compilation into transient `render/`), Phase 2 (Delta Staging Preview), and Phase 3 (Physical Host Delivery Preview).
+2. **Consistent Transient `render/` Semantics**: Refreshes the workspace's `render/` working tree directly (matching `drift status`, `drift diff`, and `drift adopt` and warming the Merkle render cache for a subsequent `drift deploy`) while guaranteeing that `src/`, `render/.git` commit history, `install/` (both working tree and `.git`), `state.toml`, and the host filesystem remain 100% untouched.
+3. **Path Masking for Symlink Identity**: Bridges the path divergence between candidate files in `render/` and canonical `install/` paths via `with_install_sandbox(render_path)` / `source_dir_mask`, ensuring existing host symlinks evaluate as `SKIP_IDENTICAL` rather than triggering false conflict overwrites.
 4. **Decoupled Fault Isolation**: Traps errors per-package across render, stage, and install phases so that a single misconfigured package does not obliterate the visibility of healthy sibling packages.
 5. **Batch Conflict Auditing & Pipeline Failure Guidance**: Detects intra-batch cross-package collisions upfront and prominently warns users if a live `drift deploy` would fail.
 
@@ -32,17 +32,17 @@ $$\mathcal{W} = (\mathcal{S}, \mathcal{R}, \mathcal{I}, \mathcal{H}, \mathcal{M}
 The live deployment workflow is a composition of four state-mutating transitions:
 $$\mathcal{W}_{t+1} = (\text{Install} \circ \text{Stage} \circ \text{Sentinel} \circ \text{Render})(\mathcal{W}_t)$$
 
-The planning engine models this sequence as a pure, side-effect-free simulation function $\Pi$:
+The planning engine refreshes the transient `render/` compilation cache and models staging and physical delivery as a read-only simulation function $\Pi$:
 $$\Pi(\mathcal{W}_t) \to \text{WorkspaceDeployPreview}$$
 
 ### 2.2 Strict Invariant Guarantees
-During the execution of $\Pi$, the following zero-mutation invariants are strictly preserved:
+During the execution of $\Pi$, the following invariants are strictly preserved:
 
 * **Source Invariance**:
   $$\Delta \mathcal{S} = \varnothing$$
-* **Render Repository Git Invariance**:
-  $$\Delta \mathcal{R}_{\text{git}} = \varnothing, \quad \Delta \mathcal{R}_{\text{working_tree}} = \varnothing$$
-* **Install Repository Git Invariance**:
+* **Render Repository Git History Invariance** (working tree refreshes transiently like `drift status` / `drift diff`):
+  $$\Delta \mathcal{R}_{\text{git}} = \varnothing$$
+* **Install Repository Git & Working Tree Invariance**:
   $$\Delta \mathcal{I}_{\text{git}} = \varnothing, \quad \Delta \mathcal{I}_{\text{working_tree}} = \varnothing$$
 * **Host System Invariance**:
   $$\Delta \mathcal{H} = \varnothing$$
@@ -54,8 +54,8 @@ During the execution of $\Pi$, the following zero-mutation invariants are strict
 In symlink deployment mode, existing files on the host $\mathcal{H}$ are symbolic links pointing directly to the canonical install directory:
 $$h \in \mathcal{H} \implies \operatorname{readlink}(h) = \mathcal{I}_{\text{canonical}} / \text{pkg} / \text{file}$$
 
-During a dry-run plan, candidate files are generated inside an ephemeral sandbox directory:
-$$\text{candidate_file} = \mathcal{R}_{\text{sandbox}} / \text{pkg} / \text{file}$$
+During a dry-run plan (and pre-stage deployment planning in `deploy_repo.py`), candidate files reside in the rendered `render/` directory because `install/` has not been staged yet:
+$$\text{candidate_file} = \mathcal{R}_{\text{canonical}} / \text{pkg} / \text{file}$$
 
 If a naive file delivery planner compares $\operatorname{readlink}(h)$ against $\text{candidate_file}$, the equality fails:
 $$\operatorname{readlink}(h) \neq \text{candidate_file}$$
@@ -63,14 +63,14 @@ $$\operatorname{readlink}(h) \neq \text{candidate_file}$$
 Without path masking, the delivery engine would classify every existing, perfectly synchronized symlink on the host as a **Conflict**, generating false `BACKUP_OVERWRITE` and `CREATE_SYMLINK` actions instead of `SKIP_IDENTICAL`.
 
 #### The Path Mask Solution
-Drift introduces the `source_dir_mask` primitive in [`src/drift/core/folder_delivery.py`](../../src/drift/core/folder_delivery.py). When inspecting a symlink on the host, the inspection algebra evaluates:
+Drift introduces the `source_dir_mask` primitive in [`src/drift/core/folder_delivery.py`](../../src/drift/core/folder_delivery.py) (fed by `WorkspaceConfig.with_install_sandbox(render_path)` / `install_path_mask`). When inspecting a symlink on the host, the inspection algebra evaluates:
 $$\operatorname{effective_source} = \mathcal{I}_{\text{mask}} / \text{rel_path} \quad \text{if } \mathcal{I}_{\text{mask}} \neq \text{None} \quad \text{else } \text{candidate_file}$$
 
 $$\text{is_identical} \iff \operatorname{readlink}(h) = \operatorname{effective_source}$$
 
 This guarantees:
 1. Host symlinks are evaluated against their intended permanent destination ($\mathcal{I}_{\text{canonical}}$).
-2. Content hashing and permission validation inspect the freshly rendered candidate in $\mathcal{R}_{\text{sandbox}}$.
+2. Content hashing and permission validation inspect the freshly rendered candidate in $\mathcal{R}_{\text{canonical}}$.
 3. Planned `FileAction`s report resolved canonical paths ($\mathcal{I}_{\text{canonical}} \to h$).
 
 ---
@@ -90,24 +90,20 @@ preview_deploy(workspace_config, target_pkgs, options: DeployOptions)
 ├── Phase 0: Audit Host Drift (audit_host_drift)
 │   └── prepare_reverse_sync(missing_ok=True) -> Dict[str, PackageReverseSyncPlan]
 │
-├── Ephemeral Sandbox Context (enter_plan_sandbox)
-│   │
-│   ├── Phase 1: Sandbox Template Compilation (execute_sandbox_render_phase)
-│   │   ├── RenderCache & Merkle lockfile validation (.drift/render_lock.json)
-│   │   ├── render_package(sandbox_workspace_config, pkg_dir, options)
-│   │   └── DigestionResult.rebase to canonical render/ -> (render_plans, render_errors)
-│   │
-│   ├── Phase 2: Sandbox Staging Planning (execute_sandbox_stage_phase)
-│   │   ├── assert_packages_hooks_exist(will_install_payload=True)
-│   │   ├── plan_package_stage(pkg, install_base, render_base)
-│   │   └── rebase action paths to canonical render/ -> (stage_plans, stage_errors)
-│   │
-│   └── Phase 3: Physical Delivery Planning (execute_sandbox_install_phase)
-│       ├── Batch Guard: assert_no_cross_package_conflicts(eligible_pkgs)
-│       └── Package Loop (with full_universe_deps=None):
-│           ├── assert_packages_install_ready(will_install_payload=True)
-│           ├── PackageInstallContext.from_package(install_workspace_config, ...)
-│           └── plan_package_install(context, deployable_files, deployed_files, ...) -> (install_plans, install_errors)
+├── Phase 1: Direct Template Compilation into render/ (execute_plan_render_phase)
+│   ├── RenderCache & Merkle lockfile validation (.drift/render_lock.json)
+│   └── render_package(workspace_config, pkg_dir, options) -> (render_plans, render_errors)
+│
+├── Phase 2: Staging Planning (execute_plan_stage_phase)
+│   └── plan_package_stage(pkg, install_base, render_base) -> (stage_plans, stage_errors)
+│
+├── Phase 3: Physical Delivery Planning (execute_plan_install_phase)
+│   ├── Redirect install_directory -> render_path via with_install_sandbox(render_path)
+│   ├── Batch Guard: assert_no_cross_package_conflicts(eligible_pkgs)
+│   └── Package Loop (with full_universe_deps=None):
+│       ├── assert_packages_install_ready(will_install_payload=True)
+│       ├── PackageInstallContext.from_package(install_workspace_config, ...)
+│       └── plan_package_install(context, deployable_files, deployed_files, ...) -> (install_plans, install_errors)
 │
 └── Phase 4: Result Assembly & Presentation
     ├── assemble_package_deploy_preview -> Dict[str, PackageDeployPreview]
@@ -123,29 +119,21 @@ Before compiling templates, Drift inspects active host files using [`prepare_rev
 * Detects runtime modifications (GUI changes, emergency hot-fixes).
 * If drift is found on any targeted package, conservatively records a `drift_warning` and flags the preview status as `DRIFT_DETECTED` (unless bypassed via `--force`; note that live `drift deploy` renders first and auto-resolves convergent drifts whose reverse-synced `install/` matches freshly rendered `render/`).
 
-### 3.2 Phase 1: Ephemeral Sandbox Template Compilation
-Managed within [`enter_plan_sandbox`](../../src/drift/primitives/plan_repo.py):
-* Creates a temporary scratch directory via `tempfile.TemporaryDirectory(prefix="drift_plan_sandbox_")`.
-* Pre-copies existing `render/<pkg>` trees to preserve Merkle lockfile state for fast cache hits.
-* Injects a sandboxed [`WorkspaceConfig`](../../src/drift/config/workspace_config.py) configured with:
-  - `render_directory = tmp_sandbox / render`
-  - `render_path_mask = real_workspace.render_path`
-  - `install_path_mask = real_workspace.install_path`
-  - Isolated `RenderCache()` instance
-* Calls [`render_package`](../../src/drift/render/render_package.py) in topological DAG order and verifies that compiled `.drift/drift_package.toml` was emitted in the sandbox (marking missing config emission as a `FAILED` render error so staging, install planning, and dependent packages are skipped).
-* Rebases all generated `FileAction` paths so that planned actions point to canonical `render/` rather than the temporary directory.
+### 3.2 Phase 1: Direct Template Compilation into `render/`
+Executed in [`execute_plan_render_phase`](../../src/drift/primitives/plan_repo.py):
+* Calls [`render_package`](../../src/drift/render/render_package.py) directly against canonical `workspace_config.render_path` in topological DAG order, reusing and warming `.drift/render_lock.json` and `workspace_config.render_cache` (without creating `render/.git` commits).
+* Verifies that compiled `.drift/drift_package.toml` was emitted in `render/<pkg>/` (marking missing config emission as a `FAILED` render error so staging, install planning, and dependent packages are skipped).
 * If a package fails compilation, records `render_errors[pkg]` and blocks downstream packages that depend on it.
 
-### 3.3 Phase 2: Sandbox Staging Planning
-Executed in [`execute_sandbox_stage_phase`](../../src/drift/primitives/plan_repo.py):
-* Diffs `sandbox_render/<pkg>` directly against canonical `install/<pkg>`.
-* Compiles [`PackageStagePlan`](../../src/drift/models/stage_models.py) using the declarative delivery engine without touching the filesystem.
-* Rebases action paths so source paths reference canonical `render/` and destination paths reference canonical `install/`.
+### 3.3 Phase 2: Staging Planning
+Executed in [`execute_plan_stage_phase`](../../src/drift/primitives/plan_repo.py):
+* Diffs canonical `render/<pkg>` directly against canonical `install/<pkg>`.
+* Compiles [`PackageStagePlan`](../../src/drift/models/stage_models.py) using the declarative delivery engine without touching `install/`.
 * Isolates per-package staging exceptions into `stage_errors[pkg]`.
 
 ### 3.4 Phase 3: Physical Delivery Planning
-Executed in [`execute_sandbox_install_phase`](../../src/drift/primitives/plan_repo.py):
-* Loads each eligible package's compiled configuration strictly via `PackageConfig.from_install_dir` from the install-sandboxed `sandbox_render/<pkg>/.drift/drift_package.toml` (preserving canonical `render_path_mask` and `install_path_mask` for `drift_package_*` facts) and discovers candidate deployable files.
+Executed in [`execute_plan_install_phase`](../../src/drift/primitives/plan_repo.py):
+* Redirects `install_directory` to canonical `render_path` via `workspace_config.with_install_sandbox(workspace_config.render_path)` (preserving canonical `install_path_mask` for `drift_package_install_dir`, `state.toml`, and `source_dir_mask`), loads each eligible package's compiled configuration strictly via `PackageConfig.from_install_dir`, and discovers candidate deployable files.
 * **Batch Pre-Flight Guard**: Calls [`assert_no_cross_package_conflicts`](../../src/drift/primitives/package_assertions.py) across all eligible packages to audit against intra-batch destination collisions (two packages claiming the same file) and inter-package collisions (conflicting with previously installed packages in `state.toml`).
 * **Decoupled Package-by-Package Loop**: Iterates through packages in topological order with **dependency checks explicitly turned off** (`full_universe_deps=None` / `no_deps=True`), as dependency ordering was already validated upfront.
 * Calls [`assert_packages_install_ready`](../../src/drift/primitives/install_repo.py) to verify target directory permissions and hook readiness (`will_install_payload=True`) per package.
@@ -214,7 +202,7 @@ Drift supports dual CLI backends (Typer and Argparse). Flag handling is unified 
   - `--adhoc, --ad-hoc`: Allows planning explicitly disabled target packages without modifying `[packages.enable]`.
   - `-r, --reinstall`: Simulates full reinstallation (bypassing staging skip).
   - `-c, --clean, --no-cache`: Forces cache-free template compilation.
-  - `--with-hooks, --with-hook`: Executes `prepare_source` hooks in isolated scratch sandboxes during Phase 1 planning (programmatic callers passing `DeployOptions(flags=HookExecFlags(no_hooks=False))` also honor explicit `flags`).
+  - `--with-hooks, --with-hook`: Executes `probe` / `prepare_source` / `post_render` hooks during Phase 1 planning (programmatic callers passing `DeployOptions(flags=HookExecFlags(no_hooks=False))` also honor explicit `flags`).
   - `--no-hooks, --no-hook`: Bypasses pre-flight hook existence validation as well as hook execution.
   - `--no-deps`: Bypasses prerequisite dependency assertions.
   - `-v, --verbose`: Includes `SKIP_IDENTICAL` actions in expanded text output.

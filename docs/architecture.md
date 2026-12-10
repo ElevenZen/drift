@@ -54,7 +54,7 @@ Drift separates configuration management into four physical tiers backed by `bac
 
 ### Workflow 1: Declarative Template Loop (`src/` $\rightarrow$ `render/` $\rightarrow$ `install/` $\rightarrow$ Host)
 1. Edit source templates in `src/<pkg>/` or environment variables in `config/`.
-2. Inspect template compilation changes via `drift diff --template` (**Diff A**: `src/` vs `render/`) or preview the full end-to-end deployment plan in an ephemeral sandbox via `drift plan`.
+2. Inspect template compilation changes via `drift diff --template` (**Diff A**: `src/` vs `render/`) or preview the full end-to-end deployment plan via `drift plan`.
 3. Run `drift deploy`, which executes the deployment pipeline:
    * **Stage 0 (Pre-Flight & WAL Hygiene)**: Verifies that any explicitly requested packages are enabled in `[packages.enable]` (unless `--adhoc` or `--force` is passed), verifies Git committability on `render/` and `install/`, asserts no package is stuck in `"staging"` / `"installing"`, and purges stale `backup/<pkg>/wal/` folders for non-rollback-eligible packages ([`purge_redundant_wal_folders`](../src/drift/primitives/workspace_gc.py)).
    * **Stage 1 (Render, Reverse-Sync & Sentinel Drift Audit)**: Compiles `src/` $\rightarrow$ `render/` (**P2**), commits `render/` (**P3**), runs `reverse-sync` (**P1**: Host $\rightarrow$ `install/`), and auto-commits converged drifts ([`resolve_and_commit_converged_drifts`](../src/drift/primitives/adopt_repo.py)). If divergent host modifications remain in `install/`, deployment **halts immediately** with `DriftDetectedError` (Exit Code `3`).
@@ -190,7 +190,7 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
     * Compilation runs in 3 isolated phases: Phase 1 (Config) $\rightarrow$ Phase 2 (Hooks) $\rightarrow$ Phase 3 (Payload).
     * Re-rendering is skipped when $\Delta [I, T, V, E] = \emptyset$ via cryptographic Merkle hashes persisted across 3 isolated buckets in `.drift/render_lock.json` (`config_hashes`, `hook_hashes`, `payload_hashes`) and cached in-memory via `RenderCache`.
 13. **Full-Cycle Dry-Run Engine & Path Mask Invariant**:
-    * `drift plan` and `drift deploy --dry-run` execute inside an ephemeral sandbox (`tmp_sandbox/render/`) with zero mutations to `render/`, `install/`, host files, or Git state ($\Delta \mathcal{W} = \varnothing$), using `source_dir_mask` to evaluate existing host symlinks against canonical `install/` paths.
+    * `drift plan` and `drift deploy --dry-run` compile directly into the transient `render/` working tree (consistent with `drift status`, `drift diff`, and `drift adopt`) with zero mutations to `src/`, `render/.git` commits, `install/`, `state.toml`, or host files, using `install_path_mask` / `source_dir_mask` to evaluate existing host symlinks against canonical `install/` paths.
 14. **3-State Path Taxonomy & Cross-Platform Anchor Invariant**:
     * `pathlib.Path` instances fall into 3 mutually exclusive states: **Strictly Relative** (`not p.anchor`), **Partially Anchored** (`bool(p.anchor) and not p.is_absolute()`), and **Strictly Absolute** (`p.is_absolute()`).
     * Relative fields enforce `check_is_relative_path(p)`; absolute fields enforce `check_is_absolute_path(p)`; hybrid fields explicitly reject Partially Anchored paths (`check_is_partially_anchored_path`) via `resolve_hybrid_path` before branching `branch(check_is_absolute_path(p), lambda: p, lambda: base_dir / p)`.

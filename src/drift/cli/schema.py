@@ -429,7 +429,7 @@ def build_completion_schema() -> CompletionSchema:
                     ),
                     OptionSpec(
                         flags=["--with-hooks", "--with-hook"],
-                        description="Execute pre-flight hooks in isolated scratch sandbox",
+                        description="Execute Phase 1 lifecycle hooks (probe, prepare_source, post_render) during planning",
                         dest="with_hooks",
                         mutex_group="hooks_mode",
                     ),

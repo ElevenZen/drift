@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple, TYPE_CHECKING, Union
 
@@ -12,7 +12,6 @@ from ..core.file_action import (
     format_action_line,
     format_action_summary,
     is_mutating_action,
-    rebase_file_action,
 )
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
@@ -104,13 +103,6 @@ class PackageRenderResult(SerializableModel):
     def has_changes(self) -> bool:
         """Returns True if any file was rendered, copied, or pruned (excluding pure cache skips and info messages)."""
         return any(is_mutating_action(a) for a in self.actions)
-
-    def rebased(self, old_base: Path, new_base: Path) -> PackageRenderResult:
-        """Returns a copy of PackageRenderResult with all action paths rebased from old_base to new_base."""
-        return replace(
-            self,
-            actions=[rebase_file_action(a, old_base, new_base) for a in self.actions],
-        )
 
     def format_text(self, verbose: bool = False) -> str:
         """Formats the render plan for human-readable terminal output."""

@@ -19,22 +19,22 @@ Pipeline Architecture:
             - Phase 0 Audit: executes read-only host drift inspection via
               audit_host_drift [Layer 1] (prepare_reverse_sync)
 
-    2. Multi-Phase Ephemeral Sandbox Planning (enter_plan_sandbox [Layer 2]):
-        Creates a temporary render/ sandbox pre-seeded with existing render/<pkg> trees and
-        directs a cloned WorkspaceConfig to it via with_render_sandbox:
-            - Phase 1 (Render): execute_sandbox_render_phase [Layer 2]
+    2. Multi-Phase Deployment Planning (Direct `render/` Refresh + Non-Mutating Stage/Install):
+        Compiles directly into the workspace's `render/` working tree (matching `drift status`,
+        `drift diff`, and `drift adopt` without creating `render/.git` commits or mutating
+        `install/`, `state.toml`, or host files):
+            - Phase 1 (Render): execute_plan_render_phase [Layer 2]
                 * Seeds errors with midway_errors and blocks packages with failed required dependencies
-                * Compiles source templates in sandbox (render_package) and rebases paths to canonical render/
+                * Compiles source templates directly into canonical `render/` (`render_package`)
                 * Propagates status == "SKIPPED" (benign requirement skip) without error
                 * Verifies compiled output via check_has_compiled_package_config (missing
                   .drift/drift_package.toml marks package FAILED)
-            - Phase 2 (Stage): execute_sandbox_stage_phase [Layer 2]
+            - Phase 2 (Stage): execute_plan_stage_phase [Layer 2]
                 * Excludes packages in render_errors, skipped_pkgs, or with enable_install=False
-                * Diffs sandbox render/ against canonical install/ via plan_package_stage and
-                  rebases paths to canonical render/
-            - Phase 3 (Install): execute_sandbox_install_phase [Layer 2]
+                * Diffs canonical `render/` against canonical `install/` via plan_package_stage
+            - Phase 3 (Install): execute_plan_install_phase [Layer 2]
                 * Excludes packages in render_errors, stage_errors, skipped_pkgs, or enable_install=False
-                * Redirects install_directory to sandbox render/ via with_install_sandbox
+                * Redirects `install_directory` to canonical `render/` via with_install_sandbox
                 * Loads compiled metadata via PackageConfig.from_install_dir
                 * Runs post-skip dependency check (assert_required_package_dependencies_exist) when
                   skipped_pkgs is non-empty and not (force or no_deps), and batch conflict check
@@ -58,11 +58,10 @@ Layers (ordered bottom-up by dependency):
         check_midway_states
         load_source_package_metadata
         audit_host_drift
-    Layer 2: Ephemeral Sandbox Topology & Multi-Phase Planning
-        enter_plan_sandbox
-        execute_sandbox_render_phase
-        execute_sandbox_stage_phase
-        execute_sandbox_install_phase
+    Layer 2: Multi-Phase Planning Pipeline
+        execute_plan_render_phase
+        execute_plan_stage_phase
+        execute_plan_install_phase
     Layer 3: Single Package Preview Assembly
         assemble_package_deploy_preview
     Layer 4: Workspace Deploy Preview Orchestration
@@ -73,13 +72,10 @@ Layers (ordered bottom-up by dependency):
 from __future__ import annotations
 
 import logging
-import shutil
-import tempfile
-from contextlib import contextmanager
 from dataclasses import replace
 from itertools import starmap
 from pathlib import Path
-from typing import Dict, FrozenSet, Generator, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from ..config.workspace_config import WorkspaceConfig
 from ..config.package_config import PackageConfig
@@ -177,46 +173,17 @@ def audit_host_drift(
 
 
 # =====================================================================
-# Layer 2: Ephemeral Sandbox Topology & Isolated Render
+# Layer 2: Multi-Phase Planning Pipeline
 # =====================================================================
 
-@contextmanager
-def enter_plan_sandbox(
+def execute_plan_render_phase(
     workspace_config: WorkspaceConfig,
-    target_packages: Sequence[str] = (),
-) -> Generator[Tuple[Path, WorkspaceConfig], None, None]:
-    """Creates an ephemeral sandbox directory and builds a sandbox-redirected WorkspaceConfig.
-
-    Pre-copies existing package render trees for target_packages (no pre-copies when empty)
-    to preserve baseline state for cache hits and stage diffing. Upon exit, the sandbox is removed.
-    """
-    with tempfile.TemporaryDirectory(prefix="drift_plan_sandbox_") as tmp_dir:
-        sandbox_root = Path(tmp_dir).resolve()
-        sandbox_render = sandbox_root / "render"
-        sandbox_render.mkdir(parents=True, exist_ok=True)
-
-        # Pre-copy existing render/<pkg> to sandbox_render/<pkg>
-        real_render = workspace_config.render_path
-        for pkg in target_packages:
-            src_pkg_render = real_render / pkg
-            if src_pkg_render.is_dir():
-                dst_pkg_render = sandbox_render / pkg
-                shutil.copytree(src_pkg_render, dst_pkg_render, symlinks=True)
-
-        sandbox_workspace_config = workspace_config.with_render_sandbox(sandbox_render)
-
-        yield sandbox_root, sandbox_workspace_config
-
-
-def execute_sandbox_render_phase(
-    sandbox_workspace_config: WorkspaceConfig,
-    real_workspace_config: WorkspaceConfig,
     packages_install_order: Sequence[str],
     pkg_metadata: Dict[str, PackageConfig],
     options: DeployOptions,
     midway_errors: Optional[Dict[str, str]] = None,
 ) -> Tuple[Dict[str, PackageRenderResult], Dict[str, str]]:
-    """Compiles source packages in an isolated sandbox and rebases action paths to canonical render/.
+    """Compiles source packages directly into canonical `render/` (without committing `render/.git`).
 
     Returns:
         A tuple of (render_plans, render_errors) mapping package name to results.
@@ -227,7 +194,7 @@ def execute_sandbox_render_phase(
     if midway_errors:
         render_errors.update(midway_errors)
 
-    base_hook_flags = options.get_hook_flags(settings=sandbox_workspace_config.settings)
+    base_hook_flags = options.get_hook_flags(settings=workspace_config.settings)
     effective_no_hooks: bool = branch(
         options.no_hooks,
         lambda: True,
@@ -259,7 +226,7 @@ def execute_sandbox_render_phase(
                 render_errors[pkg] = err_msg
                 continue
 
-        pkg_dir = sandbox_workspace_config.source_path / pkg
+        pkg_dir = workspace_config.source_path / pkg
         scoped_render_opts = RenderOptions(
             no_cache=options.no_cache,
             dry_run=False,
@@ -272,35 +239,31 @@ def execute_sandbox_render_phase(
         )
         try:
             render_res = render_package(
-                sandbox_workspace_config,
+                workspace_config,
                 pkg_dir,
                 options=scoped_render_opts,
             )
-            rebased_res = render_res.rebased(
-                sandbox_workspace_config.render_path,
-                real_workspace_config.render_path,
-            )
             if render_res.status == "SKIPPED":
-                render_plans[pkg] = rebased_res
+                render_plans[pkg] = render_res
             elif not render_res.is_success:
-                render_plans[pkg] = rebased_res
+                render_plans[pkg] = render_res
                 render_errors[pkg] = render_res.error or f"Package '{pkg}' rendering failed."
-            elif not check_has_compiled_package_config(sandbox_workspace_config.render_path / pkg):
+            elif not check_has_compiled_package_config(workspace_config.render_path / pkg):
                 err_msg = (
                     f"Package '{pkg}' render failed to produce compiled configuration "
                     f"'{DRIFT_INTERNAL_DIR_NAME}/{PACKAGE_CONFIG_FILE_NAME}'."
                 )
                 render_errors[pkg] = err_msg
-                render_plans[pkg] = replace(rebased_res, status="FAILED", error=err_msg)
+                render_plans[pkg] = replace(render_res, status="FAILED", error=err_msg)
             else:
-                render_plans[pkg] = rebased_res
+                render_plans[pkg] = render_res
         except Exception as e:
             logger.debug(f"Render exception during plan for package '{pkg}':", exc_info=True)
             err_msg = str(e)
             render_errors[pkg] = err_msg
             render_plans[pkg] = PackageRenderResult(
                 package=pkg,
-                drift_root=real_workspace_config.drift_root,
+                drift_root=workspace_config.drift_root,
                 status="FAILED",
                 error=err_msg,
             )
@@ -308,15 +271,14 @@ def execute_sandbox_render_phase(
     return render_plans, render_errors
 
 
-def execute_sandbox_stage_phase(
-    sandbox_workspace_config: WorkspaceConfig,
-    real_workspace_config: WorkspaceConfig,
+def execute_plan_stage_phase(
+    workspace_config: WorkspaceConfig,
     packages_order: Sequence[str],
     pkg_metadata: Dict[str, PackageConfig],
     render_errors: Mapping[str, str],
     skipped_pkgs: FrozenSet[str] = frozenset(),
 ) -> Tuple[Dict[str, PackageStagePlan], Dict[str, str]]:
-    """Diffs sandbox rendered packages against canonical install/ and rebases action paths."""
+    """Diffs rendered packages in canonical `render/` against canonical `install/`."""
     eligible_pkgs: Tuple[str, ...] = tuple(
         filter(
             lambda pkg: (
@@ -332,12 +294,9 @@ def execute_sandbox_stage_phase(
         try:
             stage_plan = plan_package_stage(
                 pkg=pkg,
-                install_base=real_workspace_config.install_path,
-                render_base=sandbox_workspace_config.render_path,
-                drift_root=real_workspace_config.drift_root,
-            ).rebased(
-                sandbox_workspace_config.render_path,
-                real_workspace_config.render_path,
+                install_base=workspace_config.install_path,
+                render_base=workspace_config.render_path,
+                drift_root=workspace_config.drift_root,
             )
             return pkg, stage_plan, None
         except Exception as e:
@@ -345,7 +304,7 @@ def execute_sandbox_stage_phase(
             err_msg = str(e) or f"Stage planning failed for package '{pkg}'."
             return pkg, PackageStagePlan(
                 package=pkg,
-                drift_root=real_workspace_config.drift_root,
+                drift_root=workspace_config.drift_root,
                 actions=[],
             ), err_msg
 
@@ -360,8 +319,8 @@ def execute_sandbox_stage_phase(
     return stage_plans, stage_errors
 
 
-def execute_sandbox_install_phase(
-    sandbox_workspace_config: WorkspaceConfig,
+def execute_plan_install_phase(
+    workspace_config: WorkspaceConfig,
     packages_order: Sequence[str],
     pkg_metadata: Dict[str, PackageConfig],
     options: DeployOptions,
@@ -393,15 +352,16 @@ def execute_sandbox_install_phase(
     # `drift plan` catches missing hook scripts and binaries just like live `drift deploy`.
     hook_flags = resolve_options_hook_flags(
         options.flags,
-        settings=sandbox_workspace_config.settings,
+        settings=workspace_config.settings,
         dry_run=True,
         no_cache=options.no_cache,
         fallback_no_hooks=options.no_hooks,
     )
 
-    # Prepare install workspace config whose install_directory points to sandbox render
-    install_workspace_config = sandbox_workspace_config.with_install_sandbox(
-        sandbox_workspace_config.render_path
+    # Point install_directory at canonical render/ while preserving install_path_mask
+    # so host delivery planning inspects freshly rendered payloads without touching install/.
+    install_workspace_config = workspace_config.with_install_sandbox(
+        workspace_config.render_path
     )
 
     def _resolve_install_meta(pkg: str) -> Tuple[str, Optional[PackageConfig], Optional[str]]:
@@ -562,8 +522,9 @@ def preview_deploy(
     """Simulates deployment planning and compiles a full-cycle WorkspaceDeployPreview.
 
     Runs pre-flight topological dependency ordering, executes Phase 0 host drift inspection,
-    compiles source templates in an isolated ephemeral sandbox (Phase 1), and builds declarative
-    PackageDeployPreviews without mutating the host filesystem or committing to state repositories.
+    compiles source templates directly into the workspace's `render/` working tree (Phase 1,
+    without committing `render/.git`), and builds declarative Stage/Install previews without
+    mutating `install/`, `state.toml`, or the host filesystem.
 
     Args:
         workspace_config: The workspace configuration instance.
@@ -638,47 +599,44 @@ def preview_deploy(
     # 5. Phase 0 Audit: Non-destructive host drift inspection (pure read-only)
     rev_sync_map = audit_host_drift(workspace_config, discovered_pkgs)
 
-    # 6. Multi-Phase Ephemeral Sandbox Planning (Phase 1 Render -> Phase 2 Stage -> Phase 3 Install)
-    with enter_plan_sandbox(workspace_config, target_packages=discovered_pkgs) as (sandbox_root, sandbox_workspace):
-        # Phase 1: Isolated Ephemeral Sandbox Render
-        render_plans, render_errors = execute_sandbox_render_phase(
-            sandbox_workspace_config=sandbox_workspace,
-            real_workspace_config=workspace_config,
-            packages_install_order=packages_install_order,
-            pkg_metadata=pkg_metadata,
-            options=opts,
-            midway_errors=midway_errors,
-        )
+    # 6. Multi-Phase Planning (Phase 1 Render -> Phase 2 Stage -> Phase 3 Install)
+    # Phase 1: Render directly into canonical render/ (no git commit)
+    render_plans, render_errors = execute_plan_render_phase(
+        workspace_config=workspace_config,
+        packages_install_order=packages_install_order,
+        pkg_metadata=pkg_metadata,
+        options=opts,
+        midway_errors=midway_errors,
+    )
 
-        skipped_render_pkgs: FrozenSet[str] = frozenset(
-            starmap(
-                lambda pkg, r_plan: pkg,
-                star_filter(lambda _pkg, r_plan: r_plan.status == "SKIPPED", render_plans.items()),
-            )
+    skipped_render_pkgs: FrozenSet[str] = frozenset(
+        starmap(
+            lambda pkg, r_plan: pkg,
+            star_filter(lambda _pkg, r_plan: r_plan.status == "SKIPPED", render_plans.items()),
         )
+    )
 
-        # Phase 2: Sandbox Staging Planning
-        stage_plans, stage_errors = execute_sandbox_stage_phase(
-            sandbox_workspace_config=sandbox_workspace,
-            real_workspace_config=workspace_config,
-            packages_order=packages_install_order,
-            pkg_metadata=pkg_metadata,
-            render_errors=render_errors,
-            skipped_pkgs=skipped_render_pkgs,
-        )
+    # Phase 2: Staging Planning (canonical render/ -> canonical install/)
+    stage_plans, stage_errors = execute_plan_stage_phase(
+        workspace_config=workspace_config,
+        packages_order=packages_install_order,
+        pkg_metadata=pkg_metadata,
+        render_errors=render_errors,
+        skipped_pkgs=skipped_render_pkgs,
+    )
 
-        # Phase 3: Physical Install Planning
-        install_plans, install_errors, install_global_errors = execute_sandbox_install_phase(
-            sandbox_workspace_config=sandbox_workspace,
-            packages_order=packages_install_order,
-            pkg_metadata=pkg_metadata,
-            options=opts,
-            render_errors=render_errors,
-            stage_errors=stage_errors,
-            state_registry=state_registry,
-            stage_plans=stage_plans,
-            skipped_pkgs=skipped_render_pkgs,
-        )
+    # Phase 3: Physical Install Planning (via install_path_mask pointing at canonical render/)
+    install_plans, install_errors, install_global_errors = execute_plan_install_phase(
+        workspace_config=workspace_config,
+        packages_order=packages_install_order,
+        pkg_metadata=pkg_metadata,
+        options=opts,
+        render_errors=render_errors,
+        stage_errors=stage_errors,
+        state_registry=state_registry,
+        stage_plans=stage_plans,
+        skipped_pkgs=skipped_render_pkgs,
+    )
 
     # 7. Assemble per-package previews
     package_previews: Dict[str, PackageDeployPreview] = {

@@ -22,9 +22,10 @@ Pipeline Architecture:
        ├─ from_dict / from_workspace_dir: composes `[workspace]`, `[packages.enable]`,
        │    `[render.*]`, `[secrets]`, `[env]`, and `[settings]`, validated via
        │    `validate()` on construction.
-       └─ with_render_sandbox / with_install_sandbox: redirects tier paths to ephemeral
-            sandboxes while preserving canonical `render_path_mask` / `install_path_mask`
-            for `get_drift_package_facts()` and hook/symlink resolution.
+       └─ with_install_sandbox: redirects `install_directory` to `render/` during
+            pre-stage / plan host delivery checks while preserving canonical
+            `install_path_mask` for `get_drift_package_facts()`, `state.toml`, and
+            symlink target resolution.
 
     3. Package Discovery, Enablement & Fact Projection (WorkspaceConfig)
        ├─ get_package_names_from_dir / get_package_names_with_config_file_from_dir /
@@ -57,7 +58,7 @@ Layers (ordered bottom-up by dependency):
             - Properties: source_path, render_path, install_path, backup_path,
               default_target_path, git_user_name, git_user_email
             - Method & sandbox helpers: get_default_install_method(),
-              with_render_sandbox(), with_install_sandbox(), get_drift_package_facts()
+              with_install_sandbox(), get_drift_package_facts()
             - Discovery & filtering: get_package_names_from_dir(),
               check_dir_has_package_config(), get_package_names_with_config_file_from_dir(),
               get_package_names_from_source_dir(), is_package_enabled(),
@@ -361,7 +362,7 @@ class WorkspaceSectionConfig(AlwaysTruthy):
         "hook_file",
     )
     # Workspace tier directories: strictly relative in drift_workspace.toml (enforced in from_dict),
-    # but may be absolute at runtime when redirected to a sandbox (with_render_sandbox / with_install_sandbox).
+    # but may be absolute at runtime when redirected via `with_install_sandbox`.
     DIRECTORY_FIELDS: ClassVar[Tuple[str, ...]] = (
         "source_directory",
         "render_directory",
@@ -520,17 +521,15 @@ class WorkspaceConfig(AlwaysTruthy):
     env_resolve: EnvResolve = field(default_factory=EnvResolve)
     settings: SettingsConfig = field(default_factory=SettingsConfig)
     render_cache: RenderCache = field(default_factory=RenderCache)
-    # Canonical path masks used when `workspace.render_directory` or `workspace.install_directory`
-    # is redirected to a temporary sandbox (`drift plan`) or to `render/` during pre-stage install
-    # planning (`drift deploy` Step 4a). While physical file reads/writes target the redirected
-    # `render_path` / `install_path`, these masks preserve the canonical workspace paths for:
-    #   1. Built-in template facts (`drift_package_render_dir`, `drift_package_install_dir` in `get_drift_package_facts`).
-    #   2. Lifecycle hook script path resolution (`PackageHooks.from_dict` for `post_render` / `install` hooks).
-    #   3. Symlink destination comparison against existing host symlinks (`source_dir_mask` in `plan_package_install`).
-    #   4. Canonical `state.toml` lookup (`prepare_install`).
-    #   5. Reading `drift_package.toml` of already-installed dependency packages not rendered in the current
+    # Canonical path mask used when `workspace.install_directory` is redirected to `render/`
+    # during pre-stage install planning (`drift deploy` Step 4a) and `drift plan`. While
+    # physical reads inspect the redirected `install_path`, this mask preserves the canonical
+    # `install/` path for:
+    #   1. Built-in template facts (`drift_package_install_dir` in `get_drift_package_facts`).
+    #   2. Symlink destination comparison against existing host symlinks (`source_dir_mask` in `plan_package_install`).
+    #   3. Canonical `state.toml` lookup (`prepare_install`).
+    #   4. Reading `drift_package.toml` of already-installed dependency packages not rendered in the current
     #      pipeline (`resolve_target_package_order`).
-    render_path_mask: Optional[Path] = None
     install_path_mask: Optional[Path] = None
 
     def __init__(
@@ -544,7 +543,6 @@ class WorkspaceConfig(AlwaysTruthy):
         env_resolve: Optional[EnvResolve] = None,
         settings: Optional[SettingsConfig] = None,
         render_cache: Optional[RenderCache] = None,
-        render_path_mask: Optional[Union[Path, str]] = None,
         install_path_mask: Optional[Union[Path, str]] = None,
     ) -> None:
         if not isinstance(packages_enable, (dict, Mapping)):
@@ -564,7 +562,6 @@ class WorkspaceConfig(AlwaysTruthy):
         self.env_resolve = when_none(env_resolve, EnvResolve)
         self.settings = when_none(settings, SettingsConfig)
         self.render_cache = when_none(render_cache, RenderCache)
-        self.render_path_mask = parse_optional_config_path(render_path_mask, "render_path_mask", dot_as_none=False)
         self.install_path_mask = parse_optional_config_path(install_path_mask, "install_path_mask", dot_as_none=False)
         self.validate()
 
@@ -573,7 +570,7 @@ class WorkspaceConfig(AlwaysTruthy):
         - `drift_root` must be a strictly absolute `Path`.
         - `workspace`, `packages_enable`, `packages_enable_default`, `render_engine_configs`, `secrets`,
           `env_resolve`, `settings`, and `render_cache` must match their canonical field types.
-        - `render_path_mask` and `install_path_mask` must each be `None` or a strictly absolute `Path`.
+        - `install_path_mask` must be `None` or a strictly absolute `Path`.
         Collects all independent errors and raises ConfigError.
         """
         expected_types: Tuple[Tuple[str, type], ...] = (
@@ -594,18 +591,16 @@ class WorkspaceConfig(AlwaysTruthy):
         )
         required_messages = filter(None, (root_abs_err, *check_field_types(self, expected_types)))
 
-        def _check_mask_field(mask_name: str) -> Optional[str]:
-            val = getattr(self, mask_name)
-            if val is None:
-                return None
-            if not isinstance(val, Path):
-                return f"{mask_name} must be a Path or None, got {type(val).__name__}."
-            if not check_is_absolute_path(val):
-                return f"{mask_name} must be an absolute Path when set."
-            return None
-
-        mask_messages = filter(None, map(_check_mask_field, ("render_path_mask", "install_path_mask")))
-        errors = tuple(chain(required_messages, mask_messages))
+        install_mask_err = branch(
+            self.install_path_mask is None,
+            lambda: None,
+            not isinstance(self.install_path_mask, Path),
+            lambda: f"install_path_mask must be a Path or None, got {type(self.install_path_mask).__name__}.",
+            isinstance(self.install_path_mask, Path) and not check_is_absolute_path(self.install_path_mask),
+            lambda: "install_path_mask must be an absolute Path when set.",
+            lambda: None,
+        )
+        errors = tuple(filter(None, (*required_messages, install_mask_err)))
         if errors:
             raise ConfigError("\n".join(errors))
 
@@ -698,24 +693,6 @@ class WorkspaceConfig(AlwaysTruthy):
                 )
         return method
 
-    def with_render_sandbox(self, sandbox_render_dir: Path) -> "WorkspaceConfig":
-        """Returns a shallow copy of WorkspaceConfig redirecting render_path to sandbox_render_dir
-        with an isolated RenderCache while preserving canonical render_path_mask and install_path_mask.
-        """
-        assert check_is_absolute_path(sandbox_render_dir), (
-            f"sandbox_render_dir must be an absolute path, got: '{sandbox_render_dir.as_posix()}'."
-        )
-        return replace(
-            self,
-            workspace=replace(
-                self.workspace,
-                render_directory=sandbox_render_dir,
-            ),
-            render_cache=RenderCache(),
-            render_path_mask=when_none(self.render_path_mask, lambda: self.render_path),
-            install_path_mask=when_none(self.install_path_mask, lambda: self.install_path),
-        )
-
     def with_install_sandbox(self, sandbox_install_dir: Path) -> "WorkspaceConfig":
         """Returns a shallow copy of WorkspaceConfig redirecting install_path to sandbox_install_dir
         while preserving canonical install_path_mask.
@@ -737,13 +714,12 @@ class WorkspaceConfig(AlwaysTruthy):
         pkg_name: str,
         check_symlink: bool = False,
     ) -> Dict[str, str]:
-        render_base = when_none(self.render_path_mask, lambda: self.render_path)
         install_base = when_none(self.install_path_mask, lambda: self.install_path)
         return {
             'drift_package_name': pkg_name,
             'drift_package_source_dir': (self.source_path / pkg_name).as_posix(),
             'drift_package_src_dir': (self.source_path / pkg_name).as_posix(),
-            'drift_package_render_dir': (render_base / pkg_name).as_posix(),
+            'drift_package_render_dir': (self.render_path / pkg_name).as_posix(),
             'drift_package_install_dir': (install_base / pkg_name).as_posix(),
             'drift_package_install_method': str(self.get_default_install_method(check_symlink=check_symlink)),
             'drift_package_target_dir': self.workspace.default_target_directory.as_posix(),

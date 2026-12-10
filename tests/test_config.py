@@ -5700,12 +5700,9 @@ class TestValidateOnConstruction(unittest.TestCase):
         self.assertIn("render_directory", str(cm_multi_anch.exception))
 
         # 4. WorkspaceConfig validates field types on construction and dataclasses.replace,
-        #    while supporting with_render_sandbox / with_install_sandbox
+        #    while supporting with_install_sandbox
         ws_root = Path("/workspace_sandbox_test").resolve()
         ws = WorkspaceConfig(drift_root=ws_root)
-        ws_render_sb = ws.with_render_sandbox(Path("/tmp/sb_render").resolve())
-        self.assertEqual(ws_render_sb.render_path, Path("/tmp/sb_render").resolve())
-        self.assertEqual(ws_render_sb.render_path_mask, ws.render_path)
 
         ws_install_sb = ws.with_install_sandbox(Path("/tmp/sb_install").resolve())
         self.assertEqual(ws_install_sb.install_path, Path("/tmp/sb_install").resolve())
@@ -5914,23 +5911,21 @@ class TestValidateOnConstruction(unittest.TestCase):
             ],
         )
 
-        # 4. Invalid render_path_mask / install_path_mask types or relative paths caught by validate()
+        # 4. Invalid install_path_mask types or relative paths caught by validate()
         with self.assertRaises(ConfigError) as cm_rel_mask:
             WorkspaceConfig(
                 drift_root=Path("/workspace_bad_masks").resolve(),
-                render_path_mask=Path("relative/render_mask"),
+                install_path_mask=Path("relative/install_mask"),
             )
-        self.assertEqual(str(cm_rel_mask.exception), "render_path_mask must be an absolute Path when set.")
+        self.assertEqual(str(cm_rel_mask.exception), "install_path_mask must be an absolute Path when set.")
 
         ws_masks = WorkspaceConfig(drift_root=Path("/workspace_bad_masks_2").resolve())
-        ws_masks.render_path_mask = Path("relative/render_mask")
         ws_masks.install_path_mask = 999  # type: ignore[assignment]
         with self.assertRaises(ConfigError) as cm_masks:
             ws_masks.validate()
         self.assertEqual(
             str(cm_masks.exception).splitlines(),
             [
-                "render_path_mask must be an absolute Path when set.",
                 "install_path_mask must be a Path or None, got int.",
             ],
         )

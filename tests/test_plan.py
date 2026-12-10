@@ -376,39 +376,62 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
 
         self.assertEqual(preview.packages_install_order, ["pkg_base", "pkg_mid", "pkg_top"])
 
-    def test_plan_dry_run_leaves_render_repo_clean(self) -> None:
-        """Verifies that plan loads package configurations with dry_run=True, never writing to render/."""
+    def test_plan_refreshes_render_without_committing_or_mutating_install_or_host(self) -> None:
+        """Verifies plan compiles into transient render/ without committing render/.git or mutating install/ or host."""
         pkg_name = "pkg_unrendered"
         self._setup_package(pkg_name, {"file.txt": "hello\n"})
 
         render_pkg_dir = self.drift_root / "render" / pkg_name
+        install_pkg_dir = self.drift_root / "install" / pkg_name
+        host_pkg_dir = self.host_target / pkg_name
         self.assertFalse(render_pkg_dir.exists())
+
+        head_before = subprocess.run(
+            ["git", "-C", (self.drift_root / "render").as_posix(), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
 
         workspace_config = load_workspace_config(self.drift_root)
+        # Pass 1: Cold plan compiles into render/<pkg>, leaves render/.git HEAD, install/, and host untouched
         preview = preview_deploy(workspace_config, [pkg_name])
-
+        self.assertEqual(preview.status, "SUCCESS")
         self.assertIn(pkg_name, preview.packages_install_order)
         self.assertIn(pkg_name, preview.package_previews)
-        # Verify render/<pkg> was never created
-        self.assertFalse(render_pkg_dir.exists())
+        self.assertTrue((render_pkg_dir / "file.txt").is_file())
+        self.assertFalse(install_pkg_dir.exists())
+        self.assertFalse((host_pkg_dir / "file.txt").exists())
 
-        # Also verify CLI plan does not write to render/
+        # Pass 2: Warm CLI plan hits render cache (UP_TO_DATE) while still reporting full Stage + Install preview
         stdout = io.StringIO()
         with patch("sys.stdout", stdout):
             main(["-C", self.drift_root.as_posix(), "plan", pkg_name])
-        self.assertFalse(render_pkg_dir.exists())
+        preview2 = preview_deploy(workspace_config, [pkg_name])
+        pkg_prev2 = preview2.package_previews[pkg_name]
+        assert pkg_prev2.render_plan is not None and pkg_prev2.stage_plan is not None and pkg_prev2.install_plan is not None
+        self.assertEqual(pkg_prev2.render_plan.status, "UP_TO_DATE")
+        self.assertTrue(pkg_prev2.stage_plan.has_changes)
+        self.assertTrue(pkg_prev2.install_plan.has_changes)
 
-        # Verify git status in render/ repository remains pristine clean
-        res = subprocess.run(
-            ["git", "-C", (self.drift_root / "render").as_posix(), "status", "--porcelain"],
+        # Verify render/.git HEAD did not advance and install/.git remains pristine clean
+        head_after = subprocess.run(
+            ["git", "-C", (self.drift_root / "render").as_posix(), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(head_before, head_after)
+        res_install = subprocess.run(
+            ["git", "-C", (self.drift_root / "install").as_posix(), "status", "--porcelain"],
             capture_output=True,
             text=True,
             check=True,
         )
-        self.assertEqual(res.stdout.strip(), "")
+        self.assertEqual(res_install.stdout.strip(), "")
 
-    def test_plan_renders_templates_in_sandbox_with_canonical_paths(self) -> None:
-        """Verifies template compilation in sandbox with action paths rebased to canonical render/."""
+    def test_plan_renders_templates_directly_to_render_with_canonical_paths(self) -> None:
+        """Verifies template compilation in drift plan writes directly to canonical render/ without mutating install/ or host."""
         pkg_name = "pkg_tmpl"
         self._setup_package(
             pkg_name,
@@ -420,6 +443,13 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
 
         render_pkg_dir = self.drift_root / "render" / pkg_name
         self.assertFalse(render_pkg_dir.exists())
+
+        head_before = subprocess.run(
+            ["git", "-C", (self.drift_root / "render").as_posix(), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
 
         workspace_config = load_workspace_config(self.drift_root)
         preview = preview_deploy(workspace_config, [pkg_name])
@@ -433,7 +463,7 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
         assert render_plan is not None
         self.assertEqual(render_plan.status, "SUCCESS")
 
-        # Find RENDER_ITEM and CREATE_COPY actions
+        # Find RENDER_ITEM and CREATE_COPY actions pointing directly at canonical render/
         render_action = next((a for a in render_plan.actions if a.action_type == FileActionType.RENDER_ITEM), None)
         self.assertIsNotNone(render_action)
         assert render_action is not None
@@ -444,17 +474,23 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
         assert static_action is not None
         self.assertEqual(static_action.dst_path, self.drift_root / "render" / pkg_name / "static.txt")
 
-        # Canonical render directory must never be created
-        self.assertFalse(render_pkg_dir.exists())
-
-        # Canonical render repository must remain 100% clean
-        res = subprocess.run(
-            ["git", "-C", (self.drift_root / "render").as_posix(), "status", "--porcelain"],
+        # Compiled artifacts exist in canonical render/ (warming cache for deploy), while render/.git HEAD & install/ stay untouched
+        self.assertTrue((render_pkg_dir / "file.txt").is_file())
+        self.assertTrue((render_pkg_dir / "static.txt").is_file())
+        head_after = subprocess.run(
+            ["git", "-C", (self.drift_root / "render").as_posix(), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(head_before, head_after)
+        res_install = subprocess.run(
+            ["git", "-C", (self.drift_root / "install").as_posix(), "status", "--porcelain"],
             capture_output=True,
             text=True,
             check=True,
         )
-        self.assertEqual(res.stdout.strip(), "")
+        self.assertEqual(res_install.stdout.strip(), "")
 
     def test_plan_template_rendering_cache_hit_when_prerendered(self) -> None:
         """Verifies that pre-rendered packages with templates hit lockfile cache (SKIP_IDENTICAL) in drift plan."""
@@ -626,6 +662,13 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
         # Modify source template in src/
         (self.src_dir / pkg_name / "service.conf").write_text("port=9090\n", encoding="utf-8")
 
+        head_r_before = subprocess.run(
+            ["git", "-C", (self.drift_root / "render").as_posix(), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
         workspace_config = load_workspace_config(self.drift_root)
         preview = preview_deploy(workspace_config, [pkg_name])
 
@@ -643,9 +686,15 @@ class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
         self.assertEqual(update_action.src_path, self.drift_root / "render" / pkg_name / "service.conf")
         self.assertEqual(update_action.dst_path, self.drift_root / "install" / pkg_name / "service.conf")
 
-        # Zero mutation invariant on real repositories
-        res_r = subprocess.run(["git", "-C", (self.drift_root / "render").as_posix(), "status", "--porcelain"], capture_output=True, text=True, check=True)
-        self.assertEqual(res_r.stdout.strip(), "")
+        # render/ working tree is refreshed (no commit), while install/ remains 100% clean
+        self.assertEqual((self.drift_root / "render" / pkg_name / "service.conf").read_text(encoding="utf-8"), "port=9090\n")
+        head_r_after = subprocess.run(
+            ["git", "-C", (self.drift_root / "render").as_posix(), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        self.assertEqual(head_r_before, head_r_after)
         res_i = subprocess.run(["git", "-C", (self.drift_root / "install").as_posix(), "status", "--porcelain"], capture_output=True, text=True, check=True)
         self.assertEqual(res_i.stdout.strip(), "")
 
@@ -1271,10 +1320,10 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
         self.assertIn(f"render/{pkg_name}/added.conf -> install/{pkg_name}/added.conf", text)
         self.assertIn(f"install/{pkg_name}/added.conf -> {host_added.as_posix()}", text)
 
-        # Verify both Typer (`main`) and Argparse (`run_argparse_cli`) CLI outputs
+        # Verify both Typer (`main`) and Argparse (`run_argparse_cli`) CLI outputs (with --clean to re-emit Render Actions)
         for runner, cmd_args in (
-            (main, ["-C", self.drift_root.as_posix(), "plan", pkg_name]),
-            (run_argparse_cli, ["-C", self.drift_root.as_posix(), "deploy", "-n", pkg_name]),
+            (main, ["-C", self.drift_root.as_posix(), "plan", "--clean", pkg_name]),
+            (run_argparse_cli, ["-C", self.drift_root.as_posix(), "deploy", "-n", "--clean", pkg_name]),
         ):
             out_buf = io.StringIO()
             with patch("sys.stdout", out_buf), patch("sys.stderr", io.StringIO()):

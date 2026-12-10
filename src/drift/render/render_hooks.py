@@ -90,7 +90,7 @@ def render_hooks(
     prunes obsolete hook files, and updates `lockfile.hook_hashes`.
     """
     pkg_ctx = hooks.ctx
-    eff_cache = branch(no_cache, RenderCache, lambda: render_cache)
+    eff_cache = branch(dry_run or no_cache, RenderCache, lambda: render_cache)
 
     expected_executable_srcs: FrozenSet[Path] = branch(
         settings.ensure_hooks_executable_in_src,

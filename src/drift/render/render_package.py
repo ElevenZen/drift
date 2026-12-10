@@ -69,7 +69,6 @@ from typing import Dict, List, Optional, Sequence, Tuple, TYPE_CHECKING
 if TYPE_CHECKING:
     from ..config.workspace_config import WorkspaceConfig
     from ..hooks.lifecycle_hooks import HookExecFlags, HookResult
-    from .render_cache import RenderCache
 
 from ..core.constants import (
     DRIFT_IGNORE_FILE_NAME,
@@ -94,6 +93,7 @@ from ..utils.file_ops import copy_file, remove_tree
 from ..utils.func_utils import branch, choose
 from ..utils.path_utils import is_relative_to, to_relative_posix
 from ..core.folder_diff import list_folder_paths
+from .render_cache import RenderCache
 from .render_dag import PackagePayloadNode
 from .render_expansion import build_package_dag
 from .render_digester import (
@@ -330,10 +330,11 @@ def _execute_phase3_payload(
     # Proactively check for nested ignore files and trigger clean validation
     DriftIgnore.load_from_dir(package_dir, is_source=True)
 
-    # Phase 3 AST Merkle DAG construction & expansion
+    # Phase 3 AST Merkle DAG construction & expansion (isolate cache on dry_run / no_cache so simulated nodes never pollute workspace_config.render_cache)
+    eff_cache = branch(opts.dry_run or opts.no_cache, RenderCache, lambda: render_cache)
     payload_root = build_phase3_payload_dag(
         pkg_config=pkg_config,
-        render_cache=render_cache,
+        render_cache=eff_cache,
     )
 
     # Digestion & scoped pruning (strictly shielding .drift/)
@@ -344,7 +345,7 @@ def _execute_phase3_payload(
         package_render_dir=render_pkg_dir,
         lockfile=lockfile,
         bucket=RenderBucket.PAYLOAD,
-        cache=render_cache,
+        cache=eff_cache,
         force=opts.no_cache,
         dry_run=opts.dry_run,
         silent=opts.silent,

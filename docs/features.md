@@ -351,17 +351,17 @@ Drift uses standard Perl-Compatible Regular Expressions (PCRE) for its package i
 ## Part III — Deploy Transactionally
 
 ### 🔍 Full-Cycle Dry-Run & Transactional Planning Engine (`drift plan`)
-Drift eliminates blind deployments through an end-to-end, multi-stage dry-run engine (`drift plan` or `drift deploy -n / --dry-run`). Rather than merely verifying that symlinks can be created, Drift simulates the **complete compilation, staging, and deployment lifecycle** in an ephemeral sandbox without touching the host filesystem, intermediate databases, or Git repositories:
+Drift eliminates blind deployments through an end-to-end, multi-stage planning engine (`drift plan` or `drift deploy -n / --dry-run`). Rather than merely verifying that symlinks can be created, Drift compiles templates directly into the transient `render/` working tree (consistent with `drift status` and `drift diff`, without committing `render/.git`) and simulates staging and physical delivery without touching `install/`, `state.toml`, or the host filesystem:
 
 *   **Four Simulation Phases**:
     1.  **Phase 0: Host Drift Audit**: Non-destructively audits live host configurations against `install/` state via `prepare_reverse_sync`.
-    2.  **Phase 1: Ephemeral Sandbox Template Compilation**: Compiles templates in a disposable temporary directory, verifying Merkle DAG cache hits while keeping `render/` 100% clean.
-    3.  **Phase 2: Sandbox Staging Planning**: Compiles staging diff plans from sandbox render outputs to canonical `install/`.
+    2.  **Phase 1: Direct Template Compilation (`render/`)**: Compiles changed templates into `render/<pkg>/`, warming the Merkle DAG lockfile cache for a subsequent `drift deploy` without committing `render/.git`.
+    3.  **Phase 2: Staging Planning**: Compiles staging diff plans from canonical `render/` to canonical `install/` without mutating `install/`.
     4.  **Phase 3: Physical Delivery Planning**: Audits cross-package collisions, checks directory writability, and compiles concrete host delivery actions (`CREATE_SYMLINK`, `UPDATE_COPY`, `BACKUP_OVERWRITE`, etc.).
-*   **Symlink Path Masking**: Bridges the path divergence between ephemeral sandbox paths and canonical `install/` locations, ensuring existing host symlinks evaluate as `SKIP_IDENTICAL` rather than triggering false overwrite warnings.
+*   **Symlink Path Masking**: Bridges the path divergence between candidate files in `render/` and canonical `install/` locations (`install_path_mask` / `source_dir_mask`), ensuring existing host symlinks evaluate as `SKIP_IDENTICAL` rather than triggering false overwrite warnings.
 *   **Fault Isolation & Downstream Blocking**: Traps errors per-package across render, stage, and install phases. A single broken package never obscures healthy sibling packages, while downstream dependents are cleanly marked as blocked.
 *   **Pre-Flight Batch Conflict Audit & Failure Guidance**: Detects intra-batch collisions upfront (two packages targeting the same host destination) and displays prominent failure warnings if a real deployment would fail.
-*   **Safe Hook Execution (`--with-hooks`)**: In pure dry-run, lifecycle hooks are bypassed by default for zero-mutation safety. Pass `--with-hooks` (`drift plan --with-hooks`) to execute pre-flight requirement probes (`probe`) and dynamic source generators (`prepare_source`) in isolated scratch directories for 100% accurate dynamic template planning.
+*   **Opt-In Hook Execution (`--with-hooks`)**: Lifecycle hooks are bypassed by default during planning for safety. Pass `--with-hooks` (`drift plan --with-hooks`) to execute Phase 1 hooks (`probe`, `prepare_source`, `post_render`) for accurate dynamic template planning.
 *   **Automated Tooling (`--json`)**: Serializes typed `WorkspaceDeployPreview` models containing global errors, per-package plans, and drift flags for CI/CD pipelines.
 
 For full mathematical proofs, path mask algebra, and call chain specifications, consult the [Dry-Run Architecture Specification](internals/plan_engine.md).
@@ -472,7 +472,7 @@ Drift executes package-internal scripts (`drift_hooks/*`, `INTERNAL_SCRIPT`) wit
 > **Privilege & Environment Model**: All lifecycle hooks execute **in user space without `sudo`**, preserving all 6 tiers of environment variables (`$drift_package_*`, `$drift_*`, `[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`). If elevated root privileges are required for a specific command (e.g., restarting a system daemon), write `sudo` explicitly within the hook script. Note: `$drift_package_src_dir` is an alias for `$drift_package_source_dir`.
 
 *   **Bypassing Hooks**: Pass `--no-hooks` (or `--no-hook`) to skip lifecycle hooks on any deployment or staging command (`deploy`, `stage`, `apply`, `render`, `plan`, `adopt`, `add`, `uninstall`, `rollback`, `gc`).
-*   **Dry-Run Hook Execution (`--with-hooks`)**: In simulation mode (`drift render --dry-run` / `drift plan`), lifecycle hooks default to disabled (`--no-hooks` is active). Passing `--with-hooks` authorizes execution of pre-flight preparation hooks (`probe` and `prepare_source`) in isolated temporary sandboxes without mutating `render/`, resolving requirements and dynamic templates for an accurate plan.
+*   **Dry-Run Hook Execution (`--with-hooks`)**: In simulation mode (`drift render --dry-run` / `drift plan`), lifecycle hooks default to disabled (`--no-hooks` is active). Passing `--with-hooks` authorizes pre-flight/Phase 1 hook execution (`probe` and `prepare_source` in isolated temp dirs under `drift render --dry-run`, or Phase 1 hooks directly in `render/` under `drift plan`) to resolve dynamic requirements and templates for an accurate plan.
 *   **Direct Hook Execution**: Trigger any lifecycle or custom hook in isolation via `drift hook <pkg> <hook> [--from source|render|install]`.
 
 ### 🧹 Garbage Collection (`drift gc` & `drift deploy --gc`)
@@ -544,7 +544,7 @@ Drift fundamentally resolves this mismatch by treating configuration as a **cont
 1.  **Scaffold**: Run `drift new nvim -t ~/.config/nvim` to create a package directory.
     *   **Folder Structure Relieved**: By setting `target_directory = "~/.config/nvim"` inside `src/nvim/drift_package.toml`, you no longer need nested directories like `dot-config/nvim/` on disk. Files are put directly inside `src/nvim/`.
 2.  **Author**: Add template or files into `src/nvim/` (e.g., `src/nvim/init.envst.lua` containing `${ENV_VAR}`).
-3.  **Plan & Verify**: Run `drift plan` (or `drift deploy -n`) to preview the complete multi-stage execution plan (template compilation, staging diffs, host symlink/copy actions, drift audits, and collision checks) in an ephemeral sandbox without altering any system or Git state.
+3.  **Plan & Verify**: Run `drift plan` (or `drift deploy -n`) to refresh `render/` (uncommitted) and preview the complete multi-stage execution plan (template compilation, staging diffs, host symlink/copy actions, drift audits, and collision checks) without mutating `install/`, `state.toml`, or host files.
 4.  **Deploy**: Run `drift deploy` (which triggers the functions: Render $\rightarrow$ Commit Render $\rightarrow$ Stage $\rightarrow$ Install Deployment $\rightarrow$ Commit Install).
     *   All templates are compiled inside the sandbox, changes staged into the local state database, and configurations safely copied/linked onto your target active host target path (`~/.config/nvim/init.lua`).
 

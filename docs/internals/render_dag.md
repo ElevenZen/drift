@@ -87,7 +87,7 @@ To track invariance deterministically across command runs without relying on unr
   $$\text{own_hash}(F) = \text{SHA256}(\text{path_key} \parallel \text{NUL} \parallel \text{mode} \parallel \text{NUL} \parallel \text{bytes})$$
   Where the path key follows a hybrid scope rule:
   $$\text{path_key}(P) = \begin{cases} P\text{.relative_to}(pkg\_render\_dir) & \text{if } P \in pkg\_render\_dir \\ P\text{.resolve()} & \text{otherwise (e.g. source files in } src/\text{, configs in } config/\text{)} \end{cases}$$
-  * **Package-relative for rendered artifacts**: Artifacts in `render/<pkg>/` have identical relative paths in both canonical renders and ephemeral sandbox plans (`drift plan`), eliminating the need for sandbox path spoofing or masks.
+  * **Package-relative for rendered artifacts**: Artifacts in `render/<pkg>/` have identical relative paths in both canonical renders and isolated `--dry-run` / hook sandboxes, eliminating the need for sandbox path spoofing.
   * **Absolute for external dependencies**: Leaf source files and templates in `src/` embed their absolute host paths. Migrating the workspace directory or cloning onto a different machine changes the absolute path, deliberately invalidating cached Merkle hashes and enforcing a clean re-render to evaluate host-specific facts.
 * **Directory**: SHA-256 computed over directory identity, hybrid path key, and POSIX mode:
   $$\text{own_hash}(D) = \text{SHA256}(\text{"DIR"} \parallel \text{NUL} \parallel \text{path_key} \parallel \text{NUL} \parallel \text{mode})$$

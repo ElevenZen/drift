@@ -18,8 +18,8 @@ These items represent redundant compute or disk-write passes discovered during p
    * **Planned Cleanup**: Attach the pre-resolved `env_res` / parsed dict onto `DigestionResult` (or a dedicated Phase 1 output handle) so `load_package_config_from_source_dir` constructs `PackageConfig` without re-evaluating `[env.*]`.
 2. **Double Phase 1 Compilation During `drift plan`**
    * **Location**: [`src/drift/primitives/plan_repo.py`](../src/drift/primitives/plan_repo.py)
-   * **Symptom**: `plan_repo` runs `load_source_package_metadata` before entering the ephemeral render sandbox, and `render_package` inside the sandbox compiles Phase 1 (`PackageConfigNode`) a second time.
-   * **Planned Cleanup**: Reuse the pre-sandbox Phase 1 metadata/cache inside the sandboxed `render_package` call when no `prepare_source` hook has mutated `src/<pkg>/`.
+   * **Symptom**: `plan_repo` runs `load_source_package_metadata` (`dry_run=True`) for upfront topological ordering, and `execute_plan_render_phase` then calls `render_package` which compiles Phase 1 (`PackageConfigNode`) a second time into `render/`.
+   * **Planned Cleanup**: Reuse the upfront Phase 1 metadata/cache inside `execute_plan_render_phase` when no `prepare_source` hook has mutated `src/<pkg>/`.
 3. **Duplicate `render_hooks` Invocation & Warm-Render `SKIPPED` Write Behavior**
    * **Location**: [`src/drift/hooks/lifecycle_hooks.py`](../src/drift/hooks/lifecycle_hooks.py) (`compile_source_hook_spec`), [`src/drift/render/render_package.py`](../src/drift/render/render_package.py)
    * **Symptom**:

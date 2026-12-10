@@ -191,7 +191,7 @@ Verifies that any explicitly requested `packages...` are enabled in `[packages.e
 ---
 
 ### G. Full-Cycle Deployment Planning: `drift plan [packages...] [options] [--json]`
-Simulates the entire multi-stage deployment pipeline end-to-end in an ephemeral sandbox without mutating the host filesystem, intermediate databases, or Git repositories.
+Simulates the entire multi-stage deployment pipeline end-to-end by compiling directly into the transient `render/` working tree (without creating Git commits) and previewing staging and delivery without mutating `install/`, `state.toml`, or the host filesystem.
 
 *   **Command Signature**: `drift plan [packages...] [-a / --all] [-f / --force] [--adhoc] [-r / --reinstall] [-c / --clean] [--with-hooks] [--no-hooks] [--no-deps] [--json]`
 *   **Transparent Deploy Alias**: Running `drift deploy -n` or `drift deploy --dry-run` transparently routes to `drift plan`.
@@ -200,10 +200,10 @@ Simulates the entire multi-stage deployment pipeline end-to-end in an ephemeral 
 #### Four-Phase Simulation Pipeline
 1.  **Phase 0: Non-Destructive Host Drift Audit**:
     Inspects differences between `install/` state and live host files via `prepare_reverse_sync` without mutating `install/` or `state.toml`. If host drift is detected, sets preview status to `DRIFT_DETECTED` and warns the user (unless bypassed by `--force`).
-2.  **Phase 1: Ephemeral Sandbox Template Compilation**:
-    Executes in a disposable scratch directory (`tmp_sandbox/render/`). Validates Merkle hashes against existing lockfiles for fast cache hits, compiles changed templates, and rebases planned action paths back to canonical `render/` paths while keeping the real `render/.git` repository 100% clean.
-3.  **Phase 2: Sandbox Staging Planning**:
-    Diffs `sandbox_render/<pkg>` directly against canonical `install/<pkg>`, generating declarative `PackageStagePlan` actions (`CREATE_COPY`, `UPDATE_COPY`, `DELETE_ITEM`, `UPDATE_PERMISSION`, `ENSURE_DIR`) without modifying `install/`.
+2.  **Phase 1: Direct Template Compilation (`render/` Sandbox)**:
+    Compiles changed templates directly into `render/<pkg>/` using Merkle lockfiles for fast cache hits (consistent with `drift status` and `drift diff`), without creating `render/.git` commits.
+3.  **Phase 2: Staging Planning**:
+    Diffs `render/<pkg>` directly against canonical `install/<pkg>`, generating declarative `PackageStagePlan` actions (`CREATE_COPY`, `UPDATE_COPY`, `DELETE_ITEM`, `UPDATE_PERMISSION`, `ENSURE_DIR`) without modifying `install/`.
 4.  **Phase 3: Physical Delivery Planning**:
     Discovers candidate files, checks destination directory writability, and runs batch pre-flight guards against intra-batch and cross-package destination collisions. Uses **Symlink Path Masking** (`source_dir_mask`) to evaluate existing host symlinks accurately against canonical `install/` destinations, preventing false conflict reports.
 
@@ -214,7 +214,7 @@ Simulates the entire multi-stage deployment pipeline end-to-end in an ephemeral 
 *   `--adhoc / --ad-hoc`: Allows planning packages that are currently disabled in `config/drift_workspace.toml` without enabling them.
 *   `-r / --reinstall`: Simulates full reinstallation of all packages, bypassing staging delta skipping and previewing all file deliveries.
 *   `-c / --clean / --no-cache`: Bypasses render cache and lockfile, forcing clean re-rendering simulation.
-*   `--with-hooks / --with-hook`: Authorizes execution of pre-flight lifecycle hooks (`probe` and `prepare_source`) in isolated scratch sandboxes to resolve dynamic requirements and generated templates for high-accuracy planning.
+*   `--with-hooks / --with-hook`: Authorizes execution of Phase 1 lifecycle hooks (`probe`, `prepare_source`, `post_render`) to resolve dynamic requirements and generated templates for high-accuracy planning.
 *   `--no-hooks / --no-hook`: Bypasses all lifecycle hooks (default behavior during planning for zero-mutation safety).
 *   `--no-deps`: Bypasses missing package dependency errors during topological ordering.
 *   `--json`: Outputs typed `WorkspaceDeployPreview` in structured JSON format.

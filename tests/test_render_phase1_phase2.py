@@ -560,11 +560,13 @@ def configure_package(context):
                     f"Expected SKIP_IDENTICAL in plan render phase but got {action.action_type} for {action.dst_path}",
                 )
 
-    def test_render_sandbox_and_package_context_rebinding(self) -> None:
-        """Verifies WorkspaceConfig.with_render_sandbox and PackageConfig.with_context
-        redirect Phase 1, Phase 2, and Phase 3 outputs into an isolated directory without polluting
-        the canonical render/ folder or workspace render_cache.
+    def test_package_context_rebinding_and_hook_render_sandbox(self) -> None:
+        """Verifies PackageConfig.with_context / PackageContext.with_render_dir and
+        PackageHooks.render_sandbox redirect hook and payload compilation into an isolated directory
+        without polluting canonical render/ or workspace render_cache.
         """
+        from drift.render.render_cache import RenderCache
+
         pkg_dir = self.src_dir / "override_pkg"
         pkg_dir.mkdir(parents=True, exist_ok=True)
         hooks_src = pkg_dir / DRIFT_HOOKS_DIR_NAME
@@ -585,69 +587,38 @@ def configure_package(context):
         (pkg_dir / "static.txt").write_text("static_content\n", encoding="utf-8")
 
         with tempfile.TemporaryDirectory(prefix="override_render_") as tmp_override:
-            sandbox_render_base = Path(tmp_override).resolve() / "sandbox_render"
-            override_dir = sandbox_render_base / "override_pkg"
-            sandbox_ws = self.workspace_config.with_render_sandbox(sandbox_render_base)
             initial_cache_len = len(self.workspace_config.render_cache._cache)
+            isolated_cache = RenderCache()
 
-            # 1. Full render_package against sandbox_ws (Pass 1: Cold)
-            res1 = render_package(
-                sandbox_ws,
-                pkg_dir,
-                options=RenderOptions(dry_run=False),
-            )
-            self.assertTrue(res1.is_success)
-            self.assertEqual(res1.status, "SUCCESS")
-            self.assertIn("config.txt", res1.rendered_files)
-            self.assertIn("static.txt", res1.copied_static_files)
-
-            # Canonical render/override_pkg must NOT exist, and workspace render_cache must NOT be polluted
-            self.assertFalse((self.render_dir / "override_pkg").exists())
-            self.assertEqual(len(self.workspace_config.render_cache._cache), initial_cache_len)
-
-            # Phase 1, Phase 2, and Phase 3 artifacts must exist inside override_dir
-            self.assertTrue((override_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).is_file())
-            hook_out = override_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "post.sh"
-            self.assertTrue(hook_out.is_file())
-            self.assertIn("override_val_phase1_success", hook_out.read_text(encoding="utf-8"))
-            payload_out = override_dir / "config.txt"
-            self.assertTrue(payload_out.is_file())
-            self.assertEqual(payload_out.read_text(encoding="utf-8"), "val=override_val_phase1_success\n")
-            self.assertEqual((override_dir / "static.txt").read_text(encoding="utf-8"), "static_content\n")
-
-            # 2. Pass 2: Warm idempotent pass on sandbox_ws
-            res2 = render_package(
-                sandbox_ws,
-                pkg_dir,
-                options=RenderOptions(dry_run=False),
-            )
-            self.assertTrue(res2.is_success)
-            self.assertEqual(res2.status, "UP_TO_DATE")
-
-            # 3. PackageContext rebinding via with_context + PackageContext.with_render_dir
+            # 1. PackageContext rebinding via with_context + PackageContext.with_render_dir
             pkg_cfg = PackageConfig.from_source_dir(pkg_dir, self.workspace_config, dry_run=True)
             self.assertIs(pkg_cfg.ctx, pkg_cfg.hooks.ctx)
             self.assertEqual(pkg_cfg.get_source_directory_to_render(), pkg_dir)
             self.assertEqual(pkg_cfg.get_render_engines(), pkg_cfg.ctx.render_engines)
+            self.assertFalse((self.render_dir / "override_pkg").exists())
 
-            override_dir_2 = Path(tmp_override).resolve() / "override_pkg_2"
-            rebound_dir_cfg = pkg_cfg.with_context(pkg_cfg.ctx.with_render_dir(override_dir_2))
-            self.assertEqual(rebound_dir_cfg.ctx.render_dir, override_dir_2)
+            override_dir = Path(tmp_override).resolve() / "override_pkg"
+            rebound_dir_cfg = pkg_cfg.with_context(pkg_cfg.ctx.with_render_dir(override_dir))
+            self.assertEqual(rebound_dir_cfg.ctx.render_dir, override_dir)
             self.assertIs(rebound_dir_cfg.ctx, rebound_dir_cfg.hooks.ctx)
             with rebound_dir_cfg.package_envs():
-                _, _, rendered_files_3, _ = _execute_phase3_payload(
+                _, _, rendered_files, copied_files = _execute_phase3_payload(
                     rebound_dir_cfg,
-                    sandbox_ws.render_cache,
+                    isolated_cache,
                     RenderOptions(dry_run=False),
                     HookExecFlags(),
                 )
-            self.assertIn("config.txt", rendered_files_3)
-            self.assertEqual((override_dir_2 / "config.txt").read_text(encoding="utf-8"), "val=override_val_phase1_success\n")
+            self.assertIn("config.txt", rendered_files)
+            self.assertIn("static.txt", copied_files)
+            self.assertEqual((override_dir / "config.txt").read_text(encoding="utf-8"), "val=override_val_phase1_success\n")
+            self.assertEqual((override_dir / "static.txt").read_text(encoding="utf-8"), "static_content\n")
+            self.assertFalse((self.render_dir / "override_pkg").exists())
+            self.assertEqual(len(self.workspace_config.render_cache._cache), initial_cache_len)
 
-            # 4. Scoped pkg_cfg.hooks.render_sandbox(enabled=True / False)
-            with pkg_cfg.hooks.render_sandbox(enabled=False, render_cache=sandbox_ws.render_cache) as (noop_hooks, noop_cache):
+            # 2. Scoped pkg_cfg.hooks.render_sandbox(enabled=True / False)
+            with pkg_cfg.hooks.render_sandbox(enabled=False, render_cache=isolated_cache) as (noop_hooks, noop_cache):
                 self.assertIs(noop_hooks, pkg_cfg.hooks)
-                self.assertIs(noop_cache, sandbox_ws.render_cache)
+                self.assertIs(noop_cache, isolated_cache)
 
             with pkg_cfg.hooks.render_sandbox(enabled=True) as (ephemeral_hooks, ephemeral_cache):
                 ephemeral_render_dir = ephemeral_hooks.ctx.render_dir
@@ -664,15 +635,28 @@ def configure_package(context):
                 self.assertTrue((ephemeral_render_dir / "config.txt").is_file())
             self.assertFalse(ephemeral_render_dir.exists())
 
-            # 5. INSTALL tier rebinding via with_context + PackageContext.with_install_dir
+            # 3. INSTALL tier rebinding via with_context + PackageContext.with_install_dir
             sandbox_install_base = Path(tmp_override).resolve() / "sandbox_install"
-            install_tier_cfg = PackageConfig.from_render_dir(override_dir, sandbox_ws)
-            install_rebound = install_tier_cfg.with_context(
-                install_tier_cfg.ctx.with_install_dir(sandbox_install_base / "override_pkg"),
+            install_rebound = pkg_cfg.with_context(
+                pkg_cfg.ctx.with_install_dir(sandbox_install_base / "override_pkg"),
                 tier=PackageTier.INSTALL,
             )
             self.assertEqual(install_rebound.ctx.install_dir, sandbox_install_base / "override_pkg")
             self.assertEqual(install_rebound.hooks.pkg_tier_dir, sandbox_install_base / "override_pkg")
+
+            # 4. Regression: dry_run=True render_package must NOT pollute workspace_config.render_cache
+            dry_res = render_package(self.workspace_config, pkg_dir, options=RenderOptions(dry_run=True))
+            self.assertTrue(dry_res.is_success)
+            self.assertFalse((self.render_dir / "override_pkg").exists())
+            self.assertEqual(len(self.workspace_config.render_cache._cache), initial_cache_len)
+
+            live_res = render_package(self.workspace_config, pkg_dir, options=RenderOptions(dry_run=False))
+            self.assertTrue(live_res.is_success)
+            self.assertEqual(live_res.status, "SUCCESS")
+            self.assertTrue((self.render_dir / "override_pkg" / "config.txt").is_file())
+            self.assertTrue(
+                (self.render_dir / "override_pkg" / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME / "post.sh").is_file()
+            )
 
     def test_render_hooks_and_compile_source_hook_spec_no_cache_cold_warm_force(self) -> None:
         """Verifies two-pass cold/warm caching and no_cache=True force recompilation for hook rendering."""

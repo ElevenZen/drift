@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
 
@@ -14,7 +14,6 @@ from ..core.file_action import (
     format_action_line,
     format_action_summary,
     is_mutating_action,
-    rebase_file_action,
 )
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
@@ -94,13 +93,6 @@ class PackageStagePlan(SerializableModel):
     def has_changes(self) -> bool:
         """Returns True if the package staging plan contains physical mutations."""
         return self.has_mutations
-
-    def rebased(self, old_base: Path, new_base: Path) -> PackageStagePlan:
-        """Returns a copy of PackageStagePlan with action paths rebased from old_base to new_base."""
-        return replace(
-            self,
-            actions=[rebase_file_action(a, old_base, new_base) for a in self.actions],
-        )
 
     def format_text(self, verbose: bool = False) -> str:
         """Formats the staging plan for human-readable terminal output."""

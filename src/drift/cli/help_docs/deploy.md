@@ -15,7 +15,7 @@ drift deploy
 # Deploy specific enabled package(s)
 drift deploy nvim git tmux
 
-# Preview the full deployment in an isolated sandbox without modifying any files (alias for 'drift plan')
+# Preview the full deployment without mutating install/ or host files (alias for 'drift plan')
 drift deploy --dry-run
 drift deploy -n nvim
 
@@ -54,7 +54,7 @@ drift deploy --json
 
 | Flag | Description |
 | :--- | :--- |
-| `-n`, `--dry-run` | Simulates the full `render → stage → apply` pipeline in an ephemeral sandbox without mutating `render/`, `install/`, or host files (equivalent to `drift plan`). |
+| `-n`, `--dry-run` | Compiles templates into `render/` (uncommitted) and previews `stage → apply` without mutating `install/`, `state.toml`, or host files (equivalent to `drift plan`). |
 | `-f`, `--force` | Bypasses all pre-flight safeguards (`--adhoc`, `--no-deps`, host drift sentinel, and midway transaction locks), snapshots any host drift into `install/` Git history, and overwrites drifted host files. |
 | `--adhoc`, `--ad-hoc` | Allows deploying explicitly named package(s) that are currently disabled in `[packages.enable]` without modifying `drift_workspace.toml`. |
 | `--gc` | Runs workspace garbage collection (`drift gc`) after deployment to automatically uninstall packages that were disabled or removed from `src/`. |
@@ -120,7 +120,7 @@ Immediately after `render/` is up to date—and **before** `install/` or your ho
 | Command | What It Does | When to Use It |
 | :--- | :--- | :--- |
 | **`drift deploy [pkgs]`** | Runs the full **Render $\rightarrow$ Sentinel Audit $\rightarrow$ Stage $\rightarrow$ Apply $\rightarrow$ Commit** pipeline. | **99% of daily workflows**: after editing templates, variables, configs, or enabling packages. |
-| **`drift plan [pkgs]`** (or `drift deploy --dry-run`) | Simulates the full `deploy` pipeline in a temporary sandbox and prints the exact file/hook execution plan. | Before deploying complex changes, new packages, or template refactors. |
+| **`drift plan [pkgs]`** (or `drift deploy --dry-run`) | Refreshes `render/` (uncommitted) and previews the exact staging, host delivery, and hook plan without touching `install/` or the host. | Before deploying complex changes, new packages, or template refactors. |
 | **`drift apply [pkgs]`** | Low-level primitive: deploys files **already staged in `install/`** to the host without re-rendering `src/` or staging `render/`. | Advanced recovery or step-by-step manual pipeline debugging (`render` $\rightarrow$ `stage` $\rightarrow$ `apply`). |
 
 > [!TIP]
