@@ -24,11 +24,9 @@ from drift.utils.env_utils import (
     EnvImpact,
     EnvResolve,
     resolve_env_configs,
-    load_env_settings,
-    unload_env_settings,
     parse_env_file,
     parse_env_text,
-    env_scope,
+    update_env_dict,
 )
 from drift.config.workspace_config import (
     WorkspaceConfig,
@@ -37,8 +35,8 @@ from drift.config.render_engine_config import RenderEngineRegistry
 from drift.primitives.render_repo import run_primitive_2_render_packages
 
 
-class TestLoadEnvSettingsUnit(unittest.TestCase):
-    """Unit tests for load_env_settings and unload_env_settings."""
+class TestUpdateEnvDictAndParsingUnit(unittest.TestCase):
+    """Unit tests for in-memory update_env_dict (strictly forbidding os.environ) and .env parsers."""
 
     def setUp(self) -> None:
         set_test_mode(True)
@@ -48,187 +46,117 @@ class TestLoadEnvSettingsUnit(unittest.TestCase):
         os.environ.clear()
         os.environ.update(self.original_environ)
 
-    def test_load_env_settings_empty(self) -> None:
-        """Verifies that loading empty envs returns empty dict and modifies nothing."""
-        result = load_env_settings([])
-        self.assertEqual(result, {})
-        result_dict = load_env_settings({})
-        self.assertEqual(result_dict, {})
+    def test_update_env_dict_forbids_os_environ_and_legacy_mutators_removed(self) -> None:
+        """Verifies update_env_dict rejects os.environ as target and legacy os.environ mutators are removed."""
+        import drift
+        import drift.utils as drift_utils
+        import drift.utils.env_utils as env_utils_mod
 
-    def test_load_env_settings_overwrite_true(self) -> None:
-        """Verifies that overwrite=True (default) updates existing variables and tracks original values."""
-        os.environ["TEST_EXISTING"] = "old_value"
-        os.environ.pop("TEST_NEW", None)
+        before = dict(os.environ)
+        for source in ({"SHOULD_NOT_WRITE": "1"}, {}, None):
+            with self.assertRaises(ValueError) as cm:
+                update_env_dict(os.environ, source)
+            self.assertIn("os.environ", str(cm.exception))
+        self.assertEqual(dict(os.environ), before)
 
-        # Test with Dict input
-        envs = {"TEST_EXISTING": "new_value", "TEST_NEW": "created_value"}
-        saved_envs = load_env_settings(envs, overwrite=True)
+        for removed_name in ("env_scope", "load_env_settings", "unload_env_settings", "restore_env_dict"):
+            self.assertFalse(hasattr(env_utils_mod, removed_name))
+            self.assertFalse(hasattr(drift_utils, removed_name))
+            self.assertFalse(hasattr(drift, removed_name))
+        self.assertFalse(hasattr(EnvImpact, "scope"))
 
-        self.assertIsInstance(saved_envs, dict)
-        self.assertEqual(os.environ["TEST_EXISTING"], "new_value")
-        self.assertEqual(os.environ["TEST_NEW"], "created_value")
+    def test_update_env_dict_empty_and_none(self) -> None:
+        """Verifies empty or None sources leave target unchanged."""
+        target = {"KEEP": "val"}
+        self.assertIs(update_env_dict(target, []), target)
+        self.assertIs(update_env_dict(target, {}), target)
+        self.assertIs(update_env_dict(target, None), target)
+        self.assertEqual(target, {"KEEP": "val"})
 
-        # Check saved values
-        self.assertEqual(saved_envs["TEST_EXISTING"], "old_value")
-        self.assertIsNone(saved_envs["TEST_NEW"])
+    def test_update_env_dict_overwrite_true_and_false(self) -> None:
+        """Verifies overwrite=True replaces existing keys while overwrite=False fills unset blanks only."""
+        target_ovr = {"TEST_EXISTING": "old_value"}
+        res = update_env_dict(target_ovr, {"TEST_EXISTING": "new_value", "TEST_NEW": "created_value"}, overwrite=True)
+        self.assertIs(res, target_ovr)
+        self.assertEqual(target_ovr, {"TEST_EXISTING": "new_value", "TEST_NEW": "created_value"})
 
-    def test_load_env_settings_overwrite_false(self) -> None:
-        """Verifies that overwrite=False skips existing environment variables."""
-        os.environ["TEST_EXISTING"] = "original_value"
-        os.environ.pop("TEST_NEW", None)
+        target_keep = {"TEST_EXISTING": "original_value"}
+        update_env_dict(target_keep, {"TEST_EXISTING": "attempted_overwrite", "TEST_NEW": "new_val"}, overwrite=False)
+        self.assertEqual(target_keep, {"TEST_EXISTING": "original_value", "TEST_NEW": "new_val"})
 
-        envs = {"TEST_EXISTING": "attempted_overwrite", "TEST_NEW": "new_val"}
-        saved_envs = load_env_settings(envs, overwrite=False)
+    def test_update_env_dict_with_env_keep_and_path_normalization(self) -> None:
+        """Verifies env_keep protects existing keys and Path values normalize to POSIX strings."""
+        target = {"TEST_KEPT": "keep_me", "TEST_OVERWRITABLE": "old_val"}
+        update_env_dict(
+            target,
+            {
+                "TEST_KEPT": "new_val_1",
+                "TEST_OVERWRITABLE": "new_val_2",
+                "TEST_PATH": Path("foo/bar"),
+                "TEST_KEPT_NEW": "allowed_when_unset",
+            },
+            overwrite=True,
+            env_keep=["TEST_KEPT", "TEST_KEPT_NEW"],
+        )
+        self.assertEqual(target["TEST_KEPT"], "keep_me")
+        self.assertEqual(target["TEST_OVERWRITABLE"], "new_val_2")
+        self.assertEqual(target["TEST_PATH"], "foo/bar")
+        self.assertEqual(target["TEST_KEPT_NEW"], "allowed_when_unset")
 
-        self.assertIsInstance(saved_envs, dict)
-        # Existing should NOT be modified
-        self.assertEqual(os.environ["TEST_EXISTING"], "original_value")
-        # New should be added
-        self.assertEqual(os.environ["TEST_NEW"], "new_val")
+    def test_update_env_dict_duplicate_keys_in_sequence_input(self) -> None:
+        """Verifies duplicate keys in sequence input: last-wins for overwrite=True, first-wins for overwrite=False."""
+        target_true = {"TEST_DUP": "initial"}
+        update_env_dict(target_true, [("TEST_DUP", "first_change"), ("TEST_DUP", "second_change")], overwrite=True)
+        self.assertEqual(target_true["TEST_DUP"], "second_change")
 
-        # saved_envs should only contain TEST_NEW
-        self.assertNotIn("TEST_EXISTING", saved_envs)
-        self.assertIn("TEST_NEW", saved_envs)
-
-    def test_load_env_settings_with_env_keep(self) -> None:
-        """Verifies that variables in env_keep are protected from being overwritten."""
-        os.environ["TEST_KEPT"] = "keep_me"
-        os.environ["TEST_OVERWRITABLE"] = "old_val"
-
-        envs = {"TEST_KEPT": "new_val_1", "TEST_OVERWRITABLE": "new_val_2"}
-        saved_envs = load_env_settings(envs, overwrite=True, env_keep=["TEST_KEPT"])
-
-        self.assertEqual(os.environ["TEST_KEPT"], "keep_me")
-        self.assertEqual(os.environ["TEST_OVERWRITABLE"], "new_val_2")
-
-        self.assertNotIn("TEST_KEPT", saved_envs)
-        self.assertEqual(saved_envs["TEST_OVERWRITABLE"], "old_val")
-
-    def test_load_env_settings_duplicate_keys_in_sequence_input(self) -> None:
-        """Verifies that duplicate keys in sequence input preserve the true original value."""
-        os.environ["TEST_DUP"] = "initial"
-        envs = [("TEST_DUP", "first_change"), ("TEST_DUP", "second_change")]
-        saved_envs = load_env_settings(envs, overwrite=True)
-
-        self.assertEqual(os.environ["TEST_DUP"], "second_change")
-        self.assertEqual(len(saved_envs), 1)
-        self.assertEqual(saved_envs["TEST_DUP"], "initial")
-
-        unload_env_settings(saved_envs)
-        self.assertEqual(os.environ["TEST_DUP"], "initial")
-
-    def test_unload_env_settings(self) -> None:
-        """Verifies that unload_env_settings cleanly restores pre-existing values and pops new ones."""
-        os.environ["TEST_RESTORE"] = "before_load"
-        os.environ.pop("TEST_POP", None)
-
-        saved = load_env_settings({"TEST_RESTORE": "during_load", "TEST_POP": "during_load"})
-        self.assertEqual(os.environ["TEST_RESTORE"], "during_load")
-        self.assertEqual(os.environ["TEST_POP"], "during_load")
-
-        unload_env_settings(saved)
-        self.assertEqual(os.environ["TEST_RESTORE"], "before_load")
-        self.assertNotIn("TEST_POP", os.environ)
-
-        # Unloading empty dict is a no-op
-        unload_env_settings()
-        unload_env_settings({})
-
-    def test_update_env_dict_pure_dictionary_emits_no_logs(self) -> None:
-        """Verifies that update_env_dict and restore_env_dict on pure dictionaries emit no environment logs."""
-        set_test_mode(True, enable_logging=True)
-        try:
-            from drift.utils.env_utils import update_env_dict, restore_env_dict
-            dummy_target = {"A": "old_a", "KEEP_VAR": "kept"}
-            # Load into dummy target while listening on logger
-            with patch("drift.utils.env_utils.logger.debug") as mock_debug:
-                _, saved = update_env_dict(dummy_target, {"A": "new_a", "B": "new_b", "KEEP_VAR": "try_overwrite"}, overwrite=True, env_keep={"KEEP_VAR"})
-                restore_env_dict(dummy_target, saved)
-                mock_debug.assert_not_called()
-        finally:
-            set_test_mode(True, enable_logging=False)
-
-    def test_load_env_settings_logs_only_new_or_overwritten(self) -> None:
-        """Verifies that 'Environment variable loaded' is only logged for new or overwritten variables."""
-        set_test_mode(True, enable_logging=True)
-        try:
-            os.environ["TEST_UNCHANGED"] = "same_val"
-            os.environ["TEST_OVERWRITTEN"] = "old_val"
-            os.environ.pop("TEST_NEW", None)
-
-            with self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
-                saved = load_env_settings({
-                    "TEST_UNCHANGED": "same_val",
-                    "TEST_OVERWRITTEN": "new_val",
-                    "TEST_NEW": "brand_new"
-                })
-                log_output = "\n".join(cm.output)
-                self.assertIn("Environment variable loaded: TEST_NEW=brand_new", log_output)
-                self.assertIn("Environment variable loaded: TEST_OVERWRITTEN=new_val", log_output)
-                self.assertNotIn("TEST_UNCHANGED", log_output)
-
-                # Unload settings
-                unload_env_settings(saved)
-                log_output_after = "\n".join(cm.output)
-                self.assertIn("Environment variable unloaded: popped TEST_NEW", log_output_after)
-                self.assertIn("Environment variable unloaded: restored TEST_OVERWRITTEN=old_val", log_output_after)
-                self.assertNotIn("restored TEST_UNCHANGED", log_output_after)
-        finally:
-            set_test_mode(True, enable_logging=False)
-
-    def test_load_env_settings_masked_values(self) -> None:
-        """Verifies that mask_values=True logs 'key=****' instead of plaintext values."""
-        set_test_mode(True, enable_logging=True)
-        try:
-            os.environ["TEST_OVERWRITTEN_SECRET"] = "secret_old"
-            os.environ.pop("TEST_NEW_SECRET", None)
-
-            with self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
-                saved = load_env_settings(
-                    {"TEST_NEW_SECRET": "super_secret_val", "TEST_OVERWRITTEN_SECRET": "new_secret_val"},
-                    mask_values=True,
+        target_false: dict[str, str] = {"EXISTING": "orig"}
+        update_env_dict(
+            target_false,
+            (
+                p
+                for p in (
+                    ("TEST_DUP", "first_change"),
+                    ("TEST_DUP", "second_change"),
+                    ("EXISTING", "ignored_1"),
+                    ("EXISTING", "ignored_2"),
                 )
-                log_output = "\n".join(cm.output)
-                self.assertIn("Environment variable loaded: TEST_NEW_SECRET=****", log_output)
-                self.assertIn("Environment variable loaded: TEST_OVERWRITTEN_SECRET=****", log_output)
-                self.assertNotIn("super_secret_val", log_output)
-                self.assertNotIn("new_secret_val", log_output)
+            ),
+            overwrite=False,
+        )
+        self.assertEqual(target_false["TEST_DUP"], "first_change")
+        self.assertEqual(target_false["EXISTING"], "orig")
 
-                # Unload with mask_values=True
-                unload_env_settings(saved, mask_values=True)
-                log_output_after = "\n".join(cm.output)
-                self.assertIn("Environment variable unloaded: popped TEST_NEW_SECRET", log_output_after)
-                self.assertIn("Environment variable unloaded: restored TEST_OVERWRITTEN_SECRET=****", log_output_after)
-                self.assertNotIn("secret_old", log_output_after)
-        finally:
-            set_test_mode(True, enable_logging=False)
+        # Empty generator and env_keep interaction with duplicate sequence keys
+        target_keep = {"KEPT_EXIST": "orig_kept"}
+        update_env_dict(target_keep, (p for p in ()), overwrite=True)
+        self.assertEqual(target_keep, {"KEPT_EXIST": "orig_kept"})
+        update_env_dict(
+            target_keep,
+            [
+                ("KEPT_EXIST", "blocked_1"),
+                ("KEPT_EXIST", "blocked_2"),
+                ("KEPT_NEW", "first_new"),
+                ("KEPT_NEW", "second_new"),
+            ],
+            overwrite=True,
+            env_keep={"KEPT_EXIST", "KEPT_NEW"},
+        )
+        self.assertEqual(target_keep["KEPT_EXIST"], "orig_kept")
+        self.assertEqual(target_keep["KEPT_NEW"], "second_new")
 
-    def test_env_scope_masks_secret_values_in_logs(self) -> None:
-        """Verifies that env_scope with mask_values=True automatically masks secret values in debug logs."""
+    def test_update_env_dict_emits_no_debug_logs(self) -> None:
+        """Verifies update_env_dict on plain dictionaries emits zero debug logs."""
         set_test_mode(True, enable_logging=True)
         try:
-            os.environ.pop("DRIFT_API_SECRET", None)
-            os.environ["DRIFT_EXISTING_SECRET"] = "old_secret_xyz"
-
-            with self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
-                with env_scope(
-                    {"DRIFT_API_SECRET": "top_secret_token_123", "DRIFT_EXISTING_SECRET": "updated_secret_456"},
+            dummy_target = {"A": "old_a", "KEEP_VAR": "kept"}
+            with patch("drift.utils.env_utils.logger.debug") as mock_debug:
+                update_env_dict(
+                    dummy_target,
+                    {"A": "new_a", "B": "new_b", "KEEP_VAR": "try_overwrite"},
                     overwrite=True,
-                    mask_values=True,
-                ):
-                    self.assertEqual(os.environ["DRIFT_API_SECRET"], "top_secret_token_123")
-                    self.assertEqual(os.environ["DRIFT_EXISTING_SECRET"], "updated_secret_456")
-
-                log_output = "\n".join(cm.output)
-                # Ensure values are masked as ****
-                self.assertIn("Environment variable loaded: DRIFT_API_SECRET=****", log_output)
-                self.assertIn("Environment variable loaded: DRIFT_EXISTING_SECRET=****", log_output)
-                self.assertIn("Environment variable unloaded: popped DRIFT_API_SECRET", log_output)
-                self.assertIn("Environment variable unloaded: restored DRIFT_EXISTING_SECRET=****", log_output)
-                # Ensure no secrets leak into logs
-                self.assertNotIn("top_secret_token_123", log_output)
-                self.assertNotIn("updated_secret_456", log_output)
-                self.assertNotIn("old_secret_xyz", log_output)
+                    env_keep={"KEEP_VAR"},
+                )
+                mock_debug.assert_not_called()
         finally:
             set_test_mode(True, enable_logging=False)
 
@@ -648,7 +576,7 @@ VAR_F="secret_f"
         self.assertNotIn("VAR_F", os.environ)
 
     def test_render_exception_restores_environment(self) -> None:
-        """Verifies that even if rendering raises an exception, unload_env_settings runs in finally."""
+        """Verifies that even if rendering raises an exception, host os.environ stays completely untouched."""
         var_secret = "DRIFT_FAIL_SECRET"
         var_toml = "DRIFT_FAIL_TOML"
 
@@ -760,48 +688,46 @@ class TestEnvTopologicalResolutionAndInterpolation(unittest.TestCase):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_update_env_dict(self) -> None:
-        """Verifies update_env_dict with overwrite, non-overwrite, env_keep, and snapshot tracking."""
-        from drift.utils.env_utils import update_env_dict, restore_env_dict
-
-        # 1. Basic update with overwrite and snapshot
+        """Verifies update_env_dict with overwrite, non-overwrite, env_keep, generators, and os.environ guard."""
+        # 1. Basic update with overwrite
         target = {"A": "1", "B": "2"}
-        res_target, saved = update_env_dict(target, {"B": "20", "C": "30"}, overwrite=True)
+        res_target = update_env_dict(target, {"B": "20", "C": "30"}, overwrite=True)
         self.assertIs(res_target, target)
         self.assertEqual(target, {"A": "1", "B": "20", "C": "30"})
-        self.assertEqual(saved, {"B": "2", "C": None})
-
-        # Restore from snapshot
-        restore_env_dict(target, saved)
-        self.assertEqual(target, {"A": "1", "B": "2"})
 
         # 2. Non-overwrite (fill unset blanks only)
         target2 = {"A": "1", "B": "2"}
-        _, saved2 = update_env_dict(target2, {"B": "20", "C": "30"}, overwrite=False)
+        update_env_dict(target2, {"B": "20", "C": "30"}, overwrite=False)
         self.assertEqual(target2, {"A": "1", "B": "2", "C": "30"})
-        self.assertEqual(saved2, {"C": None})
 
         # 3. Protection with env_keep
         target3 = {"CLI_VAR": "cli_value", "OTHER": "old"}
-        _, saved3 = update_env_dict(target3, {"CLI_VAR": "new_attempt", "OTHER": "new", "ADDED": "val"}, overwrite=True, env_keep={"CLI_VAR"})
+        update_env_dict(
+            target3,
+            {"CLI_VAR": "new_attempt", "OTHER": "new", "ADDED": "val"},
+            overwrite=True,
+            env_keep={"CLI_VAR"},
+        )
         self.assertEqual(target3["CLI_VAR"], "cli_value")
         self.assertEqual(target3["OTHER"], "new")
         self.assertEqual(target3["ADDED"], "val")
-        self.assertEqual(saved3, {"OTHER": "old", "ADDED": None})
 
         # 4. None / empty source returns target unchanged
-        _, saved4 = update_env_dict(target3, None)
+        self.assertIs(update_env_dict(target3, None), target3)
         self.assertEqual(target3["CLI_VAR"], "cli_value")
-        self.assertEqual(saved4, {})
 
         # 5. Generator expressions for source pairs and env_keep
         target5 = {"VAR_A": "old_a", "VAR_B": "old_b"}
         source_pairs_gen = ((f"VAR_{x}", f"val_{x}") for x in ["A", "C"])
         env_keep_gen = (k for k in ["VAR_A"])
-        _, saved5 = update_env_dict(target5, source_pairs_gen, overwrite=True, env_keep=env_keep_gen)
+        update_env_dict(target5, source_pairs_gen, overwrite=True, env_keep=env_keep_gen)
         self.assertEqual(target5["VAR_A"], "old_a")
         self.assertEqual(target5["VAR_B"], "old_b")
         self.assertEqual(target5["VAR_C"], "val_C")
-        self.assertEqual(saved5, {"VAR_C": None})
+
+        # 6. Process-global os.environ is strictly forbidden as target
+        with self.assertRaises(ValueError):
+            update_env_dict(os.environ, {"FORBIDDEN": "1"})
 
     def test_topological_sort_generic(self) -> None:
         """Verifies topological_sort handles generic DAGs and catches cycles."""
@@ -1296,9 +1222,10 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
 
         # 2. When EXTERNAL_VAR is already set in outer environment, outer value takes precedence over [env.fallback]
         with patch.dict(os.environ, {"EXTERNAL_VAR": "/custom/external/path"}):
-            with pkg_cfg.package_envs():
-                self.assertEqual(os.environ.get("EXTERNAL_VAR"), "/custom/external/path")
-                self.assertEqual(os.environ.get("FALLBACK_SRC_DIR"), expected_src)
+            full_env = pkg_cfg.env_resolve.impact.full_env()
+            self.assertEqual(full_env.get("EXTERNAL_VAR"), "/custom/external/path")
+            self.assertEqual(full_env.get("FALLBACK_SRC_DIR"), expected_src)
+            self.assertNotIn("FALLBACK_SRC_DIR", os.environ)
 
     def test_load_package_config_from_source_dir_writes_stitched_toml_and_renders(self) -> None:
         """Verifies that PackageConfig.from_source_dir writes out stitched TOML and load_package_config_rendered / from_render_dir reads it."""
@@ -1364,8 +1291,8 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         self.assertEqual(rendered_dir_cfg.package.target_directory, Path(expected_src) / "my_target")
         self.assertEqual(rendered_dir_cfg.env_resolve.effective.fallback["FALLBACK_SRC"], expected_src)
 
-    def test_workspace_config_secrets_dict_and_scope(self) -> None:
-        """Verifies that secrets are loaded into WorkspaceConfig.env_resolve.effective.secrets."""
+    def test_workspace_config_secrets_dict_and_impact(self) -> None:
+        """Verifies that secrets are loaded into WorkspaceConfig.env_resolve.effective.secrets and EnvImpact without mutating os.environ."""
         from drift.config.workspace_config import WorkspaceConfig
         from drift.utils.env_utils import resolve_env_configs
 
@@ -1378,12 +1305,12 @@ ALL_PROXY = "${{SOCKS_PROXY}}"
         ws = WorkspaceConfig.from_workspace_dir(self.drift_root)
         self.assertEqual(ws.env_resolve.effective.secrets, {"MY_SECRET_KEY": "my_secret_val"})
 
-        # Verify secrets are NOT leaked in os.environ outside scope
+        # Verify secrets are NOT leaked in os.environ
         self.assertNotIn("MY_SECRET_KEY", os.environ)
 
-        # 2. Test env_scope with secrets dict directly
-        with env_scope(ws.env_resolve.effective.secrets, mask_values=True):
-            self.assertEqual(os.environ["MY_SECRET_KEY"], "my_secret_val")
+        # 2. Verify EnvImpact exposes secret in full_env and secret_keys without touching os.environ
+        self.assertEqual(ws.env_resolve.impact.full_env()["MY_SECRET_KEY"], "my_secret_val")
+        self.assertIn("MY_SECRET_KEY", ws.env_resolve.impact.secret_keys)
         self.assertNotIn("MY_SECRET_KEY", os.environ)
 
         # 3. Test direct WorkspaceConfig instantiation with manual secrets dict
@@ -1532,7 +1459,7 @@ LOCAL_ONLY = "local_val"
         self.assertEqual(ws.env_resolve.effective.secrets["ENV_ONLY"], "env_val")
 
     def test_package_secrets_three_tier_precedence_and_render_staging(self) -> None:
-        """Verifies Package [env.secrets] > Workspace [env.secrets] > secrets.env, render staging, and package_envs."""
+        """Verifies Package [env.secrets] > Workspace [env.secrets] > secrets.env, render staging, and EnvImpact.full_env."""
         from drift.config.workspace_config import WorkspaceConfig
         from drift.config.package_config import PackageConfig
         from drift.utils.toml_utils import parse_toml
@@ -1603,18 +1530,18 @@ MY_OVERRIDE = "override_with_${TIER5_OVERRIDE}"
         self.assertIn("fallback", disk_data["env"])
         self.assertIn("override", disk_data["env"])
 
-        # 4. Verify package_envs puts merged secrets in os.environ (Tier 4 precedence) and unloads cleanly
+        # 4. Verify EnvImpact.full_env exposes merged secrets (Tier 4 precedence) without mutating os.environ
         self.assertNotIn("TIER5_OVERRIDE", os.environ)
         self.assertNotIn("PKG_SECRET", os.environ)
         self.assertNotIn("WS_SECRET", os.environ)
 
-        with pkg_cfg.package_envs():
-            self.assertEqual(os.environ["TIER5_OVERRIDE"], "level_3_package")
-            self.assertEqual(os.environ["PKG_SECRET"], "ws_val_derived_pkg_a")
-            self.assertEqual(os.environ["WS_SECRET"], "ws_val")
-            self.assertEqual(os.environ["FILE_SECRET"], "file_val")
-            self.assertEqual(os.environ["MY_FALLBACK"], "fallback_with_ws_val_derived_pkg_a")
-            self.assertEqual(os.environ["MY_OVERRIDE"], "override_with_level_3_package")
+        pkg_full = pkg_cfg.env_resolve.impact.full_env()
+        self.assertEqual(pkg_full["TIER5_OVERRIDE"], "level_3_package")
+        self.assertEqual(pkg_full["PKG_SECRET"], "ws_val_derived_pkg_a")
+        self.assertEqual(pkg_full["WS_SECRET"], "ws_val")
+        self.assertEqual(pkg_full["FILE_SECRET"], "file_val")
+        self.assertEqual(pkg_full["MY_FALLBACK"], "fallback_with_ws_val_derived_pkg_a")
+        self.assertEqual(pkg_full["MY_OVERRIDE"], "override_with_level_3_package")
 
         self.assertNotIn("TIER5_OVERRIDE", os.environ)
         self.assertNotIn("PKG_SECRET", os.environ)
@@ -1623,14 +1550,14 @@ MY_OVERRIDE = "override_with_${TIER5_OVERRIDE}"
 
         # 5. Verify that loading from render/ preserves full secret execution in downstream lifecycle hooks
         rendered_cfg = PackageConfig.from_render_dir(
-                rendered_pkg_dir,
-                ws
+            rendered_pkg_dir,
+            ws,
         )
-        with rendered_cfg.package_envs():
-            self.assertEqual(os.environ["TIER5_OVERRIDE"], "level_3_package")
-            self.assertEqual(os.environ["PKG_SECRET"], "ws_val_derived_pkg_a")
-            self.assertEqual(os.environ["WS_SECRET"], "ws_val")
-            self.assertEqual(os.environ["FILE_SECRET"], "file_val")
+        rendered_full = rendered_cfg.env_resolve.impact.full_env()
+        self.assertEqual(rendered_full["TIER5_OVERRIDE"], "level_3_package")
+        self.assertEqual(rendered_full["PKG_SECRET"], "ws_val_derived_pkg_a")
+        self.assertEqual(rendered_full["WS_SECRET"], "ws_val")
+        self.assertEqual(rendered_full["FILE_SECRET"], "file_val")
 
     def test_package_python_hook_injects_secrets(self) -> None:
         """Verifies that dynamic Python package hook (drift_package.py) can inject [env.secrets]."""
@@ -1668,11 +1595,8 @@ name = "hook_pkg"
         pkg_cfg = PackageConfig.from_source_dir(pkg_dir, ws)
 
         self.assertEqual(pkg_cfg.env_resolve.effective.secrets.get("DYNAMIC_PKG_SECRET"), "dyn_secret_123")
-        with pkg_cfg.package_envs():
-            self.assertEqual(os.environ.get("DYNAMIC_PKG_SECRET"), "dyn_secret_123")
-        self.assertNotIn("DYNAMIC_PKG_SECRET", os.environ)
-        with pkg_cfg.package_envs():
-            self.assertEqual(os.environ.get("DYNAMIC_PKG_SECRET"), "dyn_secret_123")
+        self.assertEqual(pkg_cfg.env_resolve.impact.full_env().get("DYNAMIC_PKG_SECRET"), "dyn_secret_123")
+        self.assertIn("DYNAMIC_PKG_SECRET", pkg_cfg.env_resolve.impact.secret_keys)
         self.assertNotIn("DYNAMIC_PKG_SECRET", os.environ)
 
 
@@ -1808,8 +1732,8 @@ class TestEnvPrecedenceLadder(unittest.TestCase):
         )
         res_all = resolve_env_configs(config_all, package_facts={"LADDER_KEY": "tier2_facts"})
         self.assertEqual(res_all.impact.restricted_env()["LADDER_KEY"], "tier1_override")
-        with res_all.impact.scope():
-            self.assertEqual(os.environ["LADDER_KEY"], "tier1_override")
+        self.assertEqual(res_all.impact.full_env()["LADDER_KEY"], "tier1_override")
+        self.assertEqual(os.environ["LADDER_KEY"], "tier3_cli")
 
         # 2. Tier 1 absent -> Tier 2 (Facts) wins over CLI, Secrets, Default, Fallback
         config_no_t1 = EnvConfig(
@@ -1819,8 +1743,7 @@ class TestEnvPrecedenceLadder(unittest.TestCase):
         )
         res_t2 = resolve_env_configs(config_no_t1, package_facts={"LADDER_KEY": "tier2_facts"})
         self.assertEqual(res_t2.impact.restricted_env()["LADDER_KEY"], "tier2_facts")
-        with res_t2.impact.scope():
-            self.assertEqual(os.environ["LADDER_KEY"], "tier2_facts")
+        self.assertEqual(res_t2.impact.full_env()["LADDER_KEY"], "tier2_facts")
 
         # 3. Tier 1 & Tier 2 absent -> Tier 3 (CLI/Ambient) wins over Secrets, Default, Fallback
         config_no_t1_t2 = EnvConfig(
@@ -1830,8 +1753,7 @@ class TestEnvPrecedenceLadder(unittest.TestCase):
         )
         res_t3 = resolve_env_configs(config_no_t1_t2, package_facts={})
         self.assertEqual(res_t3.impact.restricted_env()["LADDER_KEY"], "tier3_cli")
-        with res_t3.impact.scope():
-            self.assertEqual(os.environ["LADDER_KEY"], "tier3_cli")
+        self.assertEqual(res_t3.impact.full_env()["LADDER_KEY"], "tier3_cli")
 
         # 4. Tier 1, 2, 3 absent -> Tier 4 (Secrets) wins over Default, Fallback
         os.environ.pop("LADDER_KEY", None)
@@ -1842,8 +1764,7 @@ class TestEnvPrecedenceLadder(unittest.TestCase):
         )
         res_t4 = resolve_env_configs(config_no_t3, package_facts={})
         self.assertEqual(res_t4.impact.restricted_env()["LADDER_KEY"], "tier4_secrets")
-        with res_t4.impact.scope():
-            self.assertEqual(os.environ["LADDER_KEY"], "tier4_secrets")
+        self.assertEqual(res_t4.impact.full_env()["LADDER_KEY"], "tier4_secrets")
 
         # 5. Tier 1, 2, 3, 4 absent -> Tier 5 (Default) wins over Fallback
         config_no_t4 = EnvConfig(
@@ -1852,8 +1773,7 @@ class TestEnvPrecedenceLadder(unittest.TestCase):
         )
         res_t5 = resolve_env_configs(config_no_t4, package_facts={})
         self.assertEqual(res_t5.impact.restricted_env()["LADDER_KEY"], "tier5_default")
-        with res_t5.impact.scope():
-            self.assertEqual(os.environ["LADDER_KEY"], "tier5_default")
+        self.assertEqual(res_t5.impact.full_env()["LADDER_KEY"], "tier5_default")
 
         # 6. Only Tier 6 (Fallback) defined -> Fallback provides the value
         config_only_t6 = EnvConfig(
@@ -1861,8 +1781,8 @@ class TestEnvPrecedenceLadder(unittest.TestCase):
         )
         res_t6 = resolve_env_configs(config_only_t6, package_facts={})
         self.assertEqual(res_t6.impact.restricted_env()["LADDER_KEY"], "tier6_fallback")
-        with res_t6.impact.scope():
-            self.assertEqual(os.environ["LADDER_KEY"], "tier6_fallback")
+        self.assertEqual(res_t6.impact.full_env()["LADDER_KEY"], "tier6_fallback")
+        self.assertNotIn("LADDER_KEY", os.environ)
 
     def test_resolve_env_configs_uses_system_facts_without_mutating_os_environ(self) -> None:
         """Verifies resolve_env_configs incorporates system facts purely in-memory without polluting os.environ."""
@@ -1931,8 +1851,8 @@ class TestSystemFactsHierarchy(unittest.TestCase):
         res = resolve_env_configs(config)
         self.assertEqual(res.impact.overrides["drift_os"], "forced_override_os")
         self.assertEqual(res.impact.restricted_env()["drift_os"], "forced_override_os")
-        with res.impact.scope():
-            self.assertEqual(os.environ["drift_os"], "forced_override_os")
+        self.assertEqual(res.impact.full_env()["drift_os"], "forced_override_os")
+        self.assertNotIn("drift_os", os.environ)
 
     def test_tier2_package_facts_beats_system_facts(self) -> None:
         """Tier 2 Package facts take precedence over System facts within Tier 2."""
@@ -1945,18 +1865,20 @@ class TestSystemFactsHierarchy(unittest.TestCase):
         self.assertEqual(res.impact.overrides["drift_arch"], self.system_arch)
 
     def test_system_facts_beats_tier3_ambient_environ(self) -> None:
-        """Tier 2 System facts overwrite polluted ambient os.environ."""
+        """Tier 2 System facts override polluted ambient os.environ in full_env without mutating os.environ."""
         os.environ["drift_os"] = "ambient_polluted_os"
         os.environ["drift_arch"] = "ambient_polluted_arch"
 
         config = EnvConfig()
         res = resolve_env_configs(config)
-        # Auto-probed system facts must overwrite the ambient polluted values
+        # Auto-probed system facts must override the ambient polluted values
         self.assertEqual(res.impact.overrides["drift_os"], self.system_os)
         self.assertEqual(res.impact.overrides["drift_arch"], self.system_arch)
-        with res.impact.scope():
-            self.assertEqual(os.environ["drift_os"], self.system_os)
-            self.assertEqual(os.environ["drift_arch"], self.system_arch)
+        full_env = res.impact.full_env()
+        self.assertEqual(full_env["drift_os"], self.system_os)
+        self.assertEqual(full_env["drift_arch"], self.system_arch)
+        self.assertEqual(os.environ["drift_os"], "ambient_polluted_os")
+        self.assertEqual(os.environ["drift_arch"], "ambient_polluted_arch")
 
     def test_system_facts_beats_tier4_secrets(self) -> None:
         """Tier 2 System facts cannot be shadowed by Tier 4 secrets."""
@@ -2104,163 +2026,99 @@ class TestSecretsMaskingInLogs(unittest.TestCase):
         )
         self.assertEqual(res.secret_keys, {"GLOBAL_KEY", "LOCAL_KEY"})
 
-    def test_env_scope_masks_secret_values_in_logger(self) -> None:
-        """env_scope with mask_values=True masks secret values with **** in logger output."""
-        set_test_mode(True, enable_logging=True)
-        try:
-            with self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
-                with env_scope({"TOP_SECRET_PASSWORD": "super_secret_value_12345"}, mask_values=True):
-                    pass
+    def test_env_impact_granular_secret_masking_in_env_diff(self) -> None:
+        """EnvImpact.secret_keys selectively masks secrets in format_subprocess_env_diff while leaving os.environ untouched."""
+        from drift.utils.process_utils import format_subprocess_env_diff
 
-            log_output = "\n".join(cm.output)
-            self.assertIn("TOP_SECRET_PASSWORD=****", log_output)
-            self.assertNotIn("super_secret_value_12345", log_output)
-        finally:
-            set_test_mode(True, enable_logging=False)
-
-    def test_env_scope_selective_masking_with_iterable(self) -> None:
-        """env_scope with mask_values=Iterable[str] masks only specified secret keys in logger."""
-        set_test_mode(True, enable_logging=True)
-        try:
-            os.environ["EXISTING_SECRET"] = "old_secret_val"
-            os.environ["EXISTING_NORMAL"] = "old_normal_val"
-
-            with self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
-                with env_scope(
-                    {
-                        "NEW_SECRET": "secret_abc",
-                        "NEW_NORMAL": "normal_xyz",
-                        "EXISTING_SECRET": "updated_secret_def",
-                        "EXISTING_NORMAL": "updated_normal_uvw",
-                    },
-                    overwrite=True,
-                    mask_values={"NEW_SECRET", "EXISTING_SECRET"},
-                ):
-                    pass
-
-            log_output = "\n".join(cm.output)
-            # Loaded logs: secrets are masked, non-secrets are in clear text
-            self.assertIn("Environment variable loaded: NEW_SECRET=****", log_output)
-            self.assertIn("Environment variable loaded: EXISTING_SECRET=****", log_output)
-            self.assertIn("Environment variable loaded: NEW_NORMAL=normal_xyz", log_output)
-            self.assertIn("Environment variable loaded: EXISTING_NORMAL=updated_normal_uvw", log_output)
-
-            # Restored logs: restored secrets are masked, restored non-secrets are in clear text
-            self.assertIn("Environment variable unloaded: popped NEW_SECRET", log_output)
-            self.assertIn("Environment variable unloaded: popped NEW_NORMAL", log_output)
-            self.assertIn("Environment variable unloaded: restored EXISTING_SECRET=****", log_output)
-            self.assertIn("Environment variable unloaded: restored EXISTING_NORMAL=old_normal_val", log_output)
-
-            # Confirm raw secret values never appeared in logs
-            self.assertNotIn("secret_abc", log_output)
-            self.assertNotIn("updated_secret_def", log_output)
-            self.assertNotIn("old_secret_val", log_output)
-        finally:
-            os.environ.pop("EXISTING_SECRET", None)
-            os.environ.pop("EXISTING_NORMAL", None)
-            set_test_mode(True, enable_logging=False)
-
-    def test_env_impact_scope_granular_masking(self) -> None:
-        """EnvImpact.scope automatically extracts secret_keys and masks only secrets in debug logs."""
-        set_test_mode(True, enable_logging=True)
-        try:
-            os.environ["PRE_EXISTING_SECRET"] = "pre_secret_123"
-            os.environ["AMBIENT_OVERRIDE_SECRET"] = "ambient_val_456"
+        with patch.dict(
+            os.environ,
+            {
+                "PRE_EXISTING_SECRET": "pre_val",
+                "AMBIENT_OVERRIDE_SECRET": "ambient_val",
+            },
+            clear=False,
+        ):
             env_res = EnvResolve(
                 effective=EnvConfig(
                     override={
                         "OVERRIDE_VAR": "my_override",
-                        "PRE_EXISTING_SECRET": "new_secret_888",
+                        "PRE_EXISTING_SECRET": "new_val",
                     },
                     secrets={
-                        "MY_TOKEN": "secret_token_999",
-                        "PRE_EXISTING_SECRET": "new_secret_888",
-                        "AMBIENT_OVERRIDE_SECRET": "secret_fallback_val",
+                        "MY_TOKEN": "token_val",
+                        "PRE_EXISTING_SECRET": "new_val",
+                        "AMBIENT_OVERRIDE_SECRET": "fallback_val",
                     },
                     default={"APP_HOST": "localhost"},
                 ),
             )
+            full_env = env_res.impact.full_env()
+            self.assertEqual(full_env["MY_TOKEN"], "token_val")
+            self.assertEqual(full_env["PRE_EXISTING_SECRET"], "new_val")
+            # Ambient env (Tier 3) preserves ambient value against default secrets (Tier 4)
+            self.assertEqual(full_env["AMBIENT_OVERRIDE_SECRET"], "ambient_val")
+            self.assertEqual(full_env["APP_HOST"], "localhost")
+            # Parent os.environ stayed untouched
+            self.assertNotIn("MY_TOKEN", os.environ)
+            self.assertEqual(os.environ["PRE_EXISTING_SECRET"], "pre_val")
 
-            with patch("sys.stderr", StringIO()), self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
-                with env_res.impact.scope():
-                    self.assertEqual(os.environ["MY_TOKEN"], "secret_token_999")
-                    self.assertEqual(os.environ["PRE_EXISTING_SECRET"], "new_secret_888")
-                    # Ambient env (Tier 3) preserves ambient value against default secrets (Tier 4)
-                    self.assertEqual(os.environ["AMBIENT_OVERRIDE_SECRET"], "ambient_val_456")
-                    self.assertEqual(os.environ["APP_HOST"], "localhost")
+            diff_msg = format_subprocess_env_diff(full_env, mask_keys=env_res.impact.secret_keys)
+            self.assertIsNotNone(diff_msg)
+            assert diff_msg is not None
+            # Secrets masked, unchanged ambient secret omitted, non-secrets in clear text
+            self.assertIn("'MY_TOKEN': '****'", diff_msg)
+            self.assertIn("'PRE_EXISTING_SECRET': '****'", diff_msg)
+            self.assertNotIn("'AMBIENT_OVERRIDE_SECRET'", diff_msg)
+            self.assertIn("'OVERRIDE_VAR': 'my_override'", diff_msg)
+            self.assertIn("'APP_HOST': 'localhost'", diff_msg)
+            for forbidden in ("token_val", "new_val", "pre_val", "fallback_val", "ambient_val"):
+                self.assertNotIn(forbidden, diff_msg)
 
-            log_output = "\n".join(cm.output)
-            # Secrets masked
-            self.assertIn("Environment variable loaded: MY_TOKEN=****", log_output)
-            self.assertIn("Environment variable loaded: PRE_EXISTING_SECRET=****", log_output)
-            # Ambient env skipped for default secret
-            self.assertIn("Environment variable skipped (already set and overwrite=False): AMBIENT_OVERRIDE_SECRET", log_output)
-            # Non-secrets in clear text
-            self.assertIn("Environment variable loaded: OVERRIDE_VAR=my_override", log_output)
-            self.assertIn("Environment variable loaded: APP_HOST=localhost", log_output)
-
-            # Restored secret is masked
-            self.assertIn("Environment variable unloaded: restored PRE_EXISTING_SECRET=****", log_output)
-
-            # No raw secrets leaked
-            self.assertNotIn("secret_token_999", log_output)
-            self.assertNotIn("new_secret_888", log_output)
-            self.assertNotIn("pre_secret_123", log_output)
-            self.assertNotIn("secret_fallback_val", log_output)
-        finally:
-            os.environ.pop("PRE_EXISTING_SECRET", None)
-            os.environ.pop("AMBIENT_OVERRIDE_SECRET", None)
-            set_test_mode(True, enable_logging=False)
-
-    def test_package_envs_selective_secret_masking(self) -> None:
-        """PackageConfig.package_envs masks package/workspace secrets while keeping facts/defaults in clear text."""
-        from drift.config.package_config import PackageConfig, PackageSectionConfig
+    def test_package_env_impact_selective_secret_masking(self) -> None:
+        """PackageConfig.env_resolve.impact masks package/workspace secrets while keeping facts/defaults in clear text."""
+        from drift.config.package_config import PackageConfig
         from drift.config.workspace_config import WorkspaceConfig
+        from drift.utils.process_utils import format_subprocess_env_diff
 
-        set_test_mode(True, enable_logging=True)
-        try:
-            ws = WorkspaceConfig(
-                drift_root=Path("/mock/root").resolve(),
-                env_resolve=EnvResolve(
-                    effective=EnvConfig(
-                        secrets={"WS_API_KEY": "super_secret_ws_key"},
-                        default={"GLOBAL_SETTING": "enabled"},
-                    )
-                ),
-            )
-            pkg = PackageConfig.from_dict(
-                {
-                    "package": {"name": "mask_pkg"},
-                    "env": {
-                        "secrets": {"PKG_SECRET_TOKEN": "vault_token_777"},
-                        "default": {"LOCAL_SETTING": "custom_val"},
-                    },
+        ws = WorkspaceConfig(
+            drift_root=Path("/mock/root").resolve(),
+            env_resolve=EnvResolve(
+                effective=EnvConfig(
+                    secrets={"WS_API_KEY": "super_secret_ws_key"},
+                    default={"GLOBAL_SETTING": "enabled"},
+                )
+            ),
+        )
+        pkg = PackageConfig.from_dict(
+            {
+                "package": {"name": "mask_pkg"},
+                "env": {
+                    "secrets": {"PKG_SECRET_TOKEN": "vault_token_777"},
+                    "default": {"LOCAL_SETTING": "custom_val"},
                 },
-                package_name="mask_pkg",
-                workspace_config=ws,
-            )
+            },
+            package_name="mask_pkg",
+            workspace_config=ws,
+        )
 
-            with self.assertLogs("drift.utils.env_utils", level="DEBUG") as cm:
-                with pkg.package_envs():
-                    self.assertEqual(os.environ["PKG_SECRET_TOKEN"], "vault_token_777")
-                    self.assertEqual(os.environ["WS_API_KEY"], "super_secret_ws_key")
-                    self.assertEqual(os.environ["LOCAL_SETTING"], "custom_val")
-                    self.assertEqual(os.environ["drift_package_name"], "mask_pkg")
+        full_env = pkg.env_resolve.impact.full_env()
+        self.assertEqual(full_env["PKG_SECRET_TOKEN"], "vault_token_777")
+        self.assertEqual(full_env["WS_API_KEY"], "super_secret_ws_key")
+        self.assertEqual(full_env["LOCAL_SETTING"], "custom_val")
+        self.assertEqual(full_env["drift_package_name"], "mask_pkg")
+        self.assertNotIn("PKG_SECRET_TOKEN", os.environ)
+        self.assertNotIn("WS_API_KEY", os.environ)
 
-            log_output = "\n".join(cm.output)
-            # Secrets masked
-            self.assertIn("PKG_SECRET_TOKEN=****", log_output)
-            self.assertIn("WS_API_KEY=****", log_output)
-            # Non-secrets in clear text
-            self.assertIn("LOCAL_SETTING=custom_val", log_output)
-            self.assertIn("GLOBAL_SETTING=enabled", log_output)
-            self.assertIn("drift_package_name=mask_pkg", log_output)
-
-            # Zero leakage
-            self.assertNotIn("vault_token_777", log_output)
-            self.assertNotIn("super_secret_ws_key", log_output)
-        finally:
-            set_test_mode(True, enable_logging=False)
+        diff_msg = format_subprocess_env_diff(full_env, mask_keys=pkg.env_resolve.impact.secret_keys)
+        self.assertIsNotNone(diff_msg)
+        assert diff_msg is not None
+        self.assertIn("'PKG_SECRET_TOKEN': '****'", diff_msg)
+        self.assertIn("'WS_API_KEY': '****'", diff_msg)
+        self.assertIn("'LOCAL_SETTING': 'custom_val'", diff_msg)
+        self.assertIn("'GLOBAL_SETTING': 'enabled'", diff_msg)
+        self.assertIn("'drift_package_name': 'mask_pkg'", diff_msg)
+        self.assertNotIn("vault_token_777", diff_msg)
+        self.assertNotIn("super_secret_ws_key", diff_msg)
 
 
 class TestPackageConfigEnvResolveEdgeCases(unittest.TestCase):
@@ -2335,7 +2193,7 @@ class TestPackageConfigEnvResolveEdgeCases(unittest.TestCase):
 
 
 class TestEnvImpactUnit(unittest.TestCase):
-    """Unit tests for EnvImpact data model: full_env, restricted_env, and scope."""
+    """Unit tests for EnvImpact data model: full_env and restricted_env."""
 
     def test_env_impact_full_env_precedence(self) -> None:
         """full_env implements overrides > base_env > defaults."""
@@ -2384,35 +2242,32 @@ class TestEnvImpactUnit(unittest.TestCase):
         self.assertNotIn("WINDOWID", restricted)
         self.assertEqual(set(restricted.keys()), impact.declared_keys)
 
-    def test_env_impact_scope_two_phase_and_restoration(self) -> None:
-        """scope performs two-phase activation (defaults conditional, overrides forced) and restores state."""
+    def test_env_impact_full_env_two_phase_and_base_immutability(self) -> None:
+        """full_env applies defaults conditionally and overrides unconditionally without mutating base."""
         impact = EnvImpact(
             overrides={"OVER_KEY": "new_over", "STOMP_KEY": "over_wins"},
             defaults={"DEF_KEY": "new_def", "PRE_KEY": "def_loses"},
         )
-        target = {
+        base = {
             "PRE_KEY": "orig_pre",
             "STOMP_KEY": "orig_stomp",
             "UNCHANGED": "orig_unchanged",
         }
+        snapshot = dict(base)
 
-        with impact.scope(target):
-            # Overrides overwrite unconditionally
-            self.assertEqual(target["OVER_KEY"], "new_over")
-            self.assertEqual(target["STOMP_KEY"], "over_wins")
-            # Defaults do NOT overwrite existing keys
-            self.assertEqual(target["PRE_KEY"], "orig_pre")
-            # Defaults populate unset keys
-            self.assertEqual(target["DEF_KEY"], "new_def")
-            # Unrelated keys preserved
-            self.assertEqual(target["UNCHANGED"], "orig_unchanged")
-
-        # After exiting scope, state is completely restored
-        self.assertEqual(target["PRE_KEY"], "orig_pre")
-        self.assertEqual(target["STOMP_KEY"], "orig_stomp")
-        self.assertEqual(target["UNCHANGED"], "orig_unchanged")
-        self.assertNotIn("OVER_KEY", target)
-        self.assertNotIn("DEF_KEY", target)
+        result = impact.full_env(base)
+        # Overrides overwrite unconditionally
+        self.assertEqual(result["OVER_KEY"], "new_over")
+        self.assertEqual(result["STOMP_KEY"], "over_wins")
+        # Defaults do NOT overwrite existing keys
+        self.assertEqual(result["PRE_KEY"], "orig_pre")
+        # Defaults populate unset keys
+        self.assertEqual(result["DEF_KEY"], "new_def")
+        # Unrelated keys preserved
+        self.assertEqual(result["UNCHANGED"], "orig_unchanged")
+        # Original base dict is completely untouched
+        self.assertEqual(base, snapshot)
+        self.assertFalse(hasattr(impact, "scope"))
 
 
 class TestEnvResolveUnit(unittest.TestCase):

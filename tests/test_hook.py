@@ -735,7 +735,7 @@ echo "VALUE=$DYNAMIC_VAL"
         self.assertEqual(resolved_from_instance, base_flags)
 
     def test_hook_load_envs_flag(self) -> None:
-        """Verifies load_envs flag in HookExecFlags controls loading package_envs context."""
+        """Verifies load_envs flag in HookExecFlags controls explicit subprocess package env injection."""
         from drift.hooks.lifecycle_hooks import (
             HookExecFlags,
         )
@@ -2825,7 +2825,7 @@ post_render = "drift_hooks/dyn_post.sh"
         self.assertEqual([a.action_type for a in res_recover.actions], [FileActionType.SKIP_IDENTICAL, FileActionType.SKIP_IDENTICAL])
 
     def test_execute_hook_spec_scopes_package_envs_directly(self) -> None:
-        """Verifies execute_hook_spec enters spec.ctx.package_envs() when load_envs=True and skips when load_envs=False."""
+        """Verifies execute_hook_spec injects explicit subprocess package envs when load_envs=True and skips when load_envs=False."""
         from drift.hooks.lifecycle_hooks import execute_hook_spec
 
         pkg_src = self.drift_root / "src" / "pkg_direct_exec_envs"

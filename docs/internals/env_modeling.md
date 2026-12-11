@@ -2,7 +2,7 @@
 
 ## 1. Executive Overview
 
-Drift manages configuration and runtime variables across multi-package dotfile workspaces through a strictly encapsulated, 6-tier precedence model. The system cleanly separates **data gathering**, **pure graph-based resolution**, **two-phase host scoping**, and **cache-stable Merkle DAG hashing**.
+Drift manages configuration and runtime variables across multi-package dotfile workspaces through a strictly encapsulated, 6-tier precedence model. The system cleanly separates **data gathering**, **pure graph-based resolution**, **explicit subprocess environment passing**, and **cache-stable Merkle DAG hashing**.
 
 This architecture eliminates ambient host pollution, ensures zero global process leakage, guarantees deterministic reproducibility across execution environments, and allows dotfiles to safely reference both auto-detected host facts and user-defined environment variables.
 
@@ -10,26 +10,22 @@ This architecture eliminates ambient host pollution, ensures zero global process
 
 ## 2. Core Domain Primitives & Modeling
 
-The environment architecture is organized into four distinct structural layers and domain primitives:
+The environment architecture is organized into three distinct structural layers and domain primitives:
 
 ```
-Layer 4: Scoped Activation Context Managers
-  │   - EnvImpact.scope(): Two-phase os.environ mutation context manager
-  │   - env_scope(): Ephemeral single-mapping context manager
-  │
 Layer 3: Configuration Resolution & Interpolation Pipeline
   │   - resolve_env_configs(): Kahn's DAG topological sort across 6 tiers
   │   - interpolate_config_dict(): Full-environment string interpolation
   │
-Layer 2: Host Mutation & Snapshot Primitives
-  │   - update_env_dict(): Pure dictionary mutation with rollback snapshotting
-  │   - restore_env_dict(): Exact state restoration (popping new keys, restoring old values)
+Layer 2: In-Memory Dictionary Primitives
+  │   - update_env_dict(): In-memory mapping updater (explicitly raises ValueError on os.environ)
+  │   - get_env_path_value(): Case-aware PATH extraction for explicit subprocess lookup
   │
 Layer 1: Pure Data Containers & Zero-Dependency Probes
       - SystemFacts: Low-level OS, CPU arch, distro, hostname, user, IP detection
       - SYSTEM_FACTS: In-memory process facts cache
       - EnvConfig: Quad-table container (override, secrets, default, fallback)
-      - EnvImpact: Two-phase impact representation (overrides, defaults, secret_keys)
+      - EnvImpact: Compiled precedence container (overrides, defaults, secret_keys; full_env(), restricted_env())
       - EnvResolve: Cumulative resolution container (current, effective, all_facts)
 ```
 
@@ -57,10 +53,10 @@ Represents the 4 canonical environment tables defined in `drift_workspace.toml` 
 * `default`: Standard workspace or package defaults (Tier 5).
 * `fallback`: Low-priority fallbacks (Tier 6).
 
-#### `EnvImpact` (Two-Phase Scoping Contract)
-Models the exact mutation boundary that a configuration layer applies to the process:
-* `overrides: Dict[str, str]`: Variables applied unconditionally (`overwrite=True`). Contains Tier 1 overrides and Tier 2 facts.
-* `defaults: Dict[str, str]`: Variables applied conditionally (`overwrite=False`). Contains Tier 4 secrets, Tier 5 defaults, and Tier 6 fallbacks (kept mutually disjoint from overrides).
+#### `EnvImpact` (Two-Phase Precedence Overlay)
+Models the exact environment overlay that a configuration layer projects onto a base environment (`{**defaults, **base_env, **overrides}`) without mutating the host process:
+* `overrides: Dict[str, str]`: Variables that override `base_env` (Tier 1 overrides and Tier 2 facts).
+* `defaults: Dict[str, str]`: Variables that fill unset keys in `base_env` (Tier 4 secrets, Tier 5 defaults, and Tier 6 fallbacks, kept mutually disjoint from `overrides`).
 * `secret_keys: FrozenSet[str]`: Keys masked in all debug logs and diagnostics.
 * `declared_keys: Set[str]`: The closed union of keys explicitly declared across overrides and defaults.
 
@@ -152,12 +148,12 @@ The lifecycle spans 6 operational phases:
 
 ## 6. Architectural Guarantees & Invariants
 
-* **Process State Purity**: Neither host fact probing, config loading, template rendering, nor lifecycle hook execution mutates process-global `os.environ` — every subprocess receives an explicit `env=` dict (`PackageContext.package_envs()` and `env_scope()` remain available strictly as public library helpers).
+* **Process State Purity**: Neither host fact probing, config loading, template rendering, nor lifecycle hook execution mutates process-global `os.environ` — every subprocess receives an explicit `env=` dict, and `update_env_dict()` explicitly raises `ValueError` if given `os.environ` as its target.
 * **Sticky Secret-Key Masking Scope**: Every key declared in `effective.secrets` (`secrets_file`, workspace `[env.secrets]`, or package `[env.secrets]`) remains in `EnvImpact.secret_keys` and is redacted to `****` in `[Internal] Template vars` and `[External] Env diff` debug logs even when its runtime value is overridden by `[env.override]` (Tier 1), Tier 2.5 hook defaults, or ambient `os.environ` (Tier 3) — including across compiled `render/` $\to$ `install/` reloads. Non-secret keys that merely interpolate a secret value (e.g., `[env.override] AUTH = "Bearer ${SECRET}"`) are not automatically added to `secret_keys`.
 * **Zero Ambient Leakage in Tests**: Test runs execute with pristine dots-only stdout (`python3 -m unittest discover -s tests`).
 * **Authoritative Package Precedence**: Within Tier 2, package facts (`drift_package_*`) take precedence over system facts (`drift_*`).
 * **Cache Immunity**: Terminal session variables and unrelated declared variables cannot invalidate the render cache unnecessarily because `PackageConfigNode` omits bulk env coupling, built-in `internal` templates project strictly to `extract_var_refs()`, external engines with `use_env = false` omit env hashing, and external engines with `use_env = true` bind strictly to `restricted_env()`.
-* **No Legacy Compatibility Burden**: Outdated functions, compatibility shims, and transitional arguments (`inject_system_facts`, `INITIAL_ENV`, `DRIFT_SYSTEM_FACT_KEYS`, `effective_dict`, `extra_facts`, `build_effective_env_dict`) have been deleted.
+* **No Legacy Compatibility Burden**: Outdated functions, compatibility shims, and `os.environ` mutation wrappers (`inject_system_facts`, `INITIAL_ENV`, `DRIFT_SYSTEM_FACT_KEYS`, `effective_dict`, `extra_facts`, `build_effective_env_dict`, `PackageContext.package_envs`, `PackageConfig.package_envs`, `EnvImpact.scope`, `env_scope`, `load_env_settings`, `unload_env_settings`, `restore_env_dict`) have been deleted.
 
 ---
 
@@ -172,6 +168,6 @@ The lifecycle spans 6 operational phases:
 * Declarative Requirements Evaluation: [`src/drift/config/package_requirements.py`](../../src/drift/config/package_requirements.py)
 * Dynamic Workspace Hooks: [`src/drift/hooks/workspace_config_hook.py`](../../src/drift/hooks/workspace_config_hook.py)
 * Dynamic Package Hooks: [`src/drift/hooks/package_config_hook.py`](../../src/drift/hooks/package_config_hook.py)
-* Lifecycle Hook Scoping: [`src/drift/hooks/lifecycle_hooks.py`](../../src/drift/hooks/lifecycle_hooks.py)
+* Lifecycle Hook Execution: [`src/drift/hooks/lifecycle_hooks.py`](../../src/drift/hooks/lifecycle_hooks.py)
 * Render DAG Hashing: [`src/drift/render/render_dag.py`](../../src/drift/render/render_dag.py)
 * Core Architectural Reference: [`docs/architecture.md`](../architecture.md)

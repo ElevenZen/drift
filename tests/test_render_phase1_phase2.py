@@ -601,13 +601,12 @@ def configure_package(context):
             rebound_dir_cfg = pkg_cfg.with_context(pkg_cfg.ctx.with_render_dir(override_dir))
             self.assertEqual(rebound_dir_cfg.ctx.render_dir, override_dir)
             self.assertIs(rebound_dir_cfg.ctx, rebound_dir_cfg.hooks.ctx)
-            with rebound_dir_cfg.package_envs():
-                _, _, rendered_files, copied_files = _execute_phase3_payload(
-                    rebound_dir_cfg,
-                    isolated_cache,
-                    RenderOptions(dry_run=False),
-                    HookExecFlags(),
-                )
+            _, _, rendered_files, copied_files = _execute_phase3_payload(
+                rebound_dir_cfg,
+                isolated_cache,
+                RenderOptions(dry_run=False),
+                HookExecFlags(),
+            )
             self.assertIn("config.txt", rendered_files)
             self.assertIn("static.txt", copied_files)
             self.assertEqual((override_dir / "config.txt").read_text(encoding="utf-8"), "val=override_val_phase1_success\n")
@@ -625,13 +624,12 @@ def configure_package(context):
                 self.assertNotEqual(ephemeral_render_dir, pkg_cfg.ctx.render_dir)
                 self.assertIsNot(ephemeral_cache, self.workspace_config.render_cache)
                 ephemeral_cfg = pkg_cfg.with_context(ephemeral_hooks.ctx)
-                with ephemeral_cfg.package_envs():
-                    _execute_phase3_payload(
-                        ephemeral_cfg,
-                        ephemeral_cache,
-                        RenderOptions(dry_run=False),
-                        HookExecFlags(),
-                    )
+                _execute_phase3_payload(
+                    ephemeral_cfg,
+                    ephemeral_cache,
+                    RenderOptions(dry_run=False),
+                    HookExecFlags(),
+                )
                 self.assertTrue((ephemeral_render_dir / "config.txt").is_file())
             self.assertFalse(ephemeral_render_dir.exists())
 
@@ -712,13 +710,12 @@ def configure_package(context):
         # Also verify execute_source_hook_spec forwards exec_flags.no_cache cleanly
         spec = pkg_cfg.hooks.prepare_source
         assert spec is not None
-        with pkg_cfg.package_envs():
-            hook_res = execute_source_hook_spec(
-                pkg_cfg.hooks,
-                spec,
-                render_cache=cache,
-                flags=HookExecFlags(no_cache=True, streaming=False),
-            )
+        hook_res = execute_source_hook_spec(
+            pkg_cfg.hooks,
+            spec,
+            render_cache=cache,
+            flags=HookExecFlags(no_cache=True, streaming=False),
+        )
         self.assertEqual(hook_res.status, "SUCCESS")
 
     def test_render_package_unifies_phase1_phase2_driftignore_and_write_cache_two_pass(self) -> None:
@@ -962,9 +959,9 @@ def configure_package(context):
     def test_expected_executable_src_paths_warm_cache_bypass_and_ambient_env_isolation_and_dynamic_config_two_pass(self) -> None:
         """Verifies expected_executable_src_paths warm-cache bypass, ambient shell noise immunity vs [env.fallback] invalidation, and prepare_source mutating drift_package.local.toml across 2 passes."""
         import sys
+        from unittest.mock import patch
         from drift.core.file_action import FileActionType
         from drift.render.render_hooks import render_hooks
-        from drift.utils.env_utils import env_scope
 
         # 1. expected_executable_src_paths bypasses warm RenderCache when ensure_hooks_executable_in_src=True
         if sys.platform != "win32":
@@ -999,17 +996,17 @@ def configure_package(context):
         (pkg_env / "out.envst.txt").write_text("val=${DECLARED_OUTER}\n", encoding="utf-8")
         (pkg_env / "static.txt").write_text("unchanged\n", encoding="utf-8")
 
-        with env_scope({"SHLVL": "1", "UNDECLARED_NOISE": "aaa"}, overwrite=True):
+        with patch.dict(os.environ, {"SHLVL": "1", "UNDECLARED_NOISE": "aaa"}, clear=False):
             r_cold = render_package(self.workspace_config, pkg_env)
             self.assertEqual(r_cold.status, "SUCCESS")
 
         self.workspace_config.render_cache.clear()
-        with env_scope({"SHLVL": "99", "UNDECLARED_NOISE": "zzz"}, overwrite=True):
+        with patch.dict(os.environ, {"SHLVL": "99", "UNDECLARED_NOISE": "zzz"}, clear=False):
             r_noise = render_package(self.workspace_config, pkg_env)
             self.assertEqual(r_noise.status, "UP_TO_DATE")
 
         self.workspace_config.render_cache.clear()
-        with env_scope({"DECLARED_OUTER": "overridden_by_host"}, overwrite=True):
+        with patch.dict(os.environ, {"DECLARED_OUTER": "overridden_by_host"}, clear=False):
             r_re = render_package(self.workspace_config, pkg_env)
             self.assertEqual(r_re.status, "SUCCESS")
             self.assertEqual(

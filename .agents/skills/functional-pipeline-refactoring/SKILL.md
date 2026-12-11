@@ -263,7 +263,7 @@ Misusing `choose()` vs `branch()` or writing defensive/heuristic path checks cau
 
 1. **Never pass `replace(...)`, constructors, I/O, or sequence/dict indexing to `choose()`**: Python evaluates all arguments to `choose(cond, expensive_expr, fallback)` **before** entering `choose()` — e.g., `choose(cond, all_steps, (steps[-1],))` crashes with `IndexError` when `steps` is empty even if `cond` is `True`! Always use `branch(cond, lambda: ..., lambda: ...)` whenever any branch allocates, touches I/O, indexes a collection, or may raise.
 2. **`branch()` Invokes Its Winning Callable Immediately**:
-   - `env_ctx = branch(exec_flags.load_envs, self.ctx.package_envs, nullcontext)` **calls** `self.ctx.package_envs()` or `nullcontext()` and returns the **context manager instance** — write `with env_ctx:`, **never** `with env_ctx():`!
+   - `cm = branch(use_sandbox, open_sandbox, nullcontext)` **calls** `open_sandbox()` or `nullcontext()` and returns the **context manager instance** — write `with cm:`, **never** `with cm():`!
    - Conversely, `choose(cond, fn_a, fn_b)` returns `fn_a` or `fn_b` **uncalled**, which is ideal when selecting a handler function `trigger_fn = choose(is_source, _run_source, _run_installed)` to invoke later.
 3. **Pyright Narrowing Across `lambda:` Captures**: Static type checkers do not narrow `Optional[T]` variables captured inside `lambda:` closures if the outer variable could theoretically be rebound. Bind a non-optional local (`resolved_base: Path = base_dir`) after an early `if base_dir is None: return ...` guard before referencing it inside `branch(..., lambda: resolved_base / p, ...)`.
 4. **Pathlib Identity Algebra & Canonical `Path` Set Intersections**:

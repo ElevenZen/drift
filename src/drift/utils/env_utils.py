@@ -1,47 +1,34 @@
-"""Environment variable utilities, secret vault loading, and scoped context managers.
+"""Environment variable utilities, secret vault loading, and 6-tier pure in-memory resolution.
 
 ===============================================================================
 Architecture & Call Chain Overview
 ===============================================================================
 
 Pipeline Architecture:
-    1. Parsing & 6-Tier Resolution:
+    Parsing & 6-Tier In-Memory Resolution:
          parse_env_dict / read_plain_secrets_file / parse_env_file -> EnvConfig
            -> resolve_env_configs(current_layer, lower_layer, package_facts)
                 - Seeds in-memory base from os.environ + system/package facts
                 - Per tier (secrets -> fallback -> default -> override):
-                    * update_env_dict(scratch_base, ...) [Layer 1]
+                    * update_env_dict(scratch_base, ...) [Layer 1] (forbids os.environ)
                     * resolve_env_references(raw_env, base_env, error_cls) [Layer 1]
                         -> topological_sort_env(raw_env, error_cls)
                              -> extract_var_refs() + topological_sort()
                         -> python_envsubst(template_content, error_cls, env)
                 - Returns EnvResolve.create(current, effective, all_facts)
                     -> lazy cached EnvResolve.impact -> build_env_impact() -> EnvImpact
+                       (full_env() / restricted_env() / secret_keys -- zero os.environ mutation)
            -> interpolate_config_dict(data, env, exclude_keys, error_cls)
                 -> recursive python_envsubst() over dicts, lists, tuples, and strings
 
-    2. Scoped Environment Activation:
-         EnvImpact.scope(target_env=os.environ)
-           -> two-phase update_env_dict(target_env, ...) [Layer 1]
-              (defaults overwrite=False, overrides overwrite=True)
-           -> yield
-           -> restore_env_dict(target_env, ...) [Layer 1] (reverse order)
-
-         env_scope(envs, overwrite, env_keep, mask_values)
-           -> load_env_settings -> update_env_dict(os.environ, ...) [Layer 1]
-           -> yield
-           -> unload_env_settings -> restore_env_dict(os.environ, ...) [Layer 1]
-
 Layers (ordered bottom-up by dependency):
     Layer 1: Mapping Manipulation, Parsing, Reference DAG & Substitution Primitives
-        - Types & Constants:
-            * EnvInput, EnvSnapshot, ENV_SUBTABLE_NAMES, ENV_VAR_PATTERN
-        - Mapping Manipulation (mutates caller-supplied target mapping in-place;
-          used on both scratch dicts and os.environ):
-            * update_env_dict(target, source, overwrite, env_keep, mask_values) -> (target, EnvSnapshot)
-            * restore_env_dict(target, original_envs, mask_values) -> None
+        - Constants:
+            * ENV_SUBTABLE_NAMES, ENV_VAR_PATTERN
+        - In-Memory Mapping Manipulation (explicitly forbids mutating os.environ):
+            * update_env_dict(target, source, overwrite, env_keep) -> target
             * merge_kvpairs(mappings) -> Dict[str, str]
-            * get_env_path_value(env_map) -> str (case-insensitive PATH on Windows)
+            * get_env_path_value(env_map, *, case_insensitive=None) -> str
         - Parsing & Plaintext Secret Readers:
             * _extract_env_subtable(table_name, table_data, context_desc) -> (Dict[str, str], Tuple[str, ...])
             * parse_env_text(content, strict, source_desc) -> Dict[str, str]
@@ -54,25 +41,17 @@ Layers (ordered bottom-up by dependency):
             * python_envsubst(template_content, error_cls, env) -> str
             * resolve_env_references(raw_env, base_env, error_cls) -> Dict[str, str]
 
-    Layer 2: Environment Models & os.environ Mutation Wrappers
-        - Data Structures & Builders:
-            * EnvConfig(override, secrets, default, fallback) -- to_env_dict()
-            * EnvImpact(overrides, defaults, secret_keys) -- declared_keys, full_env(),
-              restricted_env(), and two-phase scope(target_env=os.environ)
-            * build_env_impact(effective, all_facts) -> EnvImpact
-            * EnvResolve(current, effective, all_facts) -- create(), cached impact,
-              build_impact(), secret_keys
-            * parse_env_dict(env_data, context_desc) -> EnvConfig
-        - os.environ Mutation Wrappers:
-            * load_env_settings(envs, overwrite, env_keep, mask_values) -> EnvSnapshot
-              (calls update_env_dict(os.environ, ...) [Layer 1])
-            * unload_env_settings(original_envs, mask_values) -> None
-              (calls restore_env_dict(os.environ, ...) [Layer 1])
+    Layer 2: Environment Data Models & Builders
+        - EnvConfig(override, secrets, default, fallback) -- to_env_dict()
+        - EnvImpact(overrides, defaults, secret_keys) -- declared_keys, full_env(), restricted_env()
+        - build_env_impact(effective, all_facts) -> EnvImpact
+        - EnvResolve(current, effective, all_facts) -- create(), cached impact,
+          build_impact(), secret_keys
+        - parse_env_dict(env_data, context_desc) -> EnvConfig
 
-    Layer 3: Resolution, Interpolation & Scoped Activation Pipelines
+    Layer 3: Resolution & Config Interpolation Pipelines
         - resolve_env_configs(current_layer, lower_layer, package_facts) -> EnvResolve
         - interpolate_config_dict(data, env, exclude_keys, error_cls) -> Any
-        - env_scope(envs, overwrite, env_keep, mask_values) -> Iterator[None]
 ===============================================================================
 """
 
@@ -80,7 +59,6 @@ import os
 import re
 import sys
 import logging
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import chain, starmap
@@ -88,7 +66,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import (
     Dict,
-    Iterator,
     List,
     Mapping,
     MutableMapping,
@@ -109,9 +86,6 @@ from .func_utils import branch, choose, star_filter
 from .host_facts import get_cached_system_facts
 
 logger = logging.getLogger(__name__)
-
-EnvInput = Union[Mapping[str, str], Iterable[Tuple[str, str]]]
-EnvSnapshot = Dict[str, Optional[str]]
 
 
 @dataclass(frozen=True)
@@ -135,7 +109,7 @@ class EnvConfig(AlwaysTruthy):
 
 @dataclass(frozen=True)
 class EnvImpact(AlwaysTruthy):
-    """Encapsulates the two-phase mutation contract of configuration on the host environment."""
+    """Encapsulates the compiled two-phase environment overlay (`defaults` < `base_env` < `overrides`) and secret mask keys."""
     overrides: Dict[str, str] = field(default_factory=dict)
     defaults: Dict[str, str] = field(default_factory=dict)
     secret_keys: FrozenSet[str] = field(default_factory=frozenset)
@@ -160,35 +134,6 @@ class EnvImpact(AlwaysTruthy):
         """
         full = self.full_env(base_env)
         return {k: full[k] for k in self.declared_keys}
-
-    @contextmanager
-    def scope(
-        self,
-        target_env: MutableMapping[str, str] = os.environ,
-    ) -> Iterator[None]:
-        """Two-phase context manager scoping environment settings into target_env (defaults to os.environ).
-
-        Phase 1: Defaults (Tier 4/5/6) applied conditionally (overwrite=False).
-        Phase 2: Overrides (Tier 1/2) applied unconditionally (overwrite=True).
-        Restores previous state and unloads additions on exit.
-        """
-        _, saved_defaults = update_env_dict(
-            target_env,
-            self.defaults,
-            overwrite=False,
-            mask_values=self.secret_keys,
-        )
-        _, saved_overrides = update_env_dict(
-            target_env,
-            self.overrides,
-            overwrite=True,
-            mask_values=self.secret_keys,
-        )
-        try:
-            yield
-        finally:
-            restore_env_dict(target_env, saved_overrides, mask_values=self.secret_keys)
-            restore_env_dict(target_env, saved_defaults, mask_values=self.secret_keys)
 
 
 def build_env_impact(
@@ -387,7 +332,7 @@ def resolve_env_configs(
 
     # 1. Tier 4 (Secrets): Target secrets > Lower secrets
     secrets_base = dict(base_env)
-    update_env_dict(secrets_base, lower.secrets, overwrite=True, env_keep=protected_facts, mask_values=True)
+    update_env_dict(secrets_base, lower.secrets, overwrite=True, env_keep=protected_facts)
     resolved_secrets = resolve_env_references(current_layer.secrets, base_env=secrets_base, error_cls=ConfigError) if current_layer.secrets else {}
     effective_secrets = {**lower.secrets, **resolved_secrets}
 
@@ -495,147 +440,65 @@ def update_env_dict(
     source: Optional[Union[Mapping[str, Any], Iterable[Tuple[str, Any]]]],
     overwrite: bool = True,
     env_keep: Optional[Iterable[str]] = None,
-    mask_values: Union[bool, Iterable[str]] = False,
-) -> Tuple[MutableMapping[str, str], EnvSnapshot]:
-    """Updates target environment mapping with key-value pairs from source.
+) -> MutableMapping[str, str]:
+    """Updates an in-memory environment mapping with stringified key-value pairs from `source`.
+
+    Explicitly forbids mutating process-global `os.environ` (raises ValueError).
 
     Args:
-        target: The mutable target mapping (e.g. dict or os.environ) to update in-place.
-        source: A mapping or iterable of (key, value) pairs to apply.
-        overwrite: If True, overwrites existing keys in target unless protected by env_keep.
-                   If False, only sets keys that are currently unset in target.
-        env_keep: Optional set/iterable of variable names protected from being overwritten.
-        mask_values: If True, masks all variable values in debug logs. If an iterable of keys,
-                     masks only those specific keys (e.g. key=****).
+        target: The mutable in-memory mapping (must not be `os.environ`) to update in-place.
+        source: A mapping or iterable of `(key, value)` pairs to apply.
+        overwrite: If True, overwrites existing keys in `target` unless protected by `env_keep`.
+                   If False, only sets keys that are currently unset in `target`.
+        env_keep: Optional set/iterable of variable names protected from being overwritten
+                  when already present in `target`.
 
     Returns:
-        A tuple of (target, saved_envs) where saved_envs maps modified keys to their previous
-        value in target (None if previously unset).
+        The updated `target` mapping.
+
+    Raises:
+        ValueError: If `target` is `os.environ`.
     """
+    if target is os.environ:
+        raise ValueError(
+            "update_env_dict() must not mutate process-global os.environ; "
+            "pass an explicit dictionary instead."
+        )
     if not source:
-        return target, {}
-
-    items = source.items() if isinstance(source, Mapping) else source
-    if env_keep is None:
-        keep_set: Set[str] = set()
-    elif isinstance(env_keep, set):
-        keep_set = env_keep
-    else:
-        keep_set = set(env_keep)
-
-    mask_all = mask_values is True
-    mask_set = set(mask_values) if (mask_values and not isinstance(mask_values, bool)) else set()
-
-    saved: EnvSnapshot = {}
-    is_os_environ = target is os.environ
+        return target
 
     from .path_utils import as_posix
-    for k, v in items:
-        k_str = str(k)
-        v_str = as_posix(v)
-        if k_str in keep_set and k_str in target:
-            if is_os_environ:
-                logger.debug(f"Environment variable skipped (in env_keep): {k_str}")
-            continue
-        if not overwrite and k_str in target:
-            if is_os_environ:
-                logger.debug(f"Environment variable skipped (already set and overwrite=False): {k_str}")
-            continue
 
-        existing_val = target.get(k_str)
-        is_new = k_str not in target
-        is_overwritten = not is_new and existing_val != v_str
-
-        if k_str not in saved:
-            saved[k_str] = existing_val
-        target[k_str] = v_str
-
-        if (is_new or is_overwritten) and is_os_environ:
-            display_val = "****" if (mask_all or k_str in mask_set) else v_str
-            logger.debug(f"Environment variable loaded: {k_str}={display_val}")
-
-    return target, saved
-
-
-def restore_env_dict(
-    target: MutableMapping[str, str],
-    original_envs: Mapping[str, Optional[str]] = {},
-    mask_values: Union[bool, Iterable[str]] = False,
-) -> None:
-    """Restores original values in target mapping from a snapshot dictionary.
-
-    Args:
-        target: The mutable target mapping (e.g. dict or os.environ) to restore in-place.
-        original_envs: A snapshot dictionary mapping keys to their original values (None if unset).
-        mask_values: If True, masks all restored values in debug logs. If an iterable of keys,
-                     masks only those specific keys (e.g. restored key=****).
-    """
-    if not original_envs:
-        return
-
-    mask_all = mask_values is True
-    mask_set = set(mask_values) if (mask_values and not isinstance(mask_values, bool)) else set()
-
-    is_os_environ = target is os.environ
-    for k, original_val in original_envs.items():
-        if original_val is None:
-            if k in target:
-                target.pop(k, None)
-                if is_os_environ:
-                    logger.debug(f"Environment variable unloaded: popped {k}")
-        else:
-            current_val = target.get(k)
-            target[k] = original_val
-            if current_val != original_val:
-                display_val = "****" if (mask_all or k in mask_set) else original_val
-                if is_os_environ:
-                    logger.debug(f"Environment variable unloaded: restored {k}={display_val}")
-
-
-def load_env_settings(
-    envs: Optional[EnvInput],
-    overwrite: bool = True,
-    env_keep: Optional[Iterable[str]] = None,
-    mask_values: Union[bool, Iterable[str]] = False,
-) -> EnvSnapshot:
-    """Loads environment settings into os.environ.
-
-    Args:
-        envs: A mapping or iterable of (key, value) pairs.
-        overwrite: If True, overwrite existing keys in os.environ (unless in env_keep).
-                    If False, do not overwrite any keys already in os.environ.
-        env_keep: Optional set or iterable of keys that must NOT be overwritten.
-        mask_values: If True or iterable of keys, masks variable values in debug logs (e.g. key=****).
-
-    Returns:
-        Dict[str, Optional[str]]: A dictionary of modified keys mapped to their original values
-                                  (None if the key was previously unset in os.environ).
-    """
-    _, saved = update_env_dict(os.environ, envs, overwrite=overwrite, env_keep=env_keep, mask_values=mask_values)
-    return saved
-
-
-def unload_env_settings(
-    original_envs: Mapping[str, Optional[str]] = {},
-    mask_values: Union[bool, Iterable[str]] = False,
-) -> None:
-    """Restores the original environment values using the snapshot returned by load_env_settings."""
-    restore_env_dict(os.environ, original_envs, mask_values=mask_values)
-
-
-@contextmanager
-def env_scope(
-    envs: Optional[EnvInput],
-    overwrite: bool = True,
-    env_keep: Optional[Iterable[str]] = None,
-    mask_values: Union[bool, Iterable[str]] = False,
-) -> Iterator[None]:
-    """Context manager for loading and unloading environment settings."""
-    saved_envs = load_env_settings(envs, overwrite=overwrite, env_keep=env_keep, mask_values=mask_values)
-    try:
-        yield
-    finally:
-        unload_env_settings(saved_envs, mask_values=mask_values)
+    raw_items: Iterable[Tuple[Any, Any]] = branch(
+        isinstance(source, Mapping),
+        lambda: source.items(),  # type: ignore[union-attr]
+        lambda: source,
+    )
+    keep_set: FrozenSet[str] = branch(
+        env_keep is None,
+        frozenset,
+        lambda: frozenset(env_keep),  # type: ignore[arg-type]
+    )
+    # Normalize path values to POSIX-style strings for cross-platform consistency.
+    normalized: Tuple[Tuple[str, str], ...] = tuple(
+        starmap(lambda k, v: (str(k), as_posix(v)), raw_items)
+    )
+    eligible: Tuple[Tuple[str, str], ...] = tuple(
+        star_filter(
+            lambda k, _v: k not in target or (overwrite and k not in keep_set),
+            normalized,
+        )
+    )
+    # Resolve duplicate keys in sequence/iterable `source` inputs:
+    # - overwrite=True:  last-wins  -> `dict(eligible)`
+    # - overwrite=False: first-wins -> `dict(reversed(eligible))` so earlier entries take precedence
+    applicable: Dict[str, str] = branch(
+        overwrite,
+        lambda: dict(eligible),
+        lambda: dict(reversed(eligible)),
+    )
+    target.update(applicable)
+    return target
 
 
 def python_envsubst(

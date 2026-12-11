@@ -69,7 +69,7 @@ All hook domain objects are **pure canonical `@dataclass(frozen=True)` models** 
 
 * [`PackageContext`](../../src/drift/config/package_context.py) (shared leaf context; **no** reference to `PackageConfig`)
   * Holds required absolute workspace paths (`source_dir`, `render_dir`, `install_dir`, `drift_root`), host `target_dir`, `render_engines: RenderEngineRegistry`, `env_resolve: EnvResolve`, `source_payload_subdir: Path`, and `enable_render: bool`.
-  * Exposes `.tier_dir(tier)`, `.hooks_dir(tier)` (`source_dir / "drift_hooks"` for `SOURCE`; `tier_dir / ".drift" / "hooks"` for `RENDER`/`INSTALL`), `.override_env_keys`, and `.package_envs()`.
+  * Exposes `.tier_dir(tier)`, `.hooks_dir(tier)` (`source_dir / "drift_hooks"` for `SOURCE`; `tier_dir / ".drift" / "hooks"` for `RENDER`/`INSTALL`), `.override_env_keys`, and `.source_payload_dir`.
 * [`PackageHooks`](../../src/drift/config/package_hooks.py) (frozen registry container)
   * Holds required `ctx: PackageContext`, `specs: MappingProxyType[str, HookSpec]`, and `tier: PackageTier = PackageTier.SOURCE`.
   * `PackageHooks.validate()` guarantees every key matches `spec.hook_name`, `spec.ctx == self.ctx`, `spec.tier == self.tier`, and every `cmd.tier == self.tier`.
@@ -305,7 +305,7 @@ flowchart TD
 When executing a hook in `PackageTier.SOURCE` (`probe`, `prepare_source`, `drift hook --from source`, `drift health --from source`):
 
 1. **Preserve Custom `cwd` Overrides**: `_rebind_spec_to_source_context` rebinds `spec` to `(hooks.ctx, PackageTier.SOURCE)`, keeping any caller-supplied `cwd` override via `_rebind_command_preserving_cwd` (`has_custom_cwd = cmd.cwd != cmd.default_cwd(cmd.tier)`).
-2. **Zero `os.environ` Mutation**: Dry-run preflight builds `(base_env, _)` via `_build_base_hook_env` for explicit `PATH` resolution, and live execution delegates directly to `execute_hook_spec(compiled_spec, flags=exec_flags)` (no nested `package_envs()` / `load_envs=False` handoff needed).
+2. **Zero `os.environ` Mutation**: Dry-run preflight builds `(base_env, _)` via `_build_base_hook_env` for explicit `PATH` resolution, and live execution delegates directly to `execute_hook_spec(compiled_spec, flags=exec_flags)`.
 3. **Dry-Run Sandbox Isolation (`PackageHooks.render_sandbox`)**:
    * When `dry_run=True` for a dry-run-enabled hook (`probe`, `prepare_source`), `hooks.render_sandbox(enabled=True)` creates an ephemeral `TemporaryDirectory`, rebinds `ctx.render_dir` into it, and pairs it with a fresh `RenderCache` so zero files are written to real `render/<pkg>/`.
    * When `dry_run=False`, yields `(self, render_cache or RenderCache())` directly.
@@ -352,7 +352,7 @@ Inside `execute_hook_spec`, two pure in-memory dictionary layers are merged and 
        * Fallback $\to$ `[win_hook]`
   3. Appends `cmd.args` to produce `(target_path, [*base_cmd, *cmd.args])`.
 * **`SYSTEM_BINARY`**:
-  * Resolves via `shutil.which(cmd.binary_name)` under the active environment; raises logged `HookBinaryMissingError` if absent.
+  * Resolves via `shutil.which(cmd.binary_name, path=get_env_path_value(env))` against the explicit subprocess environment; raises logged `HookBinaryMissingError` if absent.
   * On Windows, passes `resolved_bin` through `build_hook_execution_command_win32` so `.cmd` / `.bat` / `.ps1` shims on `PATH` execute cleanly; on POSIX, uses `[as_posix(resolved_bin)]`.
 * **Dry-Run Template Exception (`_preflight_check_command`)**:
   * For `INTERNAL_SCRIPT` in `PackageTier.SOURCE`, if `cmd.resolve_source_match()` finds a templated source file (`src_match.engine is not None`), pre-flight verifies the template exists via `assert_valid_hook_file` rather than inspecting executable bits/extensions on the uncompiled template filename.
@@ -383,7 +383,7 @@ Inside `execute_hook_spec`, two pure in-memory dictionary layers are merged and 
 | **Layer 1** | [`src/drift/core/constants.py`](../../src/drift/core/constants.py) | `PackageTier`, `LIFECYCLE_HOOK_NAMES`, `LIFECYCLE_HOOK_DEFAULT_TIERS`, `INSTALLATION_HOOK_NAMES`, `UNINSTALL_HOOK_NAMES`, `DRY_RUN_ENABLED_HOOKS`, `DEFAULT_HOOK_COMMON_ENVS`, `DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS`, `ExitCode` |
 | **Layer 1** | [`src/drift/core/exceptions.py`](../../src/drift/core/exceptions.py) | `HookMissingError`, `HookBinaryMissingError`, `HookExecutionError(is_fatal, exit_code)` |
 | **Layer 1** | [`src/drift/models/workspace_models.py`](../../src/drift/models/workspace_models.py) | `CommandStepResult`, `HookResult`, `PackageHealthStatus`, `PackageHealthResult`, `HealthResult` |
-| **Layer 2** | [`src/drift/config/package_context.py`](../../src/drift/config/package_context.py) | Acyclic `PackageContext` (`tier_dir`, `hooks_dir`, `override_env_keys`, `package_envs`) |
+| **Layer 2** | [`src/drift/config/package_context.py`](../../src/drift/config/package_context.py) | Acyclic `PackageContext` (`tier_dir`, `hooks_dir`, `override_env_keys`, `source_payload_dir`) |
 | **Layer 2** | [`src/drift/config/hook_models.py`](../../src/drift/config/hook_models.py) | Tokenization helpers (`_split_hook_command_tokens`), `HookCommandKind`, `HookCommand`, `HookSpec` |
 | **Layer 2** | [`src/drift/config/hook_table_parser.py`](../../src/drift/config/hook_table_parser.py) | Cross-OS `[hooks]` / `[hooks.windows]` / `[hooks.custom]` parser, `_PartialHookEntry`, `_ParsedHookTable`, `compile_hook_specs_from_dict` |
 | **Layer 2** | [`src/drift/config/package_hooks.py`](../../src/drift/config/package_hooks.py) | `PackageHooks` registry, `render_sandbox`, `check_missing_hooks`, `trigger` & `trigger_*` facade |

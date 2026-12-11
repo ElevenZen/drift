@@ -761,8 +761,7 @@ class TestInstallRepo(unittest.TestCase):
 
         # 1. Multi-step success with user override_env_keys winning over DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS
         non_streaming = HookExecFlags(streaming=False)
-        with config.package_envs():
-            res = config.hooks.trigger("post_install", flags=non_streaming)
+        res = config.hooks.trigger("post_install", flags=non_streaming)
         self.assertEqual(res.status, "SUCCESS")
         self.assertEqual(res.tier, PackageTier.INSTALL)
         self.assertEqual(res.pkg_tier_dir, pkg_install_dir)

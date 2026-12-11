@@ -472,11 +472,10 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
 
         output_log = self.drift_root / "hook_output.log"
         with patch.dict(os.environ, {"drift_hook_out": output_log.as_posix()}):
-            with pkg_config.package_envs():
-                res = pkg_config.hooks.trigger_prepare_source(
-                    render_cache=workspace_config.render_cache,
-                    flags=HookExecFlags(load_envs=True),
-                )
+            res = pkg_config.hooks.trigger_prepare_source(
+                render_cache=workspace_config.render_cache,
+                flags=HookExecFlags(load_envs=True),
+            )
             self.assertEqual(res.status, "SUCCESS")
 
         self.assertTrue(output_log.is_file())

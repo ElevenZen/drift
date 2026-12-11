@@ -443,11 +443,12 @@ name = "pkg_alias"
         )
         pkg_cfg = PackageConfig.from_source_dir(pkg_src, self.workspace_config)
 
-        with pkg_cfg.package_envs():
-            self.assertIn("drift_package_src_dir", os.environ)
-            self.assertIn("drift_package_source_dir", os.environ)
-            self.assertEqual(os.environ["drift_package_src_dir"], os.environ["drift_package_source_dir"])
-            self.assertEqual(os.environ["drift_package_src_dir"], pkg_src.as_posix())
+        full_env = pkg_cfg.env_resolve.impact.full_env()
+        self.assertIn("drift_package_src_dir", full_env)
+        self.assertIn("drift_package_source_dir", full_env)
+        self.assertEqual(full_env["drift_package_src_dir"], full_env["drift_package_source_dir"])
+        self.assertEqual(full_env["drift_package_src_dir"], pkg_src.as_posix())
+        self.assertNotIn("drift_package_src_dir", os.environ)
 
         # Test PackageHookContext facts
         from drift.hooks.package_config_hook import PackageHookContext

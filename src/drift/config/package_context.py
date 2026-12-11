@@ -18,7 +18,7 @@ Layers (ordered bottom-up by dependency):
     Layer 2: Package Shared Context Specification
         PackageContext
             - Resolved paths, render_engines, env_resolve, source_payload_subdir, enable_render
-            - validate(), create(), source_payload_dir, override_env_keys, package_envs()
+            - validate(), create(), source_payload_dir, override_env_keys
             - tier_dir(tier), hooks_dir(tier), with_render_dir(), with_install_dir()
 ===============================================================================
 """
@@ -26,7 +26,6 @@ Layers (ordered bottom-up by dependency):
 from __future__ import annotations
 
 import dataclasses
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import chain
 from pathlib import Path
@@ -147,12 +146,6 @@ class PackageContext:
     def source_payload_dir(self) -> Path:
         """Returns the package's resolved source payload directory (source_dir / source_payload_subdir)."""
         return self.source_dir / self.source_payload_subdir
-
-    @contextmanager
-    def package_envs(self) -> Iterator[None]:
-        """Context manager to activate package-specific environment variables and secrets in os.environ."""
-        with self.env_resolve.impact.scope():
-            yield
 
     def with_render_dir(self, render_dir: Path) -> "PackageContext":
         """Returns a cloned PackageContext with render_dir rebound to render_dir (or self when unchanged)."""

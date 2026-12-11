@@ -25,7 +25,7 @@ Pipeline Architecture:
        │    `from_render_dir()`, `from_install_dir()`.
        ├─ Immutable rebinding: `with_context()`.
        └─ Runtime queries: `get_install_method()` (Windows symlink privilege check),
-            `get_drift_package_facts()`, `evaluate_requirements()`, `package_envs()`.
+            `get_drift_package_facts()`, `evaluate_requirements()`.
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -50,7 +50,7 @@ Layers (ordered bottom-up by dependency):
             - with_context()
             - get_install_method(), get_target_directory(), get_source_directory_to_render(),
               get_render_engines(), is_package_config_file(), get_drift_package_facts(),
-              evaluate_requirements(), package_envs()
+              evaluate_requirements()
 ===============================================================================
 """
 
@@ -58,7 +58,6 @@ from __future__ import annotations
 
 import logging
 import sys
-from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import starmap
 from pathlib import Path, PureWindowsPath
@@ -1000,12 +999,6 @@ class PackageConfig(AlwaysTruthy):
     def get_render_engines(self) -> RenderEngineRegistry:
         """Returns effective render engines from PackageContext."""
         return self.ctx.render_engines
-
-    @contextmanager
-    def package_envs(self) -> Iterator[None]:
-        """Context manager to activate package-specific environment variables and secrets in os.environ."""
-        with self.ctx.package_envs():
-            yield
 
     @classmethod
     def from_dict(

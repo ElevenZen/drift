@@ -28,7 +28,6 @@ from drift.config.package_config import PackageConfig
 from drift.config.render_engine_config import RenderEngineConfig, RenderEngineRegistry
 from drift.render.render_core import render_template, render_template_to_file, RenderError
 from drift.utils.toml_utils import parse_toml
-from drift.utils.env_utils import env_scope
 from drift.utils.host_facts import get_cached_system_facts
 
 
@@ -86,14 +85,14 @@ class TestRenderEngine(unittest.TestCase):
             render_command=("bash", "-c", "source %i && envsubst < %s")
         )
 
-        # Call render_template within effective env scope
-        with env_scope(workspace_config.env_resolve.impact.restricted_env()):
-            output = render_template(
-                engine_config=engine_config,
-                drift_root=self.drift_root,
-                template_file_path=template_path,
-                input_file_path=dummy_input
-            )
+        # Call render_template with explicit resolved env dict (zero os.environ mutation)
+        output = render_template(
+            engine_config=engine_config,
+            drift_root=self.drift_root,
+            template_file_path=template_path,
+            input_file_path=dummy_input,
+            env=workspace_config.env_resolve.impact.full_env(),
+        )
 
         # Verify that envsubst successfully substituted the variable defined under [env.default] in drift_workspace.toml
         self.assertEqual(output.strip(), "Greeting: hello_from_drift_toml")
@@ -1028,8 +1027,8 @@ class TestRenderPackage(unittest.TestCase):
         # Verify SKIP warning message was logged
         self.assertTrue(any("Skipping hidden file" in log_msg for log_msg in log_capture.output))
 
-    def test_secrets_env_load_and_unload_helpers(self) -> None:
-        from drift.utils.env_utils import parse_env_file, load_env_settings, unload_env_settings
+    def test_secrets_env_parse_and_update_env_dict(self) -> None:
+        from drift.utils.env_utils import parse_env_file, update_env_dict
 
         # Setup temporary secrets.env file
         config_dir = self.drift_root / CONFIG_DIR_NAME
@@ -1043,33 +1042,23 @@ class TestRenderPackage(unittest.TestCase):
             encoding="utf-8"
         )
 
-        # Set a pre-existing value in environment to check restoration
-        os.environ["PRE_EXISTING_SECRET"] = "old_value"
-
         # 1. Parse secrets file
         secrets = parse_env_file(secrets_file)
         self.assertEqual(len(secrets), 2)
         self.assertEqual(secrets["MY_SECRET_VAR"], "secret_value")
         self.assertEqual(secrets["PRE_EXISTING_SECRET"], "new_secret_value")
 
-        # 2. Load env settings
-        saved_envs = load_env_settings(secrets)
-        self.assertIsNotNone(saved_envs)
-        self.assertEqual(len(saved_envs), 2)
-
-        # Verify values loaded into os.environ
-        self.assertEqual(os.environ["MY_SECRET_VAR"], "secret_value")
-        self.assertEqual(os.environ["PRE_EXISTING_SECRET"], "new_secret_value")
-
-        # 3. Unload env settings
-        unload_env_settings(saved_envs)
-
-        # Verify environment is restored
+        # 2. Apply parsed secrets strictly onto an in-memory dict (never os.environ)
+        mem_env = {"PRE_EXISTING_SECRET": "old_value"}
+        updated = update_env_dict(mem_env, secrets)
+        self.assertIs(updated, mem_env)
+        self.assertEqual(mem_env["MY_SECRET_VAR"], "secret_value")
+        self.assertEqual(mem_env["PRE_EXISTING_SECRET"], "new_secret_value")
         self.assertNotIn("MY_SECRET_VAR", os.environ)
-        self.assertEqual(os.environ["PRE_EXISTING_SECRET"], "old_value")
 
-        # Cleanup pre-existing env
-        os.environ.pop("PRE_EXISTING_SECRET", None)
+        # 3. Attempting to pass os.environ to update_env_dict is strictly rejected
+        with self.assertRaises(ValueError):
+            update_env_dict(os.environ, secrets)
 
     def test_run_primitive_2_renders_package_with_secrets(self) -> None:
         from drift.primitives.render_repo import run_primitive_2_render_packages

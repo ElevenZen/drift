@@ -2496,8 +2496,8 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         # Non-matching remains unchanged
         self.assertEqual(engine.strip_suffix("normal_file.conf"), "normal_file.conf")
 
-    def test_package_config_package_envs(self) -> None:
-        """Verifies PackageConfig.package_envs context manager using env_scope."""
+    def test_package_config_env_impact_full_env(self) -> None:
+        """Verifies PackageConfig.env_resolve.impact.full_env computes package facts without mutating os.environ."""
         from drift.config.package_config import PackageConfig
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
 
@@ -2518,15 +2518,16 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             workspace_config=config,
         )
 
-        # Context manager usage with 'with'
-        with pkg.package_envs():
-            self.assertEqual(os.environ.get("drift_package_name"), "my_pkg")
-            self.assertEqual(os.environ.get("drift_package_target_dir"), custom_target.as_posix())
-            self.assertEqual(os.environ.get("drift_package_source_dir"), (config.source_path / "my_pkg").as_posix())
-            self.assertEqual(os.environ.get("drift_package_render_dir"), (config.render_path / "my_pkg").as_posix())
-            self.assertEqual(os.environ.get("drift_package_install_dir"), (config.install_path / "my_pkg").as_posix())
-            self.assertEqual(os.environ.get("drift_package_install_method"), "copy")
+        full_env = pkg.env_resolve.impact.full_env()
+        self.assertEqual(full_env.get("drift_package_name"), "my_pkg")
+        self.assertEqual(full_env.get("drift_package_target_dir"), custom_target.as_posix())
+        self.assertEqual(full_env.get("drift_package_source_dir"), (config.source_path / "my_pkg").as_posix())
+        self.assertEqual(full_env.get("drift_package_render_dir"), (config.render_path / "my_pkg").as_posix())
+        self.assertEqual(full_env.get("drift_package_install_dir"), (config.install_path / "my_pkg").as_posix())
+        self.assertEqual(full_env.get("drift_package_install_method"), "copy")
 
+        self.assertFalse(hasattr(pkg, "package_envs"))
+        self.assertFalse(hasattr(pkg.ctx, "package_envs"))
         self.assertNotIn("drift_package_name", os.environ)
         self.assertNotIn("drift_package_target_dir", os.environ)
         self.assertNotIn("drift_package_source_dir", os.environ)
@@ -2536,7 +2537,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
 
     def test_package_envs_resolution_with_custom_workspace_target_and_install_method(self) -> None:
         """Verifies environment variable resolution when workspace target != '~' and package has/has not explicit target."""
-        from drift.config.package_config import PackageConfig, PackageSectionConfig
+        from drift.config.package_config import PackageConfig
         from drift.config.workspace_config import WorkspaceConfig, WorkspaceSectionConfig
 
         # Workspace with non-default target directory != '~' and non-default install method
@@ -2555,17 +2556,14 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             package_name="pkg_inherited",
             workspace_config=workspace_config,
         )
-        with pkg_inherited.package_envs():
-            self.assertEqual(os.environ.get("drift_package_name"), "pkg_inherited")
-            self.assertEqual(os.environ.get("drift_package_target_dir"), custom_global_target.expanduser().as_posix())
-            self.assertEqual(os.environ.get("drift_package_source_dir"), (workspace_config.source_path / "pkg_inherited").as_posix())
-            self.assertEqual(os.environ.get("drift_package_render_dir"), (workspace_config.render_path / "pkg_inherited").as_posix())
-            self.assertEqual(os.environ.get("drift_package_install_dir"), (workspace_config.install_path / "pkg_inherited").as_posix())
-            self.assertEqual(os.environ.get("drift_package_install_method"), "copy")
-
+        env_inherited = pkg_inherited.env_resolve.impact.full_env()
+        self.assertEqual(env_inherited.get("drift_package_name"), "pkg_inherited")
+        self.assertEqual(env_inherited.get("drift_package_target_dir"), custom_global_target.expanduser().as_posix())
+        self.assertEqual(env_inherited.get("drift_package_source_dir"), (workspace_config.source_path / "pkg_inherited").as_posix())
+        self.assertEqual(env_inherited.get("drift_package_render_dir"), (workspace_config.render_path / "pkg_inherited").as_posix())
+        self.assertEqual(env_inherited.get("drift_package_install_dir"), (workspace_config.install_path / "pkg_inherited").as_posix())
+        self.assertEqual(env_inherited.get("drift_package_install_method"), "copy")
         self.assertNotIn("drift_package_name", os.environ)
-        self.assertNotIn("drift_package_target_dir", os.environ)
-        self.assertNotIn("drift_package_install_method", os.environ)
 
         # 2. Package WITH explicit target_directory and explicit install_method
         custom_pkg_target = Path("/etc/custom_pkg_target").resolve()
@@ -2580,17 +2578,14 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             package_name="pkg_overridden",
             workspace_config=workspace_config,
         )
-        with pkg_overridden.package_envs():
-            self.assertEqual(os.environ.get("drift_package_name"), "pkg_overridden")
-            self.assertEqual(os.environ.get("drift_package_target_dir"), custom_pkg_target.as_posix())
-            self.assertEqual(os.environ.get("drift_package_source_dir"), (workspace_config.source_path / "pkg_overridden").as_posix())
-            self.assertEqual(os.environ.get("drift_package_render_dir"), (workspace_config.render_path / "pkg_overridden").as_posix())
-            self.assertEqual(os.environ.get("drift_package_install_dir"), (workspace_config.install_path / "pkg_overridden").as_posix())
-            self.assertEqual(os.environ.get("drift_package_install_method"), "copy" if sys.platform == "win32" else "symlink")
-
+        env_overridden = pkg_overridden.env_resolve.impact.full_env()
+        self.assertEqual(env_overridden.get("drift_package_name"), "pkg_overridden")
+        self.assertEqual(env_overridden.get("drift_package_target_dir"), custom_pkg_target.as_posix())
+        self.assertEqual(env_overridden.get("drift_package_source_dir"), (workspace_config.source_path / "pkg_overridden").as_posix())
+        self.assertEqual(env_overridden.get("drift_package_render_dir"), (workspace_config.render_path / "pkg_overridden").as_posix())
+        self.assertEqual(env_overridden.get("drift_package_install_dir"), (workspace_config.install_path / "pkg_overridden").as_posix())
+        self.assertEqual(env_overridden.get("drift_package_install_method"), "copy" if sys.platform == "win32" else "symlink")
         self.assertNotIn("drift_package_name", os.environ)
-        self.assertNotIn("drift_package_target_dir", os.environ)
-        self.assertNotIn("drift_package_install_method", os.environ)
 
         # 3. Package WITH explicit target_directory using home expansion (~)
         pkg_home = PackageConfig.from_dict(
@@ -2603,17 +2598,14 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             package_name="pkg_home",
             workspace_config=workspace_config,
         )
-        with pkg_home.package_envs():
-            self.assertEqual(os.environ.get("drift_package_name"), "pkg_home")
-            self.assertEqual(os.environ.get("drift_package_target_dir"), Path("~/.config/my_app").expanduser().as_posix())
-            self.assertEqual(os.environ.get("drift_package_source_dir"), (workspace_config.source_path / "pkg_home").as_posix())
-            self.assertEqual(os.environ.get("drift_package_render_dir"), (workspace_config.render_path / "pkg_home").as_posix())
-            self.assertEqual(os.environ.get("drift_package_install_dir"), (workspace_config.install_path / "pkg_home").as_posix())
-            self.assertEqual(os.environ.get("drift_package_install_method"), "copy")  # Inherited copy
-
+        env_home = pkg_home.env_resolve.impact.full_env()
+        self.assertEqual(env_home.get("drift_package_name"), "pkg_home")
+        self.assertEqual(env_home.get("drift_package_target_dir"), Path("~/.config/my_app").expanduser().as_posix())
+        self.assertEqual(env_home.get("drift_package_source_dir"), (workspace_config.source_path / "pkg_home").as_posix())
+        self.assertEqual(env_home.get("drift_package_render_dir"), (workspace_config.render_path / "pkg_home").as_posix())
+        self.assertEqual(env_home.get("drift_package_install_dir"), (workspace_config.install_path / "pkg_home").as_posix())
+        self.assertEqual(env_home.get("drift_package_install_method"), "copy")  # Inherited copy
         self.assertNotIn("drift_package_name", os.environ)
-        self.assertNotIn("drift_package_target_dir", os.environ)
-        self.assertNotIn("drift_package_install_method", os.environ)
 
     def test_package_source_directory_config(self) -> None:
         """Verifies parsing, defaults, validation, and resolution of source_directory."""
@@ -2766,36 +2758,36 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
                 workspace_config=workspace_config,
             )
 
-            with pkg.package_envs():
-                # Tier 1: Package [env.override] wins over Tier 3 CLI / ambient variable
-                self.assertEqual(os.environ.get("CLI_VAR"), "pkg_override_wins")
+            full_env = pkg.env_resolve.impact.full_env()
+            # Tier 1: Package [env.override] wins over Tier 3 CLI / ambient variable
+            self.assertEqual(full_env.get("CLI_VAR"), "pkg_override_wins")
 
-                # Tier 1: Package [env.override] wins over workspace
-                self.assertEqual(os.environ.get("OVERRIDDEN_BY_PACKAGE"), "package_override_value")
+            # Tier 1: Package [env.override] wins over workspace
+            self.assertEqual(full_env.get("OVERRIDDEN_BY_PACKAGE"), "package_override_value")
 
-                # Tier 2: Package facts are loaded
-                self.assertEqual(os.environ.get("drift_package_name"), "demo_pkg")
-                self.assertEqual(
-                    os.environ.get("drift_package_install_method"),
-                    "copy" if sys.platform == "win32" else "symlink",
-                )
+            # Tier 2: Package facts are loaded
+            self.assertEqual(full_env.get("drift_package_name"), "demo_pkg")
+            self.assertEqual(
+                full_env.get("drift_package_install_method"),
+                "copy" if sys.platform == "win32" else "symlink",
+            )
 
-                # Tier 2: System facts take precedence over Tier 3 ambient context across all platforms
-                cached_sys_facts = get_cached_system_facts()
-                self.assertEqual(os.environ.get("drift_os"), cached_sys_facts["drift_os"])
-                self.assertEqual(os.environ.get("drift_arch"), cached_sys_facts["drift_arch"])
+            # Tier 2: System facts take precedence over Tier 3 ambient context across all platforms
+            cached_sys_facts = get_cached_system_facts()
+            self.assertEqual(full_env.get("drift_os"), cached_sys_facts["drift_os"])
+            self.assertEqual(full_env.get("drift_arch"), cached_sys_facts["drift_arch"])
 
-                # Tier 3: CLI / ambient variable wins over Tier 5 default
-                self.assertEqual(os.environ.get("CLI_DEFAULT_TARGET"), "from_cli")
+            # Tier 3: CLI / ambient variable wins over Tier 5 default
+            self.assertEqual(full_env.get("CLI_DEFAULT_TARGET"), "from_cli")
 
-                # Tier 5: Workspace env remains if not overridden
-                self.assertEqual(os.environ.get("GLOBAL_VAR"), "from_workspace")
+            # Tier 5: Workspace env remains if not overridden
+            self.assertEqual(full_env.get("GLOBAL_VAR"), "from_workspace")
 
-                # Tier 6: Package fallback does NOT overwrite existing workspace env, but fills new var
-                self.assertEqual(os.environ.get("FALLBACK_TEST"), "from_workspace")
-                self.assertEqual(os.environ.get("NEW_FALLBACK_VAR"), "fallback_activated")
+            # Tier 6: Package fallback does NOT overwrite existing workspace env, but fills new var
+            self.assertEqual(full_env.get("FALLBACK_TEST"), "from_workspace")
+            self.assertEqual(full_env.get("NEW_FALLBACK_VAR"), "fallback_activated")
 
-            # After context exit: package variables and ambient context are cleanly restored
+            # Host os.environ stayed 100% untouched throughout
             self.assertEqual(os.environ.get("CLI_VAR"), "from_cli")
             self.assertEqual(os.environ.get("CLI_DEFAULT_TARGET"), "from_cli")
             self.assertEqual(os.environ.get("OVERRIDDEN_BY_PACKAGE"), "from_workspace_outer")
@@ -2804,7 +2796,7 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
             self.assertNotIn("drift_package_name", os.environ)
 
     def test_tier2_system_facts_cross_platform_isolation_and_restoration(self) -> None:
-        """Verifies all Tier 2 system facts override ambient pollution and restore cleanly across platforms."""
+        """Verifies all Tier 2 system facts override ambient pollution in full_env without mutating os.environ."""
         cached_facts = dict(get_cached_system_facts())
         workspace_config = WorkspaceConfig(
             drift_root=Path(self.temp_dir.name).resolve(),
@@ -2814,17 +2806,17 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         polluted_ambient = {k: f"polluted_ambient_{k}" for k in cached_facts}
         with patch.dict(os.environ, polluted_ambient, clear=False):
             pkg = PackageConfig.default("facts_pkg", workspace_config=workspace_config)
+            full_env = pkg.env_resolve.impact.full_env()
 
-            with pkg.package_envs():
-                # Inside package execution scope: genuine system facts must overwrite ambient pollution
-                for key, expected_fact in cached_facts.items():
-                    self.assertEqual(
-                        os.environ.get(key),
-                        expected_fact,
-                        f"Expected system fact {key} to be '{expected_fact}', got '{os.environ.get(key)}'"
-                    )
+            # Genuine system facts must override ambient pollution in computed subprocess env
+            for key, expected_fact in cached_facts.items():
+                self.assertEqual(
+                    full_env.get(key),
+                    expected_fact,
+                    f"Expected system fact {key} to be '{expected_fact}', got '{full_env.get(key)}'",
+                )
 
-            # Outside package execution scope: ambient environment is cleanly restored with zero leaks
+            # Host os.environ stays completely untouched with zero mutation
             for key in cached_facts:
                 self.assertEqual(os.environ.get(key), f"polluted_ambient_{key}")
 

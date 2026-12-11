@@ -184,9 +184,11 @@ class TestNewPackage(unittest.TestCase):
             get_default_drift_workspace_toml_content,
             set_test_mode,
         )
+        import os
+        from unittest.mock import patch
         from drift.config.package_config import PackageConfig
         from drift.primitives.render_repo import RenderOptions, run_primitive_2_render_packages
-        from drift.utils.env_utils import ENV_VAR_PATTERN, env_scope, python_envsubst
+        from drift.utils.env_utils import ENV_VAR_PATTERN, python_envsubst
         from drift.core.exceptions import RenderError
 
         set_test_mode(True)
@@ -245,7 +247,7 @@ class TestNewPackage(unittest.TestCase):
             (drift_root / "src" / "envst_pkg" / "app.conf").write_text("ok = true\n", encoding="utf-8")
             ws_config = WorkspaceConfig.from_workspace_dir(drift_root)
 
-            with env_scope(malicious_env, overwrite=True):
+            with patch.dict(os.environ, malicious_env, clear=False):
                 pkg_cfg = PackageConfig.from_source_dir(drift_root / "src" / "envst_pkg", ws_config)
                 self.assertFalse(pkg_cfg.package.sudo)
 

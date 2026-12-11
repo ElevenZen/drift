@@ -73,21 +73,21 @@
 * `write_file(dst: Path, content: Union[str, bytes], sudo: bool = False, permission: Optional[int] = None) -> None`: Atomically writes content to `dst` (temp file + `os.replace`, or `sudo mv`). `permission=None` preserves an existing regular file's mode; new files (or replaced symlinks) get `0o666 & ~umask`.
 * `copy_tree(src: Path, dst: Path, sudo: bool = False) -> None` & `move_tree(src: Path, dst: Path, sudo: bool = False) -> None`: Copies or moves directory trees or files.
 
-### [`env_utils.py`](env_utils.py) — 6-Tier Environment Resolution, Kahn's DAG & Scoping
+### [`env_utils.py`](env_utils.py) — 6-Tier Pure In-Memory Environment Resolution & Kahn's DAG
 * `EnvConfig`: Immutable container for `default`, `override`, `fallback`, and `secrets` environment mappings (`parse_env_dict(data, context_name="") -> EnvConfig` aggregates all unknown `[env]` keys, non-table sub-sections, and non-scalar values into a single `ConfigError`).
 * `EnvImpact`: Compiled two-phase environment delta (`defaults`, `overrides`, `secret_keys`, `declared_keys`) exposing:
   * `.restricted_env(base_env=os.environ) -> Dict[str, str]`: Closed over `declared_keys` for deterministic Render DAG Merkle hashing.
-  * `.full_env(base_env=os.environ) -> Dict[str, str]`: Full environment for TOML interpolation and subprocess execution.
-  * `.scope(target_env=os.environ)`: Context manager applying defaults then overrides with automatic secret masking (`****`) in debug logs and guaranteed restoration on exit.
+  * `.full_env(base_env=os.environ) -> Dict[str, str]`: Full environment for TOML interpolation and explicit subprocess execution (zero `os.environ` mutation).
 * `build_env_impact(effective: EnvConfig, all_facts=None) -> EnvImpact` & `EnvResolve(current, effective, all_facts)`: Pure `@dataclass(frozen=True)` with `EnvResolve.create(current=None, effective=None, all_facts=None)` wrapping `all_facts` in `MappingProxyType` and `@cached_property .impact -> EnvImpact` derived lazily from `(effective, all_facts)`.
-* `resolve_env_configs(current_layer, lower_layer=None, package_facts=None) -> EnvResolve`: Resolves the 6-tier environment hierarchy in-memory.
+* `resolve_env_configs(current_layer, lower_layer=None, package_facts=None) -> EnvResolve`: Resolves the 6-tier environment hierarchy purely in-memory.
+* `update_env_dict(target, source, overwrite=True, env_keep=None) -> MutableMapping[str, str]`: Pure in-memory dictionary updater that explicitly raises `ValueError` if `target is os.environ`.
 * `topological_sort(graph: Mapping[T, Set[T]], error_cls=ValueError) -> List[T]`: Generic Kahn's algorithm topological sort with cycle detection.
 * `topological_sort_env(raw_env: Mapping[str, str], error_cls=ConfigError) -> List[str]`: Sorts environment variable keys by `${VAR}` reference dependencies.
 * `interpolate_config_dict(data: Dict[str, Any], env: Mapping[str, str], exclude_keys=None, error_cls=ConfigError) -> Dict[str, Any]`: Recursively interpolates `${VAR}` across parsed config dictionaries.
 * `python_envsubst(template_content: str, error_cls: Type[DriftError], env: Optional[Mapping[str, str]] = None) -> str`: Pure-Python `envsubst` supporting `$VAR`, `${VAR}`, and `\$` / `\${` escaping.
 * `extract_var_refs(value: str) -> FrozenSet[str]`: Extracts unescaped `$VAR` / `${VAR}` reference names using `ENV_VAR_PATTERN` (shared by Kahn's env DAG sort and built-in `internal` render engine variable projection).
 * `get_env_path_value(env_map: Mapping[str, str], *, case_insensitive: Optional[bool] = None) -> str`: Extracts `"PATH"` (case-insensitively on Windows or when `case_insensitive=True`, returning `""` when absent so `shutil.which(..., path=...)` never silently falls back to host `os.environ["PATH"]`).
-* `read_plain_secrets_file(file_path: Path, required: bool = False) -> Dict[str, str]`, `parse_env_text(content: str, strict: bool = False, source_desc: str = "env") -> Dict[str, str]`, `parse_env_file(file_path: Path) -> Dict[str, str]`, `env_scope(...)`.
+* `read_plain_secrets_file(file_path: Path, required: bool = False) -> Dict[str, str]`, `parse_env_text(content: str, strict: bool = False, source_desc: str = "env") -> Dict[str, str]`, `parse_env_file(file_path: Path) -> Dict[str, str]`.
 
 ### [`toml_edit.py`](toml_edit.py) — Format-Preserving TOML Text Editing
 * `set_toml_table_bools(text, table_keys, updates: Mapping[str, bool], create_table_if_missing=False) -> TomlBoolEditResult`: Line-surgical boolean edits inside a `[table]` section. Rewrites only the value token of existing single-line keys (keeping indentation, key quoting, `=` spacing, trailing comments), inserts missing keys after the section's last assignment, keeps CRLF and a missing final newline as-is, and raises `ValueError` on multi-line values, dotted-key conflicts, or a missing table (unless `create_table_if_missing`).
@@ -136,7 +136,7 @@
 ## 4. Local Invariants & Modification Rules
 1. **3-State Path Discipline**: Centralize all relative/partial/absolute path classification through `check_is_relative_path(p)` (**State 1**), `check_is_partially_anchored_path(p)` (**State 2**), and `check_is_absolute_path(p)` (**State 3**). Never treat `bool(p.anchor)` as "is absolute" — on hybrid paths, reject `check_is_partially_anchored_path(p)` first and branch on `check_is_absolute_path(p)`.
 2. **Host Directory Deletion Safety**: `remove_file_or_empty_dir` must never recursively delete non-empty directories (`rmdir` only); recursive `remove_tree` is restricted to internal workspace/sandbox directories or explicitly confirmed source deletions.
-3. **Zero Ambient `os.environ` Pollution**: Drift's entire runtime pipeline (`init_system_facts`, `resolve_env_configs`, `execute_python_hook`, template rendering, and lifecycle hook execution) never mutates process-global `os.environ` — child processes receive explicit `env=` dicts via `EnvImpact.full_env(os.environ)` with consolidated masked `format_subprocess_env_diff` debug logging (`EnvImpact.scope()` and `env_scope()` remain strictly as public library helpers).
+3. **Zero Ambient `os.environ` Pollution**: Drift never mutates process-global `os.environ` anywhere in the codebase (`init_system_facts`, `resolve_env_configs`, `execute_python_hook`, template rendering, and lifecycle hook execution) — `update_env_dict` explicitly raises `ValueError` if passed `os.environ`, and child processes receive explicit `env=` dicts via `EnvImpact.full_env(os.environ)` with consolidated masked `format_subprocess_env_diff` debug logging.
 
 ---
 
