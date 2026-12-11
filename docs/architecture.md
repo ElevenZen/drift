@@ -178,7 +178,7 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
 8. **Render Engine Scope Invariant**:
    * Package configuration templates (`src/<pkg>/drift_package.<suffix>.toml`) can only be compiled by global workspace render engines (`drift_workspace.toml`) during Phase 1 bootstrap. Package-level `[render.<name>]` engines operate strictly in Phase 2 (hooks) and Phase 3 (payload).
 9. **Lifecycle Hooks & `drift_hooks/` Isolation**:
-   * All relative lifecycle hook scripts and helper dependencies must reside inside `src/<pkg>/drift_hooks/` (compiled to `.drift/hooks/`). All hooks execute in user space without `sudo` (internal scripts with `cwd = script_path.parent`, external scripts/binaries with `cwd = pkg_tier_dir`) and `$drift_package_target_dir` in `os.environ`.
+   * All relative lifecycle hook scripts and helper dependencies must reside inside `src/<pkg>/drift_hooks/` (compiled to `.drift/hooks/`). All hooks execute in user space without `sudo` (internal scripts with `cwd = script_path.parent`, external scripts/binaries with `cwd = pkg_tier_dir`) with `$drift_package_target_dir` and all 6 environment tiers passed via explicit subprocess `env=` (zero process-global `os.environ` mutation).
 10. **Target Migration, Conflict Audit, WAL & 3-State Auto-Rollback**:
     * Changing `target_directory` triggers atomic migration (undeploys old target paths and forces redeployment at the new target without running uninstall hooks or restoring backups).
     * Cross-package destination conflicts are audited upfront across the batch and `state.toml` (`CrossPackageCollisionError`).

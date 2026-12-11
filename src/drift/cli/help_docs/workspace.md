@@ -60,7 +60,7 @@ For programmatic fleet management and conditional orchestration:
 Keep sensitive tokens, passwords, and private emails strictly out of git:
 *   **Encrypted `[secrets]` & Dotenv Vault**: Decrypt Age/GPG/SOPS files or CLI vaults (`op`, `bw`, `pass`) strictly in memory via `[secrets]`, or store local key-value pairs in git-ignored `config/secrets.env` (e.g. `GITHUB_TOKEN="ghp_xxx"`).
 *   **6-Tier Hierarchy**: Resolves Overrides (Tier 1) > System/Package Facts (Tier 2) > CLI & Ambient Context (Tier 3) > Secrets (Tier 4) > Defaults (Tier 5) > Fallbacks (Tier 6).
-*   **Transient Clean-Room Isolation (`package_envs`)**: Secrets are loaded in memory, masked in debug logs (`KEY=****`), and completely cleaned up after execution without leaking into parent shells.
+*   **Clean-Room Subprocess Isolation**: Secrets are loaded strictly in memory, passed explicitly to child subprocesses without mutating `os.environ`, and masked as `****` in consolidated debug logs without leaking into parent shells.
 
 ### 4. 🧩 Native Variable Stitching & Topological Resolution (`[env]`)
 Resolve derived environment variables natively within TOML without external tools:

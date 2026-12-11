@@ -56,7 +56,6 @@ These items represent redundant compute or disk-write passes discovered during p
      * [`package_config.py`](../src/drift/config/package_config.py) (`PackageDependency.validate`) & [`package_context.py`](../src/drift/config/package_context.py) (`PackageContext.validate`): align trimmed-name and non-`.` `target_dir` checks with their docstrings.
      * [`workspace_config_hook.py`](../src/drift/hooks/workspace_config_hook.py): pass `is_table=True` when reading `env.secrets` / `env.override` so malformed non-table values raise `ConfigError` rather than `AttributeError`.
      * [`path_utils.py`](../src/drift/utils/path_utils.py): reject `norm.startswith("/")` inside `check_is_confined_relative_path` so POSIX handles leading backslashes (`\foo`) symmetrically with Windows.
-     * [`process_utils.py`](../src/drift/utils/process_utils.py): fix the outdated comment on Windows shell resolution and use `get_env_path_value` when `env` is explicitly passed without `PATH` on Windows.
      * [`toml_utils.py`](../src/drift/utils/toml_utils.py): replace chained `.replace()` in the Python < 3.11 fallback `_unescape_string` with a single-pass escape scanner so `C:\\new` is preserved verbatim (or migrate to the lexer-based fallback planned in `roadmap.md`).
      * [`hook_table_parser.py`](../src/drift/config/hook_table_parser.py): clean up remaining historical alias wording in internal function docstrings.
 

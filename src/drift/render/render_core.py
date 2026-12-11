@@ -5,7 +5,7 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Layer 3: File Output Compilation (Public Entry Point)
-    render_template_to_file(engine_config, drift_root, template_file_path, output_file_path, input_file_path, env)
+    render_template_to_file(engine_config, drift_root, template_file_path, output_file_path, input_file_path, env, mask_env_keys)
         1. Render Template Content:
             render_template [Layer 2]
         2. Write Destination & Preserve Mode:
@@ -14,21 +14,23 @@ Layer 3: File Output Compilation (Public Entry Point)
             shutil.copymode (preserve permissions/mode)
 
 Layer 2: Core Render Execution
-    render_template(engine_config, drift_root, template_file_path, input_file_path, env)
+    render_template(engine_config, drift_root, template_file_path, input_file_path, env, mask_env_keys)
         1. Internal Engine Path (is_internal):
             render_template_internal [Layer 2]
+                _format_internal_template_env_log (masked DEBUG summary of referenced vars)
                 python_envsubst(content, error_cls, env=env)
         2. External Engine Validation & Input Resolution:
             validate_render_template_args [Layer 1]
             resolve_render_input_file [Layer 1]
         3. Subprocess Command Execution:
-            run_command (with %i and %s placeholder substitution and explicit env)
+            run_command (with %i and %s placeholder substitution, explicit env, and mask_env_keys)
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
     Layer 1: Validation & Path Resolution Helpers
         validate_render_template_args
         resolve_render_input_file
+        _format_internal_template_env_log
     Layer 2: Core Render Execution
         render_template_internal
         render_template
@@ -37,18 +39,20 @@ Layers (ordered bottom-up by dependency):
 ===============================================================================
 """
 
+import os
+import sys
 import shutil
 import logging
 import subprocess
 from pathlib import Path
-from typing import Mapping, Optional, Type
+from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Type
 
 from ..config.render_engine_config import RenderEngineConfig
 from ..core.constants import CONFIG_DIR_NAME
-from ..utils.func_utils import branch, when_not_none
+from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.process_utils import run_command
 from ..core.exceptions import DriftError, RenderError
-from ..utils.env_utils import python_envsubst
+from ..utils.env_utils import extract_var_refs, python_envsubst
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +108,27 @@ def resolve_render_input_file(
     return config_path
 
 
+def _format_internal_template_env_log(
+    template_file_path: Path,
+    template_content: str,
+    env: Optional[Mapping[str, str]] = None,
+    mask_env_keys: Iterable[str] = (),
+) -> str:
+    """Formats a single masked debug summary of variables referenced by an internal python_envsubst template."""
+    used_vars: List[str] = sorted(extract_var_refs(template_content))
+    effective_env: Mapping[str, str] = when_none(env, lambda: os.environ)
+    canon: Callable[[str], str] = choose(sys.platform == "win32", str.upper, lambda k: k)
+    mask_canon: FrozenSet[str] = frozenset(map(canon, mask_env_keys))
+
+    def _display_var(var_name: str) -> Tuple[str, str]:
+        if var_name not in effective_env:
+            return (var_name, "<UNSET>")
+        return (var_name, choose(canon(var_name) in mask_canon, "****", str(effective_env[var_name])))
+
+    used_map: Dict[str, str] = dict(map(_display_var, used_vars))
+    return f"[Internal] Template vars ({len(used_vars)} used) for '{template_file_path.as_posix()}': {used_map}"
+
+
 # =====================================================================
 # Layer 2: Core Render Execution
 # =====================================================================
@@ -112,11 +137,21 @@ def render_template_internal(
     template_file_path: Path,
     error_cls: Type[DriftError] = RenderError,
     env: Optional[Mapping[str, str]] = None,
+    mask_env_keys: Iterable[str] = (),
 ) -> str:
     """Validates template file existence and renders its content using the internal python_envsubst engine."""
     if not template_file_path.exists():
         raise FileNotFoundError(f"Template file not found: {template_file_path}")
     content = template_file_path.read_text(encoding="utf-8")
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            _format_internal_template_env_log(
+                template_file_path=template_file_path,
+                template_content=content,
+                env=env,
+                mask_env_keys=mask_env_keys,
+            )
+        )
     return python_envsubst(content, error_cls=error_cls, env=env)
 
 
@@ -126,6 +161,7 @@ def render_template(
     template_file_path: Path,
     input_file_path: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
+    mask_env_keys: Iterable[str] = (),
 ) -> str:
     """Renders a template file to a string using a specified render engine configuration.
 
@@ -141,6 +177,7 @@ def render_template(
         input_file_path: Optional explicit path to the engine's input file.
         env: Optional read-only environment mapping passed directly to python_envsubst
             or the external subprocess without mutating process-global os.environ.
+        mask_env_keys: Optional secret variable names to mask as `'****'` in DEBUG env logs.
 
     Returns:
         The rendered template content as a string.
@@ -150,8 +187,12 @@ def render_template(
         RenderError: If the render engine has an empty command or subprocess fails.
     """
     if engine_config.is_internal:
-        logger.debug(f"Using internal python_envsubst engine for '{template_file_path}'")
-        return render_template_internal(template_file_path, env=env)
+        logger.debug(f"Using internal python_envsubst engine for '{template_file_path.as_posix()}'")
+        return render_template_internal(
+            template_file_path,
+            env=env,
+            mask_env_keys=mask_env_keys,
+        )
 
     validate_render_template_args(engine_config, template_file_path)
     if not engine_config.render_command:
@@ -184,7 +225,13 @@ def render_template(
     )
 
     try:
-        result = run_command(cmd, text=True, suppress_output=True, env=subprocess_env)
+        result = run_command(
+            cmd,
+            text=True,
+            suppress_output=True,
+            env=subprocess_env,
+            mask_env_keys=mask_env_keys,
+        )
         return result.stdout
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
         err_msg = (
@@ -206,6 +253,7 @@ def render_template_to_file(
     output_file_path: Path,
     input_file_path: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
+    mask_env_keys: Iterable[str] = (),
 ) -> None:
     """Renders a template file and writes the output directly to the specified file path.
 
@@ -219,6 +267,7 @@ def render_template_to_file(
         output_file_path: The path where the rendered content will be written.
         input_file_path: Optional explicit path to the engine's input file.
         env: Optional read-only environment mapping passed directly to template rendering.
+        mask_env_keys: Optional secret variable names to mask as `'****'` in DEBUG env logs.
 
     Raises:
         FileNotFoundError, ValueError, RuntimeError: Same as render_template.
@@ -229,6 +278,7 @@ def render_template_to_file(
         template_file_path=template_file_path,
         input_file_path=input_file_path,
         env=env,
+        mask_env_keys=mask_env_keys,
     )
 
     output_file_path.parent.mkdir(parents=True, exist_ok=True)

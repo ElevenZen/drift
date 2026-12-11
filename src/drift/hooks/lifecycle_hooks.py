@@ -8,24 +8,26 @@ Pipeline Architecture:
     1. Source-Tier Compilation & Execution (execute_source_hook_spec -> compile_source_hook_spec)
        ├─ Rebinds `spec` to source context (`_rebind_spec_to_source_context`) and
        │    short-circuits immediately when `exec_flags.no_hooks` is True.
-       ├─ Enters conditional `hooks.ctx.package_envs()` when `exec_flags.load_envs` is True.
-       ├─ Short-circuits dry-run via `_dry_run_skip_hook_spec` for hooks not in
+       ├─ Short-circuits dry-run via `_dry_run_skip_hook_spec` (using `_build_base_hook_env`
+       │    for PATH binary preflight without mutating `os.environ`) for hooks not in
        │    `DRY_RUN_ENABLED_HOOKS`.
        ├─ Enters `hooks.render_sandbox(enabled=exec_flags.dry_run, render_cache=render_cache)`
        │    to isolate dry-run compilation.
        ├─ Calls `compile_source_hook_spec`: validates internal source hook files via
        │    `assert_valid_hook_file`, renders `drift_hooks/` via `render_hooks()`, and
        │    rebinds `INTERNAL_SCRIPT` commands via `_bind_compiled_source_command`.
-       └─ Delegates to `execute_hook_spec(compiled_spec, flags=exec_flags.with_overrides(load_envs=False))`.
+       └─ Delegates to `execute_hook_spec(compiled_spec, flags=exec_flags)`.
 
     2. Modular Spec Execution (execute_hook_spec)
-       ├─ Stage 1: Fast-path `no_hooks` skip -> conditional `spec.ctx.package_envs()`
-       │           when `exec_flags.load_envs` is True -> dry-run gating
+       ├─ Stage 1: Fast-path `no_hooks` skip -> builds pure in-memory `(base_env, secret_keys)`
+       │           via `_build_base_hook_env` (zero `os.environ` mutation) -> dry-run gating
        │           (`_dry_run_skip_hook_spec` for non-`DRY_RUN_ENABLED_HOOKS`).
        ├─ Stage 2: Builds Tier 2.5 (filtered non-interactive defaults) & Tier 2
        │           (`drift_hook`, `drift_non_interactive`, `drift_hook_name`,
-       │           `drift_hook_tier`) runtime envs via `_build_hook_runtime_envs`.
+       │           `drift_hook_tier`) runtime envs via `_build_hook_runtime_envs`,
+       │           merging `exec_env = {**base_env, **env_injections}`.
        ├─ Stage 3: Executes HookCommands sequentially under a shared timeout countdown
+       │           passing explicit `env=exec_env` and `mask_env_keys=secret_keys`
        │           (_execute_single_hook_command -> resolve_execution_command -> execute_hook_command).
        └─ Stage 4: Assembles HookResult(steps=...) or handles terminal step failure (_handle_hook_spec_failure).
 
@@ -40,7 +42,8 @@ Layers (ordered bottom-up by dependency):
     Layer 2: Failure Diagnostics & Modular Spec Runner
         HookFailureDetails, _extract_hook_failure_details, _format_hook_error_message
         _fallback_command_target, _build_unresolvable_step_result
-        _preflight_check_command, _dry_run_skip_hook_spec, _build_hook_runtime_envs, _execute_single_hook_command
+        _preflight_check_command, _dry_run_skip_hook_spec, _build_base_hook_env,
+        _build_hook_runtime_envs, _execute_single_hook_command
         _handle_hook_spec_failure, execute_hook_spec
 
     Layer 3: Source-Tier On-the-Fly Compilation & Execution
@@ -51,17 +54,17 @@ Layers (ordered bottom-up by dependency):
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 import locale
 import logging
+import os
 from pathlib import Path, PureWindowsPath
 import shlex
 import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..config.workspace_config import SettingsConfig
@@ -82,7 +85,7 @@ from ..core.exceptions import (
     mark_logged,
 )
 from ..models import CommandStepResult, HookResult
-from ..utils.env_utils import env_scope
+from ..utils.env_utils import get_env_path_value
 from ..utils.func_utils import branch, choose, star_filter, when_none, when_not_none
 from ..utils.path_utils import as_posix, as_windows
 from ..utils.process_utils import decode_process_stream, run_command
@@ -327,8 +330,14 @@ def execute_hook_command(
     timeout_seconds: Optional[Union[int, float]] = None,
     streaming: bool = True,
     encoding: str = "utf-8",
+    env: Optional[Mapping[str, str]] = None,
+    mask_env_keys: Iterable[str] = (),
 ) -> subprocess.CompletedProcess:
-    """Executes a lifecycle hook command in user space with optional timeout (`None` = unlimited) and output encoding."""
+    """Executes a lifecycle hook command in user space with explicit subprocess env, timeout, and output encoding."""
+    subprocess_env = when_not_none(
+        env,
+        lambda m: branch(isinstance(m, dict), lambda: m, lambda: dict(m)),
+    )
     return run_command(
         cmd,
         cwd=cwd,
@@ -336,6 +345,8 @@ def execute_hook_command(
         encoding=encoding,
         timeout=timeout_seconds,  # type: ignore[arg-type]
         streaming=streaming,
+        env=subprocess_env,
+        mask_env_keys=mask_env_keys,
     )
 
 
@@ -368,6 +379,7 @@ def assert_valid_hook_file(
 def resolve_execution_command(
     cmd: HookCommand,
     hook_name: str,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Path, List[str]]:
     """Validates executable existence at runtime and builds (resolved_target, execution_command)."""
     pkg = cmd.ctx.package_name
@@ -387,7 +399,8 @@ def resolve_execution_command(
     if cmd.kind != HookCommandKind.SYSTEM_BINARY:
         raise ValueError(f"Unsupported HookCommandKind: {cmd.kind!r}")
     assert cmd.binary_name is not None
-    which_res = shutil.which(cmd.binary_name)
+    path_env = when_not_none(env, get_env_path_value)
+    which_res = shutil.which(cmd.binary_name, path=path_env)
     if which_res is None:
         err_msg = (
             f"Lifecycle hook '{hook_name}' in package '{pkg}' requires command "
@@ -487,7 +500,11 @@ def _build_unresolvable_step_result(cmd: HookCommand, exc: HookExecutionError) -
     )
 
 
-def _preflight_check_command(cmd: HookCommand, spec: HookSpec) -> Optional[CommandStepResult]:
+def _preflight_check_command(
+    cmd: HookCommand,
+    spec: HookSpec,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[CommandStepResult]:
     """Validates a single HookCommand in dry-run mode, returning a failed CommandStepResult on non-executable script error."""
     if cmd.is_internal and cmd.tier == PackageTier.SOURCE:
         src_match = cmd.resolve_source_match()
@@ -501,22 +518,37 @@ def _preflight_check_command(cmd: HookCommand, spec: HookSpec) -> Optional[Comma
             )
             return None
     try:
-        resolve_execution_command(cmd=cmd, hook_name=spec.hook_name)
+        resolve_execution_command(cmd=cmd, hook_name=spec.hook_name, env=env)
         return None
     except HookExecutionError as exc:
         return _build_unresolvable_step_result(cmd, exc)
 
 
-def _dry_run_skip_hook_spec(spec: HookSpec, exec_flags: HookExecFlags) -> HookResult:
+def _dry_run_skip_hook_spec(
+    spec: HookSpec,
+    exec_flags: HookExecFlags,
+    env: Optional[Mapping[str, str]] = None,
+) -> HookResult:
     """Validates pre-flight-enabled commands in dry-run mode and returns a SKIPPED HookResult (or handles fatal errors)."""
     checked_cmds = filter(lambda cmd: cmd.is_internal or spec.preflight_check, spec.commands)
     failures: Tuple[CommandStepResult, ...] = tuple(
-        filter(None, map(lambda cmd: _preflight_check_command(cmd, spec), checked_cmds))
+        filter(None, map(lambda cmd: _preflight_check_command(cmd, spec, env=env), checked_cmds))
     )
     if failures:
         return _handle_hook_spec_failure(spec, failures, exec_flags=exec_flags)
     logger.info(f"🪝  [DRY-RUN] Would run hook: {spec.hook_name} ({spec.ctx.package_name}) -> {spec.display_command}")
     return HookResult.skipped_spec(spec)
+
+
+def _build_base_hook_env(
+    spec: HookSpec,
+    exec_flags: HookExecFlags,
+) -> Tuple[Dict[str, str], FrozenSet[str]]:
+    """Builds the base subprocess environment dict and secret mask keys without mutating os.environ."""
+    if exec_flags.load_envs:
+        impact = spec.ctx.env_resolve.impact
+        return impact.full_env(os.environ), impact.secret_keys
+    return dict(os.environ), frozenset()
 
 
 def _build_hook_runtime_envs(spec: HookSpec, exec_flags: HookExecFlags) -> Dict[str, str]:
@@ -544,6 +576,8 @@ def _execute_single_hook_command(
     spec: HookSpec,
     exec_flags: HookExecFlags,
     remaining_timeout: Optional[float],
+    env: Optional[Mapping[str, str]] = None,
+    mask_env_keys: Iterable[str] = (),
 ) -> CommandStepResult:
     """Resolves, validates, and runs a single HookCommand, returning its self-contained CommandStepResult."""
     cmd_cwd = cmd.cwd
@@ -565,7 +599,7 @@ def _execute_single_hook_command(
         )
 
     try:
-        resolved_target, exec_cmd = resolve_execution_command(cmd=cmd, hook_name=spec.hook_name)
+        resolved_target, exec_cmd = resolve_execution_command(cmd=cmd, hook_name=spec.hook_name, env=env)
     except HookExecutionError as exc:
         return _build_unresolvable_step_result(cmd, exc)
 
@@ -578,6 +612,8 @@ def _execute_single_hook_command(
             timeout_seconds=remaining_timeout,
             streaming=exec_flags.streaming,
             encoding=encoding,
+            env=env,
+            mask_env_keys=mask_env_keys,
         )
         duration_ms = (time.perf_counter() - step_start) * 1000
         return CommandStepResult(
@@ -669,43 +705,44 @@ def execute_hook_spec(
     spec: HookSpec,
     flags: Optional[HookExecFlags] = None,
 ) -> HookResult:
-    """Executes all commands in a HookSpec sequentially under package_envs (when load_envs=True) and a shared timeout budget."""
+    """Executes all commands in a HookSpec sequentially with explicit subprocess env and a shared timeout budget."""
     exec_flags = HookExecFlags.resolve(flags)
 
-    # Stage 1: Fast-path skip & dry-run gating (scoped under package_envs when load_envs=True so PATH binaries resolve accurately)
+    # Stage 1: Fast-path skip & dry-run gating (resolving PATH binaries against base_env without mutating os.environ)
     if exec_flags.no_hooks:
         return HookResult.skipped_spec(spec)
 
-    env_ctx = branch(exec_flags.load_envs, spec.ctx.package_envs, nullcontext)
-    with env_ctx:
-        # Hooks not in DRY_RUN_ENABLED_HOOKS (probe, prepare_source) skip execution in dry_run,
-        # running preflight checks on all INTERNAL_SCRIPT commands (and EXTERNAL_SCRIPT/SYSTEM_BINARY
-        # commands when spec.preflight_check=True) before returning SKIPPED or handling failure.
-        # Preflight runs inside env_ctx so PATH-based SYSTEM_BINARY lookups reflect package envs.
-        if exec_flags.dry_run and spec.hook_name not in DRY_RUN_ENABLED_HOOKS:
-            return _dry_run_skip_hook_spec(spec, exec_flags=exec_flags)
+    base_env, secret_keys = _build_base_hook_env(spec, exec_flags)
+    # Hooks not in DRY_RUN_ENABLED_HOOKS (probe, prepare_source) skip execution in dry_run,
+    # running preflight checks on all INTERNAL_SCRIPT commands (and EXTERNAL_SCRIPT/SYSTEM_BINARY
+    # commands when spec.preflight_check=True) before returning SKIPPED or handling failure.
+    # Preflight uses base_env so PATH-based SYSTEM_BINARY lookups reflect package envs without mutating os.environ.
+    if exec_flags.dry_run and spec.hook_name not in DRY_RUN_ENABLED_HOOKS:
+        return _dry_run_skip_hook_spec(spec, exec_flags=exec_flags, env=base_env)
 
-        # Stage 2: Sequential execution under scoped hook environment and shared timeout countdown
-        logger.info(f"🪝  Triggering hook: {spec.hook_name} ({spec.ctx.package_name})")
-        env_injections = _build_hook_runtime_envs(spec, exec_flags)
-        start_time = time.perf_counter()
-        steps: List[CommandStepResult] = []
+    # Stage 2: Sequential execution with explicit subprocess env dict and shared timeout countdown
+    logger.info(f"🪝  Triggering hook: {spec.hook_name} ({spec.ctx.package_name})")
+    env_injections = _build_hook_runtime_envs(spec, exec_flags)
+    exec_env: Dict[str, str] = {**base_env, **env_injections}
+    start_time = time.perf_counter()
+    steps: List[CommandStepResult] = []
 
-        with env_scope(env_injections, overwrite=True):
-            for cmd in spec.commands:
-                remaining_timeout: Optional[float] = when_not_none(
-                    spec.timeout,
-                    lambda total: total - (time.perf_counter() - start_time),
-                )
-                step = _execute_single_hook_command(
-                    cmd=cmd,
-                    spec=spec,
-                    exec_flags=exec_flags,
-                    remaining_timeout=remaining_timeout,
-                )
-                steps.append(step)
-                if not step.is_success:
-                    return _handle_hook_spec_failure(spec, steps, exec_flags=exec_flags)
+    for cmd in spec.commands:
+        remaining_timeout: Optional[float] = when_not_none(
+            spec.timeout,
+            lambda total: total - (time.perf_counter() - start_time),
+        )
+        step = _execute_single_hook_command(
+            cmd=cmd,
+            spec=spec,
+            exec_flags=exec_flags,
+            remaining_timeout=remaining_timeout,
+            env=exec_env,
+            mask_env_keys=secret_keys,
+        )
+        steps.append(step)
+        if not step.is_success:
+            return _handle_hook_spec_failure(spec, steps, exec_flags=exec_flags)
 
     # Stage 3: Return HookResult backed by completed CommandStepResults
     return HookResult(
@@ -803,21 +840,20 @@ def execute_source_hook_spec(
     render_cache: Optional["RenderCache"] = None,
     flags: Optional[HookExecFlags] = None,
 ) -> HookResult:
-    """Executes a HookSpec from the source tier with automatic template rendering and package_envs scope."""
+    """Executes a HookSpec from the source tier with automatic template rendering and explicit subprocess env."""
     exec_flags = HookExecFlags.resolve(flags)
     source_spec = _rebind_spec_to_source_context(spec, hooks.ctx)
     if exec_flags.no_hooks:
         return HookResult.skipped_spec(source_spec)
 
-    env_ctx = branch(exec_flags.load_envs, hooks.ctx.package_envs, nullcontext)
-    with env_ctx:
-        if exec_flags.dry_run and source_spec.hook_name not in DRY_RUN_ENABLED_HOOKS:
-            return _dry_run_skip_hook_spec(source_spec, exec_flags=exec_flags)
-        with hooks.render_sandbox(enabled=exec_flags.dry_run, render_cache=render_cache) as (eff_hooks, eff_cache):
-            compiled_spec = compile_source_hook_spec(
-                hooks=eff_hooks,
-                spec=source_spec,
-                render_cache=eff_cache,
-                no_cache=exec_flags.no_cache,
-            )
-            return execute_hook_spec(compiled_spec, flags=exec_flags.with_overrides(load_envs=False))
+    if exec_flags.dry_run and source_spec.hook_name not in DRY_RUN_ENABLED_HOOKS:
+        base_env, _ = _build_base_hook_env(source_spec, exec_flags)
+        return _dry_run_skip_hook_spec(source_spec, exec_flags=exec_flags, env=base_env)
+    with hooks.render_sandbox(enabled=exec_flags.dry_run, render_cache=render_cache) as (eff_hooks, eff_cache):
+        compiled_spec = compile_source_hook_spec(
+            hooks=eff_hooks,
+            spec=source_spec,
+            render_cache=eff_cache,
+            no_cache=exec_flags.no_cache,
+        )
+        return execute_hook_spec(compiled_spec, flags=exec_flags)

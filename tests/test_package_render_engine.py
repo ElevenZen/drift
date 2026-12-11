@@ -855,6 +855,235 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
         # Warm pass converges cleanly
         self.assertEqual(render_package(ws4, pkg_src).status, "UP_TO_DATE")
 
+    def test_internal_and_external_render_debug_env_logs_mask_secrets(self) -> None:
+        """Verifies internal render logs exact referenced vars (masked) and external render logs consolidated env diff (masked)."""
+        import sys
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.core.constants import set_test_mode
+        from drift.core.exceptions import RenderError
+        from drift.render.render_core import render_template_internal
+
+        pkg_src = self.src_dir / "pkg_render_debug_logs"
+        pkg_src.mkdir(parents=True, exist_ok=True)
+
+        helper_py = pkg_src / "dump_ext.py"
+        helper_py.write_text(
+            "import os, pathlib, sys\n"
+            "print(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8').strip() + '|' + os.environ.get('PUB_VAR', 'UNSET'))\n",
+            encoding="utf-8",
+        )
+        (pkg_src / "internal.envst.conf").write_text(
+            "pub=$PUB_VAR\nsec=${MY_RENDER_SECRET}\n",
+            encoding="utf-8",
+        )
+        (pkg_src / "ext_on.exton.conf").write_text("EXT_ON", encoding="utf-8")
+        (pkg_src / "ext_off.extoff.conf").write_text("EXT_OFF", encoding="utf-8")
+
+        py_exe = Path(sys.executable).as_posix()
+        (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "pkg_render_debug_logs"\n'
+            '[env.default]\nPUB_VAR = "pub_val"\nUNUSED_NOISE = "ignore_me"\n'
+            '[env.secrets]\nMY_RENDER_SECRET = "ultra_secret_render_999"\n'
+            '[render.exton]\n'
+            'suffix = "exton"\n'
+            f'render_command = "{py_exe} {helper_py.as_posix()} %s"\n'
+            'use_env = true\n'
+            '[render.extoff]\n'
+            'suffix = "extoff"\n'
+            f'render_command = "{py_exe} {helper_py.as_posix()} %s"\n'
+            'use_env = false\n',
+            encoding="utf-8",
+        )
+        (self.config_dir / WORKSPACE_CONFIG_FILE_NAME).write_text(
+            '[workspace]\n[packages.enable]\npkg_render_debug_logs = true\n'
+            '[render.envsubst]\nsuffix = "envst"\nrender_command = "internal"\n',
+            encoding="utf-8",
+        )
+        ws = WorkspaceConfig.from_workspace_dir(self.drift_root)
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with self.assertLogs("drift", level="DEBUG") as cm_logs:
+                    res = render_package(ws, pkg_src)
+                self.assertEqual(res.status, "SUCCESS")
+                log_text = "\n".join(cm_logs.output)
+
+                # 1. Internal engine logs exact 2 referenced variables with secret masked and unused vars excluded
+                self.assertIn("[Internal] Template vars (2 used) for", log_text)
+                self.assertIn("'MY_RENDER_SECRET': '****'", log_text)
+                self.assertIn("'PUB_VAR': 'pub_val'", log_text)
+                internal_lines = [l for l in cm_logs.output if "[Internal] Template vars" in l]
+                self.assertTrue(internal_lines)
+                self.assertFalse(any("UNUSED_NOISE" in l for l in internal_lines))
+
+                # 2. External use_env=true engine logs consolidated [External] Env diff with secret masked
+                ext_diff_lines = [l for l in cm_logs.output if "[External] Env diff" in l]
+                self.assertEqual(len(ext_diff_lines), 1)
+                self.assertIn("'MY_RENDER_SECRET': '****'", ext_diff_lines[0])
+                self.assertIn("'PUB_VAR': 'pub_val'", ext_diff_lines[0])
+
+                # 3. Raw secret value must NEVER appear anywhere in DEBUG logs
+                self.assertNotIn("ultra_secret_render_999", log_text)
+
+                # 4. Internal engine debug log shows '<UNSET>' gracefully before raising RenderError on missing var
+                missing_tmpl = pkg_src / "missing_var.envst.conf"
+                missing_tmpl.write_text("val=$DEFINITELY_MISSING_VAR_XYZ\n", encoding="utf-8")
+                with self.assertLogs("drift.render.render_core", level="DEBUG") as cm_missing:
+                    with self.assertRaises(RenderError):
+                        render_template_internal(missing_tmpl, env={})
+                self.assertTrue(
+                    any("'DEFINITELY_MISSING_VAR_XYZ': '<UNSET>'" in l for l in cm_missing.output),
+                    cm_missing.output,
+                )
+        finally:
+            set_test_mode(True, enable_logging=False)
+
+    def test_render_secret_override_overlap_ambient_env_and_internal_template_edge_cases(self) -> None:
+        """Verifies secret+override/ambient overlap stays masked in internal & external logs, plus 0-var/dedup/escaped internal templates."""
+        import os
+        import sys
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.core.constants import set_test_mode
+
+        (self.config_dir / "secrets.env").write_text("WS_SHARED_SEC=ws_secret_raw_111\n", encoding="utf-8")
+
+        pkg_src = self.src_dir / "pkg_secret_overlap"
+        pkg_src.mkdir(parents=True, exist_ok=True)
+
+        helper_py = pkg_src / "dump_overlap.py"
+        helper_py.write_text(
+            "import os\n"
+            "keys = ('WS_SHARED_SEC', 'PKG_BOTH_SEC', 'AMBIENT_SEC', 'AMBIENT_AND_OVERRIDE_SEC')\n"
+            "print('|'.join(f'{k}={os.environ.get(k, \"UNSET\")}' for k in keys))\n",
+            encoding="utf-8",
+        )
+        (pkg_src / "overlap.envst.conf").write_text(
+            "ws=$WS_SHARED_SEC\n"
+            "pkg=${PKG_BOTH_SEC}\n"
+            "amb=$AMBIENT_SEC\n"
+            "amb_ovr=${AMBIENT_AND_OVERRIDE_SEC}\n",
+            encoding="utf-8",
+        )
+        (pkg_src / "ext.extovr.conf").write_text("EXT_BODY", encoding="utf-8")
+        (pkg_src / "zero_vars.envst.conf").write_text("static plain text only\n", encoding="utf-8")
+        (pkg_src / "dedup_escaped.envst.conf").write_text(
+            "a=$DUP_VAR\nb=${DUP_VAR}\nc=\\$PKG_BOTH_SEC\nd=\\${WS_SHARED_SEC}\n",
+            encoding="utf-8",
+        )
+
+        py_exe = Path(sys.executable).as_posix()
+        (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "pkg_secret_overlap"\n'
+            '[env.default]\n'
+            'DUP_VAR = "dup_val"\n'
+            '[env.secrets]\n'
+            'PKG_BOTH_SEC = "pkg_secret_raw_222"\n'
+            'AMBIENT_SEC = "file_secret_raw_333"\n'
+            'AMBIENT_AND_OVERRIDE_SEC = "file_secret_raw_555"\n'
+            '[env.override]\n'
+            'WS_SHARED_SEC = "override_wins_111"\n'
+            'PKG_BOTH_SEC = "override_wins_222"\n'
+            'AMBIENT_AND_OVERRIDE_SEC = "override_wins_555"\n'
+            '[render.extovr]\n'
+            'suffix = "extovr"\n'
+            f'render_command = "{py_exe} {helper_py.as_posix()} %s"\n'
+            'use_env = true\n',
+            encoding="utf-8",
+        )
+        (self.config_dir / WORKSPACE_CONFIG_FILE_NAME).write_text(
+            '[workspace]\n[packages.enable]\npkg_secret_overlap = true\n'
+            '[secrets]\nsecrets_file = "secrets.env"\n'
+            '[render.envsubst]\nsuffix = "envst"\nrender_command = "internal"\n',
+            encoding="utf-8",
+        )
+
+        ambient_patch = {
+            "AMBIENT_SEC": "ambient_secret_raw_444",
+            "AMBIENT_AND_OVERRIDE_SEC": "ambient_old_555",
+        }
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch.dict(os.environ, ambient_patch, clear=False), \
+                 patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                ws = WorkspaceConfig.from_workspace_dir(self.drift_root)
+                with self.assertLogs("drift", level="DEBUG") as cm_logs:
+                    res = render_package(ws, pkg_src)
+                self.assertEqual(res.status, "SUCCESS")
+
+                render_pkg = ws.render_path / "pkg_secret_overlap"
+                # 1. Runtime precedence across internal & external renders:
+                # Tier 1 [env.override] > Tier 3 ambient os.environ > Tier 4 [env.secrets] / secrets.env
+                self.assertEqual(
+                    (render_pkg / "overlap.conf").read_text(encoding="utf-8"),
+                    "ws=override_wins_111\npkg=override_wins_222\namb=ambient_secret_raw_444\namb_ovr=override_wins_555\n",
+                )
+                self.assertEqual(
+                    (render_pkg / "ext.conf").read_text(encoding="utf-8").strip(),
+                    "WS_SHARED_SEC=override_wins_111|PKG_BOTH_SEC=override_wins_222|"
+                    "AMBIENT_SEC=ambient_secret_raw_444|AMBIENT_AND_OVERRIDE_SEC=override_wins_555",
+                )
+                self.assertEqual(
+                    (render_pkg / "dedup_escaped.conf").read_text(encoding="utf-8"),
+                    "a=dup_val\nb=dup_val\nc=$PKG_BOTH_SEC\nd=${WS_SHARED_SEC}\n",
+                )
+
+                log_text = "\n".join(cm_logs.output)
+                # 2. Internal template log masks ALL 4 secret keys (including overridden & ambient-won secrets)
+                overlap_internal = [
+                    l for l in cm_logs.output
+                    if "[Internal] Template vars" in l and "overlap.envst.conf" in l
+                ]
+                self.assertEqual(len(overlap_internal), 1, overlap_internal)
+                self.assertIn("(4 used)", overlap_internal[0])
+                for secret_key in ("WS_SHARED_SEC", "PKG_BOTH_SEC", "AMBIENT_SEC", "AMBIENT_AND_OVERRIDE_SEC"):
+                    self.assertIn(f"'{secret_key}': '****'", overlap_internal[0])
+
+                # 3. External env-diff log masks added/updated overlapping secrets and omits unchanged AMBIENT_SEC
+                ext_diffs = [l for l in cm_logs.output if "[External] Env diff" in l]
+                self.assertEqual(len(ext_diffs), 1, ext_diffs)
+                self.assertIn("'WS_SHARED_SEC': '****'", ext_diffs[0])
+                self.assertIn("'PKG_BOTH_SEC': '****'", ext_diffs[0])
+                self.assertIn("'AMBIENT_AND_OVERRIDE_SEC': '****'", ext_diffs[0])
+                self.assertNotIn("'AMBIENT_SEC'", ext_diffs[0])
+
+                # 4. Zero-var and deduplicated/escaped internal template logs
+                zero_internal = [
+                    l for l in cm_logs.output
+                    if "[Internal] Template vars" in l and "zero_vars.envst.conf" in l
+                ]
+                self.assertEqual(len(zero_internal), 1, zero_internal)
+                self.assertIn("(0 used)", zero_internal[0])
+                self.assertTrue(zero_internal[0].endswith(": {}"), zero_internal[0])
+
+                dedup_internal = [
+                    l for l in cm_logs.output
+                    if "[Internal] Template vars" in l and "dedup_escaped.envst.conf" in l
+                ]
+                self.assertEqual(len(dedup_internal), 1, dedup_internal)
+                self.assertIn("(1 used)", dedup_internal[0])
+                self.assertIn("'DUP_VAR': 'dup_val'", dedup_internal[0])
+                self.assertNotIn("PKG_BOTH_SEC", dedup_internal[0])
+                self.assertNotIn("WS_SHARED_SEC", dedup_internal[0])
+
+                # 5. None of the secret, ambient, or override values for secret keys may appear in DEBUG logs
+                for forbidden in (
+                    "ws_secret_raw_111",
+                    "override_wins_111",
+                    "pkg_secret_raw_222",
+                    "override_wins_222",
+                    "file_secret_raw_333",
+                    "ambient_secret_raw_444",
+                    "file_secret_raw_555",
+                    "ambient_old_555",
+                    "override_wins_555",
+                ):
+                    self.assertNotIn(forbidden, log_text)
+        finally:
+            set_test_mode(True, enable_logging=False)
+
 
 if __name__ == "__main__":
     unittest.main()

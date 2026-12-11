@@ -302,10 +302,9 @@ During variable stitching, template rendering, and lifecycle hook execution, var
 | **Tier 5** | **Default** | Standard baseline defaults: Package `[env.default]` > Workspace `[env.default]`. |
 | **Tier 6** | **Fallback** | Soft fallback defaults: Package `[env.fallback]` > Workspace `[env.fallback]`. |
 
-### 3. Clean-Room Transient Execution (`package_envs` & Explicit Template Env Passing)
-* When Drift executes lifecycle hooks, it enters an isolated execution context (`package_envs()`) and restores the original host process environment upon exiting.
-* When Drift compiles templates, it passes a read-only environment dictionary explicitly (`env=`) to built-in and external engines without mutating process-global `os.environ` (or omits it for external engines with `use_env = false`).
-* Secret values are automatically masked in debug logs as `KEY=****`.
+### 3. Clean-Room Transient Execution (Explicit `env=` Passing)
+* When Drift compiles templates or executes lifecycle hooks, it passes a resolved read-only environment dictionary explicitly (`env=`) to built-in engines and child subprocesses without mutating process-global `os.environ` (or omits it for external render engines with `use_env = false`).
+* Secret values are automatically masked as `****` in consolidated DEBUG environment summaries (`[External] Env diff` and `[Internal] Template vars`).
 
 
 ## 🧩 Native Variable Stitching & Kahn's Topological Sort

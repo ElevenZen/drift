@@ -356,6 +356,134 @@ class TestProcessUtils(unittest.TestCase):
         # Invalid bytes replace cleanly without raising UnicodeDecodeError
         self.assertIn("\ufffd", decode_process_stream(b"\xff\xfe", encoding="utf-8"))
 
+    def test_format_subprocess_env_diff_and_run_command_debug_log(self) -> None:
+        """Verifies consolidated masked env-diff formatting across POSIX/Windows and run_command DEBUG logging."""
+        import os
+        from io import StringIO
+        from unittest.mock import MagicMock
+        from drift.utils.process_utils import format_subprocess_env_diff, run_command
+
+        base = {"KEEP": "same", "PAGER": "less", "DROP_ME": "old", "EXISTING_SEC": "old_sec"}
+        effective = {
+            "KEEP": "same",
+            "PAGER": "cat",
+            "NEW_VAR": "hello",
+            "NEW_SEC": "top_secret_val",
+            "EXISTING_SEC": "new_secret_val",
+        }
+        with patch.object(sys, "platform", "linux"):
+            # Identical env -> None (no log spam)
+            self.assertIsNone(format_subprocess_env_diff(base, base_env=base))
+            msg = format_subprocess_env_diff(
+                effective,
+                base_env=base,
+                mask_keys=frozenset({"NEW_SEC", "EXISTING_SEC"}),
+            )
+            self.assertIsNotNone(msg)
+            assert msg is not None
+            self.assertIn("[External] Env diff (+2 added, ~2 updated, -1 removed):", msg)
+            self.assertIn("'NEW_VAR': 'hello'", msg)
+            self.assertIn("'NEW_SEC': '****'", msg)
+            self.assertIn("'EXISTING_SEC': '****'", msg)
+            self.assertIn("'PAGER': 'cat'", msg)
+            self.assertIn("'removed': ['DROP_ME']", msg)
+            self.assertNotIn("top_secret_val", msg)
+            self.assertNotIn("new_secret_val", msg)
+            self.assertNotIn("KEEP", msg)
+
+        # Windows case-insensitive comparison: pure DRIFT_OS -> drift_os casing normalization yields None
+        with patch.object(sys, "platform", "win32"):
+            self.assertIsNone(
+                format_subprocess_env_diff(
+                    {"drift_os": "windows", "PATH": "C:\\bin"},
+                    base_env={"DRIFT_OS": "windows", "Path": "C:\\bin"},
+                )
+            )
+            win_msg = format_subprocess_env_diff(
+                {"drift_os": "windows", "api_token": "win_secret_123"},
+                base_env={"DRIFT_OS": "windows"},
+                mask_keys=("API_TOKEN",),
+            )
+            self.assertIsNotNone(win_msg)
+            assert win_msg is not None
+            self.assertIn("'api_token': '****'", win_msg)
+            self.assertNotIn("win_secret_123", win_msg)
+
+        # run_command emits consolidated masked env-diff line in DEBUG mode without passing mask_env_keys to subprocess.run
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), \
+                 patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_sub:
+                child_env = {**os.environ, "DRIFT_TEST_ADDED": "abc", "DRIFT_TEST_SECRET": "raw_hidden_xyz"}
+                with self.assertLogs("drift.utils.process_utils", level="DEBUG") as cm_logs:
+                    run_command(
+                        ["echo", "hi"],
+                        env=child_env,
+                        mask_env_keys=frozenset({"DRIFT_TEST_SECRET"}),
+                    )
+                combined = "\n".join(cm_logs.output)
+                self.assertIn("[External] Env diff (+2 added):", combined)
+                self.assertIn("'DRIFT_TEST_ADDED': 'abc'", combined)
+                self.assertIn("'DRIFT_TEST_SECRET': '****'", combined)
+                self.assertNotIn("raw_hidden_xyz", combined)
+                self.assertNotIn("mask_env_keys", mock_sub.call_args.kwargs)
+
+                # Identical env emits zero [External] Env diff lines
+                with self.assertLogs("drift.utils.process_utils", level="DEBUG") as cm_noop:
+                    run_command(["echo", "hi"], env=dict(os.environ))
+                self.assertFalse(any("[External] Env diff" in line for line in cm_noop.output))
+        finally:
+            set_test_mode(True, enable_logging=False)
+
+    def test_run_command_streaming_env_diff_and_generator_mask_keys(self) -> None:
+        """Verifies streaming=True emits masked [External] Env diff with generator mask_env_keys and secret removals never leak."""
+        import os
+        from io import StringIO
+        from unittest.mock import MagicMock
+        from drift.utils.process_utils import format_subprocess_env_diff, run_command
+
+        # Secret removed from base_env only logs key name (never value); unchanged secret returns None
+        with patch.object(sys, "platform", "linux"):
+            self.assertIsNone(
+                format_subprocess_env_diff(
+                    {"KEEP_SEC": "unchanged_secret_val"},
+                    base_env={"KEEP_SEC": "unchanged_secret_val"},
+                    mask_keys=(k for k in ("KEEP_SEC",)),
+                )
+            )
+            removed_msg = format_subprocess_env_diff(
+                {"OTHER": "1"},
+                base_env={"OTHER": "1", "DROPPED_SEC": "dropped_secret_val_999"},
+                mask_keys=(k for k in ("DROPPED_SEC",)),
+            )
+            self.assertIsNotNone(removed_msg)
+            assert removed_msg is not None
+            self.assertIn("[External] Env diff (-1 removed):", removed_msg)
+            self.assertIn("'removed': ['DROPPED_SEC']", removed_msg)
+            self.assertNotIn("dropped_secret_val_999", removed_msg)
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), \
+                 patch("subprocess.run", return_value=MagicMock(returncode=0, stdout=None, stderr=None)) as mock_sub:
+                stream_env = {**os.environ, "STREAM_PUB": "ok", "STREAM_SEC": "stream_secret_raw_888"}
+                with self.assertLogs("drift.utils.process_utils", level="DEBUG") as cm_stream:
+                    run_command(
+                        ["echo", "stream"],
+                        streaming=True,
+                        env=stream_env,
+                        mask_env_keys=(k for k in ("STREAM_SEC",)),
+                    )
+                combined = "\n".join(cm_stream.output)
+                self.assertIn("[External] Env diff (+2 added):", combined)
+                self.assertIn("'STREAM_PUB': 'ok'", combined)
+                self.assertIn("'STREAM_SEC': '****'", combined)
+                self.assertNotIn("stream_secret_raw_888", combined)
+                self.assertNotIn("mask_env_keys", mock_sub.call_args.kwargs)
+                self.assertNotIn("capture_output", mock_sub.call_args.kwargs)
+        finally:
+            set_test_mode(True, enable_logging=False)
+
 
 if __name__ == "__main__":
     unittest.main()

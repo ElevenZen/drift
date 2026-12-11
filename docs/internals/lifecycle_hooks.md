@@ -278,24 +278,22 @@ flowchart TD
     TierRoute -- "SOURCE" --> SrcExec["execute_source_hook_spec"]
     SrcExec --> SrcNoHooks{"no_hooks?"}
     SrcNoHooks -- "Yes" --> Skip1["Return SKIPPED"]
-    SrcNoHooks -- "No" --> SrcEnv["Enter package_envs() if load_envs=True"]
-    SrcEnv --> SrcDry{"dry_run and not in DRY_RUN_ENABLED_HOOKS?"}
-    SrcDry -- "Yes" --> DryPreflight1["_dry_run_skip_hook_spec (multi-error preflight)"]
+    SrcNoHooks -- "No" --> SrcDry{"dry_run and not in DRY_RUN_ENABLED_HOOKS?"}
+    SrcDry -- "Yes" --> DryPreflight1["_dry_run_skip_hook_spec (base_env PATH preflight)"]
     SrcDry -- "No" --> Sandbox["Enter hooks.render_sandbox(enabled=dry_run)"]
     Sandbox --> Compile["compile_source_hook_spec -> render_hooks() -> bind INTERNAL_SCRIPT to RENDER"]
-    Compile --> ExecCore["execute_hook_spec(load_envs=False)"]
+    Compile --> ExecCoreDirect
 
     TierRoute -- "RENDER / INSTALL" --> ExecCoreDirect["execute_hook_spec(flags)"]
     ExecCoreDirect --> CoreNoHooks{"no_hooks?"}
     CoreNoHooks -- "Yes" --> Skip2["Return SKIPPED"]
-    CoreNoHooks -- "No" --> CoreEnv["Enter package_envs() if load_envs=True"]
+    CoreNoHooks -- "No" --> CoreEnv["_build_base_hook_env (in-memory dict, zero os.environ mutation)"]
     CoreEnv --> CoreDry{"dry_run and not in DRY_RUN_ENABLED_HOOKS?"}
-    CoreDry -- "Yes" --> DryPreflight2["_dry_run_skip_hook_spec (multi-error preflight)"]
-    CoreDry -- "No" --> RuntimeEnv["env_scope(_build_hook_runtime_envs)"]
-    ExecCore --> RuntimeEnv
+    CoreDry -- "Yes" --> DryPreflight2["_dry_run_skip_hook_spec (base_env PATH preflight)"]
+    CoreDry -- "No" --> RuntimeEnv["exec_env = {**base_env, **_build_hook_runtime_envs(...)}"]
 
     RuntimeEnv --> Loop["For each cmd in spec.commands (shared timeout countdown)"]
-    Loop --> StepRun["_execute_single_hook_command -> resolve_execution_command -> run_command"]
+    Loop --> StepRun["_execute_single_hook_command -> resolve_execution_command(env) -> run_command(env, mask_env_keys)"]
     StepRun --> StepOK{"step.is_success?"}
     StepOK -- "No" --> HandleFail["_handle_hook_spec_failure (raise HookExecutionError or return FAILED)"]
     StepOK -- "Yes (more cmds)" --> Loop
@@ -307,7 +305,7 @@ flowchart TD
 When executing a hook in `PackageTier.SOURCE` (`probe`, `prepare_source`, `drift hook --from source`, `drift health --from source`):
 
 1. **Preserve Custom `cwd` Overrides**: `_rebind_spec_to_source_context` rebinds `spec` to `(hooks.ctx, PackageTier.SOURCE)`, keeping any caller-supplied `cwd` override via `_rebind_command_preserving_cwd` (`has_custom_cwd = cmd.cwd != cmd.default_cwd(cmd.tier)`).
-2. **Single `package_envs()` Scope**: Enters `hooks.ctx.package_envs()` once at the outer level (when `exec_flags.load_envs=True`), then passes `exec_flags.with_overrides(load_envs=False)` to `execute_hook_spec` to prevent duplicate environment scoping.
+2. **Zero `os.environ` Mutation**: Dry-run preflight builds `(base_env, _)` via `_build_base_hook_env` for explicit `PATH` resolution, and live execution delegates directly to `execute_hook_spec(compiled_spec, flags=exec_flags)` (no nested `package_envs()` / `load_envs=False` handoff needed).
 3. **Dry-Run Sandbox Isolation (`PackageHooks.render_sandbox`)**:
    * When `dry_run=True` for a dry-run-enabled hook (`probe`, `prepare_source`), `hooks.render_sandbox(enabled=True)` creates an ephemeral `TemporaryDirectory`, rebinds `ctx.render_dir` into it, and pairs it with a fresh `RenderCache` so zero files are written to real `render/<pkg>/`.
    * When `dry_run=False`, yields `(self, render_cache or RenderCache())` directly.
@@ -317,20 +315,21 @@ When executing a hook in `PackageTier.SOURCE` (`probe`, `prepare_source`, `drift
    * Compiles `src/<pkg>/drift_hooks/` into `<pkg_render_dir>/.drift/hooks/` via `render_hooks(..., settings=SettingsConfig(ensure_hooks_executable_in_src=False), no_cache=exec_flags.no_cache)` — ensuring compiled outputs get `0o755` without mutating `src/` permissions during ad-hoc execution.
    * Rebinds only `INTERNAL_SCRIPT` commands to `PackageTier.RENDER` via `_bind_compiled_source_command` (preserving explicit `cwd` overrides) and attaches them via `source_spec.with_commands(compiled_cmds)`.
 
-### 5.3 Runtime Environment Injection (`_build_hook_runtime_envs`)
+### 5.3 Explicit Subprocess Environment Construction (`_build_base_hook_env` & `_build_hook_runtime_envs`)
 
-Inside `execute_hook_spec`, two nested environment scopes activate before spawning subprocesses:
+Inside `execute_hook_spec`, two pure in-memory dictionary layers are merged and passed directly to `subprocess.run(env=exec_env)` without mutating process-global `os.environ`:
 
-1. **Outer Scope (`spec.ctx.package_envs()`, gated on `exec_flags.load_envs`)**:
-   * Activates all 6 environment tiers (`[env.override]` > Package/System Facts > Ambient/CLI > Secrets > `[env.default]` > `[env.fallback]`), including `drift_package_name`, `drift_package_source_dir`, `drift_package_render_dir`, `drift_package_install_dir`, `drift_package_target_dir`, and `drift_package_install_method`.
-   * Notably, `_dry_run_skip_hook_spec` also executes **inside** this scope so `shutil.which` checks for `SYSTEM_BINARY` reflect package-modified `PATH`.
-2. **Inner Scope (`env_scope(_build_hook_runtime_envs(...), overwrite=True)`)**:
+1. **Base Layer (`_build_base_hook_env`, gated on `exec_flags.load_envs`)**:
+   * When `load_envs=True`, computes `impact.full_env(os.environ)` across all 6 environment tiers (`[env.override]` > Package/System Facts > Ambient/CLI > Secrets > `[env.default]` > `[env.fallback]`), including `drift_package_*` facts, along with `secret_keys = impact.secret_keys` for debug log redaction; when `load_envs=False`, uses `(dict(os.environ), frozenset())`.
+   * `_dry_run_skip_hook_spec` and `resolve_execution_command` pass `env` explicitly into `shutil.which(..., path=get_env_path_value(env))` so `SYSTEM_BINARY` lookups reflect package-modified `PATH` without mutating `os.environ`.
+2. **Runtime Hook Layer (`_build_hook_runtime_envs`, merged on top as `exec_env = {**base_env, **env_injections}`)**:
    * **Tier 2.5 Non-Interactive External Defaults** (`DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS`: `PAGER=cat`, `GIT_PAGER=cat`, `SYSTEMD_PAGER=cat`, `BAT_PAGER=cat`, `DEBIAN_FRONTEND=noninteractive`, `CI=true`): Injected when `exec_flags.inject_non_interactive_envs=True`, filtered by `k not in spec.ctx.override_env_keys` so explicit package `[env.override]` values are **never** clobbered.
    * **Tier 2 Runtime Hook Facts** (always injected unconditionally):
      * `drift_hook = "1"`
      * `drift_non_interactive = "1"`
      * `drift_hook_name = spec.hook_name`
      * `drift_hook_tier = spec.tier.value`
+   * **Consolidated Masked Debug Logging**: `run_command(..., env=exec_env, mask_env_keys=secret_keys)` emits a single `[External] Env diff (...)` DEBUG summary showing only keys added/updated/removed relative to `os.environ` with `secret_keys` redacted as `****`.
 
 ### 5.4 Cross-Platform Interpreter Resolution (`resolve_execution_command`)
 
@@ -416,7 +415,7 @@ Inside `execute_hook_spec`, two nested environment scopes activate before spawni
 ### 6.4 Pipeline Integration Points
 
 * **Render (`src/drift/render/render_package.py`)**:
-  * Enters outer `pkg_config.package_envs()` and derives `scoped_flags = hook_flags.with_overrides(load_envs=False)` to avoid re-scoping environments on every inner hook.
+  * Passes `env_impact` explicitly into DAG digestion (zero `os.environ` mutation) and delegates hook env construction directly to `execute_hook_spec` / `execute_source_hook_spec`.
   * Calls `pkg_config.evaluate_requirements(...)` $\to$ `trigger_probe` (`raise_on_error=False`); on cold `SKIPPED`, cleans up any newly created `render/<pkg>/` stub.
   * Calls `trigger_prepare_source`; if it returns `SUCCESS`, re-runs Phase 1 config compilation and Phase 2 `render_hooks` so dynamically generated source files and configs are picked up before Phase 3 payload rendering.
   * Calls `trigger_post_render` (in `PackageTier.RENDER`) after Phase 3 payload digestion.

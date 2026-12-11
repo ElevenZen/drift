@@ -2995,6 +2995,251 @@ post_render = "drift_hooks/dyn_post.sh"
         )
         self.assertEqual(multi_res.hook_path, f"{script_a.as_posix()}; {script_b.as_posix()}")
 
+    def test_lifecycle_hook_zero_os_environ_mutation_path_lookup_and_masked_debug_log(self) -> None:
+        """Verifies hooks resolve custom PATH binaries, never mutate parent os.environ, and emit one masked Env diff debug log."""
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.core.constants import set_test_mode
+        from drift.hooks.lifecycle_hooks import execute_hook_spec, execute_source_hook_spec
+
+        custom_bin_dir = self.drift_root / "custom_hook_bin"
+        custom_bin_dir.mkdir(parents=True, exist_ok=True)
+        if sys.platform == "win32":
+            bin_name = "drift_custom_hook_tool.cmd"
+            bin_path = custom_bin_dir / bin_name
+            bin_path.write_text(
+                "@echo off\n"
+                "if \"%HOOK_API_TOKEN%\"==\"hook_secret_xyz_789\" (\n"
+                "  echo TOOL_RAN=%CUSTOM_HOOK_VAR%^|SECRET_MATCH^|%drift_hook_name%\n"
+                ") else (\n"
+                "  echo TOOL_RAN=%CUSTOM_HOOK_VAR%^|SECRET_MISMATCH^|%drift_hook_name%\n"
+                ")\n",
+                encoding="utf-8",
+            )
+        else:
+            bin_name = "drift_custom_hook_tool"
+            bin_path = custom_bin_dir / bin_name
+            bin_path.write_text(
+                "#!/bin/sh\n"
+                "if [ \"${HOOK_API_TOKEN}\" = \"hook_secret_xyz_789\" ]; then\n"
+                "  echo \"TOOL_RAN=${CUSTOM_HOOK_VAR}|SECRET_MATCH|${drift_hook_name}\"\n"
+                "else\n"
+                "  echo \"TOOL_RAN=${CUSTOM_HOOK_VAR}|SECRET_MISMATCH|${drift_hook_name}\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            bin_path.chmod(0o755)
+
+        pkg_src = self.drift_root / "src" / "pkg_zero_env_mut"
+        pkg_src.mkdir(parents=True, exist_ok=True)
+        augmented_path = f"{custom_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        (pkg_src / "drift_package.toml").write_text(
+            '[package]\nname = "pkg_zero_env_mut"\n'
+            '[env.override]\n'
+            'CUSTOM_HOOK_VAR = "from_override"\n'
+            f'PATH = "{augmented_path.replace(chr(92), chr(92) * 2)}"\n'
+            '[env.secrets]\n'
+            'HOOK_API_TOKEN = "hook_secret_xyz_789"\n'
+            '[hooks]\n'
+            f'post_install = "{bin_name}"\n'
+            f'prepare_source = "{bin_name}"\n',
+            encoding="utf-8",
+        )
+
+        pkg_cfg = PackageConfig.from_source_dir(pkg_src, self.workspace_config)
+        spec_install = pkg_cfg.hooks.specs["post_install"]
+        spec_src = pkg_cfg.hooks.specs["prepare_source"]
+        orig_path = os.environ.get("PATH")
+
+        # 1. Dry-run preflight resolves SYSTEM_BINARY from package PATH without mutating parent os.environ
+        dry_res = execute_hook_spec(spec_install, flags=HookExecFlags(dry_run=True, streaming=False))
+        self.assertEqual(dry_res.status, "SKIPPED")
+        self.assertEqual(os.environ.get("PATH"), orig_path)
+        self.assertNotIn("CUSTOM_HOOK_VAR", os.environ)
+        self.assertNotIn("HOOK_API_TOKEN", os.environ)
+
+        # 2. Live execution via execute_source_hook_spec passes explicit env= with zero parent os.environ mutation
+        parent_env_snapshot_during_run = {}
+        real_run_command = __import__("drift.utils.process_utils", fromlist=["run_command"]).run_command
+
+        def _spy_run_command(cmd, *args, **kwargs):
+            parent_env_snapshot_during_run["CUSTOM_HOOK_VAR"] = os.environ.get("CUSTOM_HOOK_VAR")
+            parent_env_snapshot_during_run["HOOK_API_TOKEN"] = os.environ.get("HOOK_API_TOKEN")
+            parent_env_snapshot_during_run["drift_hook"] = os.environ.get("drift_hook")
+            parent_env_snapshot_during_run["PATH"] = os.environ.get("PATH")
+            return real_run_command(cmd, *args, **kwargs)
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), \
+                 patch("drift.hooks.lifecycle_hooks.run_command", side_effect=_spy_run_command):
+                with self.assertLogs("drift", level="DEBUG") as cm_logs:
+                    live_res = execute_source_hook_spec(
+                        pkg_cfg.hooks,
+                        spec_src,
+                        flags=HookExecFlags(streaming=False),
+                    )
+            self.assertEqual(live_res.status, "SUCCESS")
+            self.assertIn("TOOL_RAN=from_override|SECRET_MATCH|prepare_source", live_res.stdout)
+
+            # Parent os.environ stayed 100% untouched even while hook subprocess was being launched
+            self.assertIsNone(parent_env_snapshot_during_run["CUSTOM_HOOK_VAR"])
+            self.assertIsNone(parent_env_snapshot_during_run["HOOK_API_TOKEN"])
+            self.assertIsNone(parent_env_snapshot_during_run["drift_hook"])
+            self.assertEqual(parent_env_snapshot_during_run["PATH"], orig_path)
+
+            # Consolidated masked debug log emitted once, zero raw secret leak, zero per-var load/unload spam
+            log_text = "\n".join(cm_logs.output)
+            diff_lines = [l for l in cm_logs.output if "[External] Env diff" in l]
+            self.assertEqual(len(diff_lines), 1)
+            self.assertIn("'HOOK_API_TOKEN': '****'", diff_lines[0])
+            self.assertIn("'CUSTOM_HOOK_VAR': 'from_override'", diff_lines[0])
+            self.assertIn("'drift_hook': '1'", diff_lines[0])
+            self.assertNotIn("hook_secret_xyz_789", log_text)
+            self.assertNotIn("Environment variable loaded:", log_text)
+            self.assertNotIn("Environment variable unloaded:", log_text)
+        finally:
+            set_test_mode(True, enable_logging=False)
+
+    def test_hook_secret_override_overlap_pager_collision_and_empty_env_path(self) -> None:
+        """Verifies secret+override & PAGER Tier 2.5 collision masking across reload, load_envs=False, and explicit env={} PATH lookup."""
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.config.package_hooks import HookCommand
+        from drift.config.workspace_config import WorkspaceConfig
+        from drift.core.constants import set_test_mode
+        from drift.core.exceptions import HookBinaryMissingError
+        from drift.hooks.lifecycle_hooks import execute_hook_spec, resolve_execution_command
+        from drift.render.render_package import render_package
+
+        # 1. Configure workspace secrets.env and package with secret+override + Tier 2.5 PAGER/GIT_PAGER collisions
+        cfg_dir = self.drift_root / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "secrets.env").write_text(
+            "WS_HOOK_SEC=ws_hook_raw_111\n",
+            encoding="utf-8",
+        )
+        (cfg_dir / "drift_workspace.toml").write_text(
+            '[workspace]\n'
+            '[packages.enable]\n'
+            'pkg_hook_overlap = true\n'
+            '[secrets]\n'
+            'secrets_file = "secrets.env"\n',
+            encoding="utf-8",
+        )
+        ws_cfg = WorkspaceConfig.from_workspace_dir(self.drift_root)
+
+        pkg_src = self.drift_root / "src" / "pkg_hook_overlap"
+        hooks_dir = pkg_src / "drift_hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        py_exe = Path(sys.executable).as_posix()
+        check_script = hooks_dir / "check_env.py"
+        check_script.write_text(
+            "import os\n"
+            "print(\n"
+            "    'WS=' + ('OK' if os.environ.get('WS_HOOK_SEC') == 'ws_override_val' else os.environ.get('WS_HOOK_SEC', 'UNSET'))\n"
+            "    + '|PKG=' + ('OK' if os.environ.get('PKG_HOOK_SEC') == 'pkg_override_val' else os.environ.get('PKG_HOOK_SEC', 'UNSET'))\n"
+            "    + '|PAGER=' + ('OK' if os.environ.get('PAGER') == 'override_pager_val' else os.environ.get('PAGER', 'UNSET'))\n"
+            "    + '|GIT_PAGER=' + os.environ.get('GIT_PAGER', 'UNSET')\n"
+            ")\n",
+            encoding="utf-8",
+        )
+        (pkg_src / "drift_package.toml").write_text(
+            '[package]\nname = "pkg_hook_overlap"\n'
+            '[env.secrets]\n'
+            'PKG_HOOK_SEC = "pkg_hook_raw_222"\n'
+            'PAGER = "secret_pager_raw_333"\n'
+            'GIT_PAGER = "secret_git_pager_444"\n'
+            '[env.override]\n'
+            'WS_HOOK_SEC = "ws_override_val"\n'
+            'PKG_HOOK_SEC = "pkg_override_val"\n'
+            'PAGER = "override_pager_val"\n'
+            '[hooks]\n'
+            f'post_install = "{py_exe} {check_script.as_posix()}"\n',
+            encoding="utf-8",
+        )
+
+        # Render package and reload compiled .drift/drift_package.toml (mirroring staged install/ reload)
+        render_res = render_package(ws_cfg, pkg_src)
+        self.assertEqual(render_res.status, "SUCCESS")
+        reloaded_cfg = PackageConfig.from_render_dir(ws_cfg.render_path / "pkg_hook_overlap", ws_cfg)
+        reloaded_spec = reloaded_cfg.hooks.specs["post_install"]
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"WS_HOOK_SEC", "PKG_HOOK_SEC", "GIT_PAGER"}
+        }
+        clean_env["PAGER"] = "host_pager_raw"
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch.dict(os.environ, clean_env, clear=True), \
+                 patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with self.assertLogs("drift", level="DEBUG") as cm_logs:
+                    live_res = execute_hook_spec(reloaded_spec, flags=HookExecFlags(streaming=False))
+            self.assertEqual(live_res.status, "SUCCESS")
+            # Runtime: Tier 1 override wins for WS_HOOK_SEC, PKG_HOOK_SEC, and PAGER (not clobbered to 'cat'),
+            # while Tier 2.5 GIT_PAGER='cat' beats Tier 4 [env.secrets].
+            self.assertIn("WS=OK|PKG=OK|PAGER=OK|GIT_PAGER=cat", live_res.stdout)
+
+            log_text = "\n".join(cm_logs.output)
+            diff_lines = [l for l in cm_logs.output if "[External] Env diff" in l]
+            self.assertEqual(len(diff_lines), 1, diff_lines)
+            for masked_key in ("WS_HOOK_SEC", "PKG_HOOK_SEC", "PAGER", "GIT_PAGER"):
+                self.assertIn(f"'{masked_key}': '****'", diff_lines[0])
+            for forbidden in (
+                "ws_hook_raw_111",
+                "ws_override_val",
+                "pkg_hook_raw_222",
+                "pkg_override_val",
+                "host_pager_raw",
+                "secret_pager_raw_333",
+                "override_pager_val",
+                "secret_git_pager_444",
+            ):
+                self.assertNotIn(forbidden, log_text)
+        finally:
+            set_test_mode(True, enable_logging=False)
+
+        # 2. load_envs=False leaves package overrides & secrets unset in child while keeping host os.environ clean
+        no_env_res = execute_hook_spec(
+            reloaded_spec,
+            flags=HookExecFlags(streaming=False, load_envs=False),
+        )
+        self.assertEqual(no_env_res.status, "SUCCESS")
+        self.assertIn("WS=UNSET|PKG=UNSET|", no_env_res.stdout)
+        self.assertNotIn("WS_HOOK_SEC", os.environ)
+        self.assertNotIn("PKG_HOOK_SEC", os.environ)
+
+        # 3. resolve_execution_command with explicit env={} must NOT fall back to host os.environ["PATH"]
+        probe_bin_dir = self.drift_root / "probe_empty_env_bin"
+        probe_bin_dir.mkdir(parents=True, exist_ok=True)
+        probe_bin_name = "drift_probe_path_tool.cmd" if sys.platform == "win32" else "drift_probe_path_tool"
+        probe_bin_path = probe_bin_dir / probe_bin_name
+        probe_bin_path.write_text("@echo off\necho ok\n" if sys.platform == "win32" else "#!/bin/sh\necho ok\n", encoding="utf-8")
+        if sys.platform != "win32":
+            probe_bin_path.chmod(0o755)
+
+        bin_cmd = HookCommand.from_tokens(
+            raw_cmd=probe_bin_name,
+            tokens=(probe_bin_name,),
+            hook_name="post_install",
+            tier=PackageTier.RENDER,
+            ctx=reloaded_cfg.ctx,
+        )
+        with patch.dict(os.environ, {"PATH": f"{probe_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}, clear=False):
+            resolved_none, _ = resolve_execution_command(bin_cmd, hook_name="post_install", env=None)
+            self.assertEqual(resolved_none.resolve(), probe_bin_path.resolve())
+            with self.assertRaises(HookBinaryMissingError):
+                resolve_execution_command(bin_cmd, hook_name="post_install", env={})
+            resolved_explicit, _ = resolve_execution_command(
+                bin_cmd,
+                hook_name="post_install",
+                env={"PATH": str(probe_bin_dir)},
+            )
+            self.assertEqual(resolved_explicit.resolve(), probe_bin_path.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

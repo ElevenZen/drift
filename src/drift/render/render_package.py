@@ -438,8 +438,8 @@ def _evaluate_requirements_and_prepare_source(
     1. `[package.requirements]` and `[hooks]` live inside compiled `drift_package[.envst].toml` / `drift_package.py`
        (Phase 1), and `probe` / `prepare_source` scripts in `drift_hooks/` may be templates (Phase 2).
     2. Declarative `[package.requirements]` checks genuine host facts and host startup `os.environ` without
-       `package_envs()` mutation, while `probe` and `prepare_source` activate `package_envs()` internally
-       via `hook_flags` (`load_envs=True`).
+       mutating `os.environ`, while `probe` and `prepare_source` build explicit subprocess `env=` dicts
+       internally via `hook_flags` (`load_envs=True`).
     3. When `prepare_source` executes (`prep_res.status == "SUCCESS"`), it may dynamically generate or
        mutate config files or hook scripts in `src/<pkg>/`, requiring a second Phase 1 + Phase 2 pass
        before Phase 3 payload rendering begins.

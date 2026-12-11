@@ -86,7 +86,7 @@
 * `interpolate_config_dict(data: Dict[str, Any], env: Mapping[str, str], exclude_keys=None, error_cls=ConfigError) -> Dict[str, Any]`: Recursively interpolates `${VAR}` across parsed config dictionaries.
 * `python_envsubst(template_content: str, error_cls: Type[DriftError], env: Optional[Mapping[str, str]] = None) -> str`: Pure-Python `envsubst` supporting `$VAR`, `${VAR}`, and `\$` / `\${` escaping.
 * `extract_var_refs(value: str) -> FrozenSet[str]`: Extracts unescaped `$VAR` / `${VAR}` reference names using `ENV_VAR_PATTERN` (shared by Kahn's env DAG sort and built-in `internal` render engine variable projection).
-* `get_env_path_value(env_map: Mapping[str, str]) -> str`: Extracts `"PATH"` (case-insensitively on Windows, returning `""` when absent so `shutil.which(..., path=...)` never silently falls back to host `os.environ["PATH"]`).
+* `get_env_path_value(env_map: Mapping[str, str], *, case_insensitive: Optional[bool] = None) -> str`: Extracts `"PATH"` (case-insensitively on Windows or when `case_insensitive=True`, returning `""` when absent so `shutil.which(..., path=...)` never silently falls back to host `os.environ["PATH"]`).
 * `read_plain_secrets_file(file_path: Path, required: bool = False) -> Dict[str, str]`, `parse_env_text(content: str, strict: bool = False, source_desc: str = "env") -> Dict[str, str]`, `parse_env_file(file_path: Path) -> Dict[str, str]`, `env_scope(...)`.
 
 ### [`toml_edit.py`](toml_edit.py) — Format-Preserving TOML Text Editing
@@ -124,7 +124,8 @@
 
 ### [`process_utils.py`](process_utils.py), [`host_facts.py`](host_facts.py), [`editor_utils.py`](editor_utils.py) & [`python_hook_utils.py`](python_hook_utils.py)
 * `decode_process_stream(val: Optional[Union[str, bytes]], encoding: str = "utf-8") -> str`: Normalizes optional `str` or `bytes` process output into a decoded string.
-* `run_command(cmd, cwd=None, env=None, check=True, capture_output=True, text=True, timeout=None, encoding=None, ...)`: Unified subprocess runner with UTF-8/encoding handling, debug logging, and Windows PATH shell resolution (`_resolve_windows_shell_executable` covering `bash`, `zsh`, `fish`, `nu`, `pwsh`, `powershell`).
+* `format_subprocess_env_diff(effective_env, base_env=None, mask_keys=()) -> Optional[str]`: Computes a single sorted, secret-masked `[External] Env diff (...)` summary of added/updated/removed keys relative to `base_env` (case-insensitive on Windows), returning `None` when unchanged.
+* `run_command(cmd, sudo=False, streaming=False, suppress_output=False, mask_env_keys=(), **kwargs)`: Unified `shell=False` subprocess runner with UTF-8/encoding handling, Windows PATH shell resolution (`_resolve_windows_shell_executable` via `get_env_path_value(..., case_insensitive=True)` covering `bash`, `zsh`, `fish`, `nu`, `pwsh`, `powershell`), consolidated masked `[External] Env diff` debug logging when `env` is supplied, and ANSI stream cleanup.
 * `has_admin_privileges() -> bool` & `assert_can_escalate(packages=(), operation=None) -> None`: Checks root/Admin privileges or passwordless/cached `sudo` capability (identifying the packages requiring sudo in logs and errors); raises `AdminPrivilegeError` / `PermissionError` on failure.
 * `SystemFacts`, `init_system_facts() -> Dict[str, str]`, `get_cached_system_facts() -> Dict[str, str]`: Probes and caches `drift_os`, `drift_arch`, `drift_distro`, `drift_hostname`, `drift_user`, and `drift_ip_addresses` without mutating `os.environ`.
 * `launch_single_file_editor(file_path: Path) -> None` & `launch_side_by_side_editor(file_pairs: Sequence[Tuple[Path, Path]]) -> None`: Launches `$VISUAL` / `$EDITOR` (`<editor> <left> -c "vert diffsplit <right>"` for Neovim/Vim, `code` / `codium` / `code-oss` / `code-insiders` `--wait --diff`, `emacs --eval '(ediff-files ...)'`).
@@ -135,7 +136,7 @@
 ## 4. Local Invariants & Modification Rules
 1. **3-State Path Discipline**: Centralize all relative/partial/absolute path classification through `check_is_relative_path(p)` (**State 1**), `check_is_partially_anchored_path(p)` (**State 2**), and `check_is_absolute_path(p)` (**State 3**). Never treat `bool(p.anchor)` as "is absolute" — on hybrid paths, reject `check_is_partially_anchored_path(p)` first and branch on `check_is_absolute_path(p)`.
 2. **Host Directory Deletion Safety**: `remove_file_or_empty_dir` must never recursively delete non-empty directories (`rmdir` only); recursive `remove_tree` is restricted to internal workspace/sandbox directories or explicitly confirmed source deletions.
-3. **Zero Ambient `os.environ` Pollution**: `init_system_facts`, `resolve_env_configs`, and `execute_python_hook` must never mutate `os.environ` directly; only `EnvImpact.scope()` / `env_scope()` may temporarily scope environment variables.
+3. **Zero Ambient `os.environ` Pollution**: Drift's entire runtime pipeline (`init_system_facts`, `resolve_env_configs`, `execute_python_hook`, template rendering, and lifecycle hook execution) never mutates process-global `os.environ` — child processes receive explicit `env=` dicts via `EnvImpact.full_env(os.environ)` with consolidated masked `format_subprocess_env_diff` debug logging (`EnvImpact.scope()` and `env_scope()` remain strictly as public library helpers).
 
 ---
 

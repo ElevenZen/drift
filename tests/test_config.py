@@ -981,7 +981,9 @@ class TestConfigClasses(unittest.TestCase):
                 execute_hook_command(
                     cmd=["/scripts/setup.sh"],
                     cwd=Path("/opt/app"),
-                    timeout_seconds=60
+                    timeout_seconds=60,
+                    env={"FOO": "bar"},
+                    mask_env_keys=frozenset({"SECRET"}),
                 )
                 mock_run.assert_called_with(
                     ["/scripts/setup.sh"],
@@ -989,7 +991,9 @@ class TestConfigClasses(unittest.TestCase):
                     text=True,
                     encoding="utf-8",
                     timeout=60,
-                    streaming=True
+                    streaming=True,
+                    env={"FOO": "bar"},
+                    mask_env_keys=frozenset({"SECRET"}),
                 )
 
             mock_run.reset_mock()
@@ -1009,7 +1013,9 @@ class TestConfigClasses(unittest.TestCase):
                     text=True,
                     encoding="gbk",
                     timeout=60,
-                    streaming=False
+                    streaming=False,
+                    env=None,
+                    mask_env_keys=(),
                 )
 
     def test_check_sudo_and_root_windows(self) -> None:

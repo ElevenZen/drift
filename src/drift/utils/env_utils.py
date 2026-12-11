@@ -105,7 +105,7 @@ from typing import (
 
 from ..core.exceptions import ConfigError, DriftError
 from ..core.mixins import AlwaysTruthy
-from .func_utils import branch, star_filter
+from .func_utils import branch, choose, star_filter
 from .host_facts import get_cached_system_facts
 
 logger = logging.getLogger(__name__)
@@ -255,10 +255,18 @@ class EnvResolve(AlwaysTruthy):
         return set(self.impact.secret_keys)
 
 
-def get_env_path_value(env_map: Mapping[str, str]) -> str:
-    """Returns the `PATH` value from `env_map` (case-insensitively on Windows), defaulting to `""`."""
-    if sys.platform == "win32":
-        return next((v for k, v in env_map.items() if k.upper() == "PATH"), "")
+def get_env_path_value(
+    env_map: Mapping[str, str],
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> str:
+    """Returns the `PATH` value from `env_map` (case-insensitively on Windows or when `case_insensitive=True`), defaulting to `""`."""
+    ignore_case = choose(case_insensitive is None, sys.platform == "win32", bool(case_insensitive))
+    if ignore_case:
+        return next(
+            map(lambda kv: kv[1], star_filter(lambda k, _v: k.upper() == "PATH", env_map.items())),
+            "",
+        )
     return env_map.get("PATH", "")
 
 

@@ -15,16 +15,18 @@ Pipeline Architecture:
           - POSIX:   `sudo -v` (fallback `sudo true`) if euid != 0 -> PermissionError
 
     Command Execution:
-        run_command(cmd, sudo, streaming, suppress_output, **kwargs)
+        run_command(cmd, sudo, streaming, suppress_output, mask_env_keys, **kwargs)
           1. Validates `isinstance(cmd, list)` and enforces `shell=False`
           2. Elevation (when sudo=True):
                - Windows: has_admin_privileges() -> AdminPrivilegeError if not elevated
                - POSIX:   prepends "sudo" when not already root
           3. Windows process normalization (win32 only):
                - _resolve_windows_shell_executable(cmd, env)
-                   -> _find_windows_shell_executable(shell_stem, path_env) via effective PATH
+                   -> _find_windows_shell_executable(shell_stem, path_env) via get_env_path_value
                - normalize_windows_drift_env(base_env) -> lowercase `drift_*` keys
-          4. Execution mode:
+          4. Consolidated env-diff debug logging (when env is provided and DEBUG enabled):
+               - format_subprocess_env_diff(effective_env, base_env, mask_keys)
+          5. Execution mode:
                - streaming=True:  inherits stdio directly (interactive / real-time)
                - streaming=False: capture_output=True -> debug logging via format_output()
                                   + ANSI cleanup on stdout/stderr via clean_stream_val()
@@ -41,7 +43,7 @@ Layers (ordered bottom-up by dependency):
         - format_output(stream_val) -> Optional[str]:
           Strips ANSI codes and trailing whitespace, returning None when blank
 
-    Layer 2: Privilege Guards & Windows Process Normalization
+    Layer 2: Privilege Guards, Env-Diff Formatting & Windows Process Normalization
         - Privilege Checks:
             * has_admin_privileges() -> bool (IsUserAnAdmin on Windows, euid == 0 on POSIX)
             * assert_can_escalate(packages=(), operation=None) -> None (pre-flight Admin/sudo authentication probe)
@@ -52,11 +54,13 @@ Layers (ordered bottom-up by dependency):
             * _resolve_windows_shell_executable(cmd, env) -> List[str]
             * normalize_windows_drift_env(base_env) -> Dict[str, str]:
               Lowercases all `drift_*` keys into a case-preserving dict for child processes
+            * format_subprocess_env_diff(effective_env, base_env, mask_keys) -> Optional[str]:
+              Computes a single masked summary of env additions/updates/removals relative to base_env
 
     Layer 3: Unified Subprocess Execution
-        - run_command(cmd, sudo, streaming, suppress_output, **kwargs) -> CompletedProcess:
+        - run_command(cmd, sudo, streaming, suppress_output, mask_env_keys, **kwargs) -> CompletedProcess:
           Executes `shell=False` commands in streaming or captured mode with elevation,
-          Windows normalization, debug logging, and ANSI cleanup
+          Windows normalization, masked env-diff debug logging, and ANSI cleanup
 ===============================================================================
 """
 
@@ -67,9 +71,11 @@ import shlex
 import logging
 import subprocess
 import shutil
-from typing import Optional, Union, List, Dict, Mapping, Any, FrozenSet, Sequence, Tuple
+from itertools import starmap
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .func_utils import branch, choose, star_filter, when_not_none
+from .env_utils import get_env_path_value
+from .func_utils import branch, choose, star_filter, when_none, when_not_none
 
 logger = logging.getLogger(__name__)
 
@@ -235,10 +241,7 @@ def _resolve_windows_shell_executable(
     stem = choose(head_lower.endswith(".exe"), head_lower[:-4], head_lower)
     if stem not in _WINDOWS_SHELL_STEMS:
         return cmd
-    path_env = when_not_none(
-        env,
-        lambda m: next(map(lambda kv: kv[1], star_filter(lambda k, _v: k.upper() == "PATH", m.items())), None),
-    )
+    path_env = when_not_none(env, lambda m: get_env_path_value(m, case_insensitive=True))
     resolved_exe = _find_windows_shell_executable(stem, path_env=path_env)
     return branch(
         resolved_exe is not None,
@@ -270,12 +273,69 @@ def normalize_windows_drift_env(
         ))
 
 
+def format_subprocess_env_diff(
+    effective_env: Mapping[str, str],
+    base_env: Optional[Mapping[str, str]] = None,
+    mask_keys: Iterable[str] = (),
+) -> Optional[str]:
+    """Formats a single masked summary of environment additions, updates, and removals relative to base_env.
+
+    Returns None when effective_env introduces no changes relative to base_env (comparing keys
+    case-insensitively on Windows so pure casing normalization is ignored). Values for keys in
+    `mask_keys` are replaced with `'****'`.
+    """
+    base: Mapping[str, str] = when_none(base_env, lambda: os.environ)
+    canon: Callable[[str], str] = choose(sys.platform == "win32", str.upper, lambda k: k)
+
+    base_by_canon: Dict[str, Tuple[str, str]] = dict(
+        starmap(lambda k, v: (canon(k), (k, str(v))), base.items())
+    )
+    eff_by_canon: Dict[str, Tuple[str, str]] = dict(
+        starmap(lambda k, v: (canon(k), (k, str(v))), effective_env.items())
+    )
+    mask_canon: FrozenSet[str] = frozenset(map(canon, mask_keys))
+
+    def _display(key: str, val: str) -> str:
+        return choose(canon(key) in mask_canon, "****", val)
+
+    added: Dict[str, str] = dict(sorted(starmap(
+                lambda _ck, kv: (kv[0], _display(kv[0], kv[1])),
+                star_filter(lambda ck, _kv: ck not in base_by_canon, eff_by_canon.items()),
+            )))
+    updated: Dict[str, str] = dict(sorted(starmap(
+                lambda _ck, kv: (kv[0], _display(kv[0], kv[1])),
+                star_filter(
+                    lambda ck, kv: ck in base_by_canon and base_by_canon[ck][1] != kv[1],
+                    eff_by_canon.items(),
+                ),
+            )))
+    removed: List[str] = sorted(starmap(
+            lambda _ck, kv: kv[0],
+            star_filter(lambda ck, _kv: ck not in eff_by_canon, base_by_canon.items()),
+        ))
+
+    if not added and not updated and not removed:
+        return None
+
+    counts: Tuple[str, ...] = tuple(filter(None, (
+                choose(bool(added), f"+{len(added)} added", None),
+                choose(bool(updated), f"~{len(updated)} updated", None),
+                choose(bool(removed), f"-{len(removed)} removed", None),
+            )))
+    diff_payload: Dict[str, Any] = dict(star_filter(
+            lambda _label, entries: bool(entries),
+            (("added", added), ("updated", updated), ("removed", removed)),
+        ))
+    return f"[External] Env diff ({', '.join(counts)}): {diff_payload}"
+
+
 def run_command(
     cmd: List[str],
     sudo: bool = False,
     streaming: bool = False,
     suppress_output: bool = False,
-    **kwargs: Any
+    mask_env_keys: Iterable[str] = (),
+    **kwargs: Any,
 ) -> "subprocess.CompletedProcess[Any]":
     """Executes a command via subprocess with logging, ANSI cleanup, and optional privilege elevation.
 
@@ -294,6 +354,9 @@ def run_command(
         typing into interactive editor sessions, sudo passwords, or hook scripts). Consequently,
         CompletedProcess.stdout and CompletedProcess.stderr will be None. Supports standard timeout parameter,
         raising subprocess.TimeoutExpired on timeout.
+
+    When `env` is passed via `kwargs` and DEBUG logging is enabled, emits a single consolidated
+    `[External] Env diff ...` summary masking any keys listed in `mask_env_keys` as `'****'`.
     """
     if not isinstance(cmd, list):
         raise TypeError(f"run_command expects cmd to be a list of strings (List[str]), got {type(cmd).__name__}.")
@@ -314,12 +377,18 @@ def run_command(
     kwargs["shell"] = False
 
     if sys.platform == "win32":
-        # Lifecycle hooks has their command been resolved before, this is for other external command calls.
+        # Resolve bare shell stems against effective PATH and lowercase drift_* keys for Windows child processes.
         cmd = _resolve_windows_shell_executable(cmd, env=kwargs.get("env"))
         kwargs["env"] = normalize_windows_drift_env(kwargs.get("env"))
 
     cmd_str = shlex.join(cmd)
     logger.debug(f"[External]  {cmd_str}")
+
+    effective_env = kwargs.get("env")
+    if effective_env is not None and logger.isEnabledFor(logging.DEBUG):
+        env_diff_msg = format_subprocess_env_diff(effective_env, mask_keys=mask_env_keys)
+        if env_diff_msg is not None:
+            logger.debug(env_diff_msg)
 
     if streaming:
         params: Any = {"check": True}

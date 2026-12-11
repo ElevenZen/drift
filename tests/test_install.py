@@ -664,12 +664,17 @@ class TestInstallRepo(unittest.TestCase):
         registry = load_state_registry(state_file)
 
         captured_envs = {}
+        parent_os_env_during_hook = {}
         def mock_run_cmd(cmd, **kwargs):
-            captured_envs["drift_package_name"] = os.environ.get("drift_package_name")
-            captured_envs["drift_package_target_dir"] = os.environ.get("drift_package_target_dir")
-            captured_envs["drift_package_install_method"] = os.environ.get("drift_package_install_method")
-            captured_envs["drift_hook_name"] = os.environ.get("drift_hook_name")
-            captured_envs["drift_hook_tier"] = os.environ.get("drift_hook_tier")
+            passed_env = kwargs.get("env") or {}
+            captured_envs["drift_package_name"] = passed_env.get("drift_package_name")
+            captured_envs["drift_package_target_dir"] = passed_env.get("drift_package_target_dir")
+            captured_envs["drift_package_install_method"] = passed_env.get("drift_package_install_method")
+            captured_envs["drift_hook_name"] = passed_env.get("drift_hook_name")
+            captured_envs["drift_hook_tier"] = passed_env.get("drift_hook_tier")
+            # Parent process os.environ must remain completely untouched even during hook invocation
+            parent_os_env_during_hook["drift_package_name"] = os.environ.get("drift_package_name")
+            parent_os_env_during_hook["drift_hook_name"] = os.environ.get("drift_hook_name")
             from unittest.mock import MagicMock
             res = MagicMock()
             res.returncode = 0
@@ -686,14 +691,16 @@ class TestInstallRepo(unittest.TestCase):
                 options=InstallOptions(resolve_symlinks=False, force=True)
             )
 
-        # Verifies workspace_config default target directory and hook identity envs were properly passed
+        # Verifies workspace_config default target directory and hook identity envs were properly passed via env=
         self.assertEqual(captured_envs.get("drift_package_name"), pkg)
         self.assertEqual(captured_envs.get("drift_package_target_dir"), Path(self.system_target_dir).expanduser().as_posix())
         self.assertEqual(captured_envs.get("drift_package_install_method"), "copy")
         self.assertEqual(captured_envs.get("drift_hook_name"), "post_install")
         self.assertEqual(captured_envs.get("drift_hook_tier"), "install")
 
-        # Confirm envs were unloaded cleanly
+        # Confirm parent os.environ was never mutated during or after hook execution
+        self.assertIsNone(parent_os_env_during_hook.get("drift_package_name"))
+        self.assertIsNone(parent_os_env_during_hook.get("drift_hook_name"))
         self.assertNotIn("drift_package_name", os.environ)
         self.assertNotIn("drift_package_target_dir", os.environ)
         self.assertNotIn("drift_package_install_method", os.environ)

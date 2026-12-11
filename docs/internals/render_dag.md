@@ -277,7 +277,7 @@ A single monolithic compilation pass cannot render a package because of strict c
   7. The validated `PackageConfig` model is instantiated.
 
 ### 5.3 Phase 2: Lifecycle & Custom Hooks (`PackageHooksNode`) & In-DAG Permission Architecture
-* **Scope**: Scoped strictly under `with pkg_config.package_envs():` via [`render_hooks()`](../../src/drift/render/render_hooks.py).
+* **Scope**: Compiled via [`render_hooks()`](../../src/drift/render/render_hooks.py), passing `env_impact=hooks.ctx.env_resolve.impact` explicitly into `DigestionContext` so templated hooks render with read-only `env_impact.full_env()` and masked `secret_keys` without mutating process-global `os.environ`.
 * **Compilation**: Translates scripts and templates from `src/<pkg>/drift_hooks/` (excluding `DEFAULT_JUNK_IGNORE_PATTERNS` junk) into `render/<pkg>/.drift/hooks/`.
 * **In-DAG Executable Permission Enforcement (`0o755` on POSIX)**:
   Because [`own_hash`](#1-low-level-disk-hash-own_hash) hashes `st_mode & 0o777`, mutating hook permissions *after* DAG digestion would desynchronize disk modes from `RenderCache` and `render_lock.json` (causing false `SKIP_IDENTICAL` dry-runs and spurious cache misses on the next run). Drift instead enforces both source and destination permissions uniformly inside `Node.digest()` **immediately before `compute_merkle_node_hash()`**:

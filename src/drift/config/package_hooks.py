@@ -30,8 +30,8 @@ Pipeline Architecture:
        │    compilation into the render sandbox.
        └─ trigger(..., tier=RENDER|INSTALL) / trigger_post_render /
             trigger_{pre,post}_{install,update,uninstall}
-            -> delegates directly to execute_hook_spec (which internally scopes
-            `spec.ctx.package_envs` when load_envs=True).
+            -> delegates directly to execute_hook_spec (which builds explicit
+            subprocess `env=` dicts from `spec.ctx.env_resolve.impact` when load_envs=True).
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):

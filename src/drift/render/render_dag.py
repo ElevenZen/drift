@@ -88,7 +88,7 @@ if TYPE_CHECKING:
 from ..core.constants import PACKAGE_CONFIG_FILE_NAME
 from ..core.file_action import FileAction, NormalFileAction, FileActionType, format_action_line
 from .render_cache import NodeHashes
-from ..utils.func_utils import branch
+from ..utils.func_utils import branch, choose
 
 
 def _log_digested_action(action: FileAction, context: "DigestionContext") -> None:
@@ -430,6 +430,11 @@ class EngineOutputFileNode(FileNode[Path]):
                 context.env_impact.full_env,
                 lambda: None,
             )
+            mask_keys = choose(
+                self.engine_config.use_env,
+                context.env_impact.secret_keys,
+                frozenset(),
+            )
             render_template_to_file(
                 engine_config=self.engine_config,
                 drift_root=context.drift_root,
@@ -437,6 +442,7 @@ class EngineOutputFileNode(FileNode[Path]):
                 output_file_path=dst,
                 input_file_path=in_file,
                 env=template_env,
+                mask_env_keys=mask_keys,
             )
             _apply_executable_mode_if_configured(dst, context)
 
