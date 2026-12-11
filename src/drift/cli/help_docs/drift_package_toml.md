@@ -232,16 +232,16 @@ command = "drift_hooks/setup.ps1"
 # render engine names/suffixes, specifying the pre-rendered source name allows Drift to unambiguously
 # detect dependencies and compile inputs in topological DAG order.
 
-# Define a brand new package-scoped render engine:
+# Define a brand new package-scoped render engine (set use_env = false when it reads only %i):
 [render.custom]
 input_file = "config_data.json"
 suffix = "custom"
-render_command = "bash -c 'cat %i %s'"
-# use_env = true
+render_command = "jq -r -f %s %i"
+use_env = false  # Default when omitted is true; false skips env injection & env hashing for pure input-file engines
 
 # Or override only the input_file of a workspace-level engine (inherits suffix, render_command, and use_env):
-# [render.envsubst]
-# input_file = "pkg_env.sh"
+# [render.mustache]
+# input_file = "pkg_vars.envst.json"
 ```
 
 ## 🪝 Lifecycle Hooks Execution Matrix
@@ -393,7 +393,7 @@ When a package defines a `[render.<name>]` table for an engine already defined i
 * **`input_file`**: Overridden by the package's local input file (must reside within `src/<pkg>/`; paths outside are forbidden).
 * **`suffix`**: Inherited from the workspace engine if omitted in the package config.
 * **`render_command`**: Inherited from the workspace engine if omitted in the package config.
-* **`use_env`**: Inherited from the workspace engine if omitted in the package config (defaults to `true`; may be set to `false` on external engines that read only `input_file`).
+* **`use_env`**: Inherited from the workspace engine if omitted in the package config (defaults to `true`; set to `false` on input-file-only external engines such as `mustache %i %s`, `jinja2 %s %i`, `tera --template %s %i`, `jq -r -f %s %i`, or `cue export %i %s` to ignore unrelated env/fact changes, and keep `true` for env-reading tools like external `envsubst`, `gomplate`, or `tera --env`).
 
 ### 2. Multi-Phase Compilation Chain & Sandbox Isolation
 Drift evaluates compilation pipelines across three distinct phases:

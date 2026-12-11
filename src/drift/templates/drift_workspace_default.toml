@@ -98,7 +98,9 @@ input_file = "mustache.envst.json"
 # Files with name "file.mustache.suffix" or "file.mustache" will be rendered using mustache.
 suffix = "mustache"
 render_command = "mustache %i %s"
-# use_env = true  # Default: true; set false for input-file-only external engines to ignore [env] & host fact changes
+# Mustache reads only %i (upstream mustache.envst.json already tracks exact env refs via internal envsubst).
+# Default when omitted is true; false skips env injection & env hashing to avoid cache churn from unrelated [env] & host fact changes.
+use_env = false
 
 [render.jinja2]
 # JSON configuration file as the input to jinja2 template engine.
@@ -109,7 +111,16 @@ input_file = "jinja2.mustache.json"
 # Files with name "file.j2.suffix" or "file.j2" will be rendered using jinja2.
 suffix = "j2"
 render_command = "jinja2 %s %i"
-# use_env = true  # Default: true; set false for input-file-only external engines to ignore [env] & host fact changes
+# Data-file-only jinja2 (%s %i) reads only %i; default when omitted is true.
+use_env = false
+
+# Example: other pure input-file external engines (tera without --env, minijinja-cli, jq, cue, jsonnet)
+# with env injection and env Merkle hashing disabled (upstream .envst input files still track exact env refs):
+# [render.tera]
+# input_file = "tera.envst.json"
+# suffix = "tera"
+# render_command = "tera --template %s %i"
+# use_env = false
 
 # ---------------------------------------------------------------------
 # Workspace Configuration

@@ -126,6 +126,13 @@ class TestInitWorkspace(TestCaseUtilityMixin, unittest.TestCase):
         # Check src directory was created
         self.assertTrue(os.path.isdir(os.path.join(self.drift_root, "src")))
 
+        # Check initialized workspace config parses cleanly with expected default engine use_env settings
+        from drift.config.workspace_config import WorkspaceConfig
+        ws_cfg = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        self.assertTrue(ws_cfg.render_engine_configs["envsubst"].use_env)
+        self.assertFalse(ws_cfg.render_engine_configs["mustache"].use_env)
+        self.assertFalse(ws_cfg.render_engine_configs["jinja2"].use_env)
+
     def test_init_in_non_empty_non_git_directory_raises_error(self) -> None:
         """Verifies that init in a non-empty, non-git directory raises an error."""
         # Create a dummy file to make directory non-empty

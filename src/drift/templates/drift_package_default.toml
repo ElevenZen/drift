@@ -123,5 +123,5 @@ install_method = "{install_method}"  # Options: "symlink" (symlink) or "copy" (p
 # [render.custom]
 # input_file     = "data.json"
 # suffix         = "custom"
-# render_command = "bash -c 'cat %i %s'"
-# use_env        = true   # Default: true; set false for input-file-only external engines to ignore [env] & host fact changes
+# render_command = "jq -r -f %s %i"
+# use_env        = true   # Default when omitted; set false for input-file-only engines (mustache, jinja2, tera, jq, cue) to ignore unrelated [env] & host fact changes

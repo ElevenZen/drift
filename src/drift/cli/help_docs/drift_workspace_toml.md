@@ -134,9 +134,17 @@ suffix = "mustache"
 # Render execution shell command
 render_command = "mustache %i %s"
 
-# Optional: set to false for external engines that read only input_file (%i)
-# so Drift skips injecting resolved env vars and decouples the render cache from env changes.
-# use_env = true
+# Mustache reads only %i (upstream mustache.envst.json already tracks exact env refs via
+# internal envsubst). Default when omitted is true; setting false avoids cache churn from
+# unrelated [env] / host fact changes.
+use_env = false
+
+# Example: other pure input-file external engines (tera without --env, jinja2 %s %i, jq, cue, jsonnet)
+# [render.tera]
+# input_file = "tera.envst.json"
+# suffix = "tera"
+# render_command = "tera --template %s %i"
+# use_env = false
 
 
 # ---------------------------------------------------------------------
@@ -341,7 +349,9 @@ The `[render.<name>]` section defines how templates in `src/` are compiled into 
 * **`suffix`**: The bare alphanumeric template file suffix that triggers this engine (e.g. `suffix = "envst"` matches `*.envst` and `*.envst.<ext>` files).
 * **`input_file`**: An optional data or environment file passed into the compiler. Must reside within the `config/` directory under drift root (paths outside `config/` are forbidden).
 * **`render_command`**: The shell command to execute, where `%i` is replaced by the resolved input file path and `%s` is replaced by the source template path. Use `"internal"` for built-in zero-dependency variable substitution (`[render.envsubst]`).
-* **`use_env`**: Optional boolean (default `true`). Controls whether Drift injects resolved workspace/package environment variables into external engine subprocesses and includes them in the node's Merkle cache hash. Set `use_env = false` for external engines that consume only `input_file` (`%i`) so unrelated environment churn (e.g. host IP changes) does not trigger re-renders; cannot be `false` on built-in `internal` engines.
+* **`use_env`**: Optional boolean (default `true`). Controls whether Drift injects resolved workspace/package environment variables into external engine subprocesses and includes them in the node's Merkle cache hash. Cannot be `false` on built-in `internal` engines.
+  * **Ideal for `use_env = false` (pure input-file compilers)**: External tools driven strictly by `input_file` (`%i`) that never read environment variables — e.g. `mustache %i %s` (logic-less spec with no env syntax; upstream `mustache.envst.json` already tracks exact env refs), `jinja2 %s %i` (standard data-file invocation), `tera --template %s %i` / `minijinja-cli` (without `--env`), `jq -r -f %s %i`, `cue export %i %s`, `jsonnet`, or input-only custom Python/Node scripts. Setting `use_env = false` prevents unrelated env or host IP churn from invalidating their cache.
+  * **Keep default `use_env = true` (env-dependent compilers)**: Built-in `internal` (`python_envsubst`, enforced by schema and automatically denoised via exact referenced variables), external GNU `envsubst` (`bash -c 'envsubst < %s'`), shell scripts expanding `$VAR`, or `gomplate` / `tera --env` templates reading `.Env` / `get_env()`.
 
 ### 2. Multi-Engine DAG Dependency Chaining
 If an engine's `input_file` is itself a template produced by another render engine (for example, `mustache.envst.json` which has the `.envst` suffix of the `envsubst` engine):
