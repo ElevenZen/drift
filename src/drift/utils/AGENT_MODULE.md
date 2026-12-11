@@ -55,7 +55,9 @@
 * `is_temp_file(file_name_or_path: Union[str, Path]) -> bool`: Matches `TEMPORARY_FILE_PATTERNS`.
 * `is_concrete_dir(path: Path) -> bool`: Returns `True` iff `path.is_dir() and not path.is_symlink()`.
 * `is_internal_lock_file(path: Path, base_dir: Optional[Path] = None) -> bool`: Identifies `.drift/render_lock.json`.
-* `check_is_trackable(path: Path, base_dir: Optional[Path] = None) -> bool`: Filters out internal lockfiles, temp files, and concrete directories while keeping symlinks and user files.
+* `is_internal_render_artifact(path: Path, base_dir: Optional[Path] = None) -> bool`: Identifies `.drift/render` and any entries beneath it.
+* `is_render_only_control_path(path: Path, base_dir: Optional[Path] = None) -> bool`: Identifies render-only control-plane artifacts (`.drift/render_lock.json` or `.drift/render/`).
+* `check_is_trackable(path: Path, base_dir: Optional[Path] = None) -> bool`: Filters out render-only control-plane artifacts, temp files, and concrete directories while keeping symlinks and user files.
 * `check_can_symlink() -> bool`: Probes whether the current OS/user can create symlinks.
 
 ### [`file_ops.py`](file_ops.py) — Physical Filesystem Mutations (with Optional `sudo`)
@@ -83,6 +85,7 @@
 * `topological_sort_env(raw_env: Mapping[str, str], error_cls=ConfigError) -> List[str]`: Sorts environment variable keys by `${VAR}` reference dependencies.
 * `interpolate_config_dict(data: Dict[str, Any], env: Mapping[str, str], exclude_keys=None, error_cls=ConfigError) -> Dict[str, Any]`: Recursively interpolates `${VAR}` across parsed config dictionaries.
 * `python_envsubst(template_content: str, error_cls: Type[DriftError], env: Optional[Mapping[str, str]] = None) -> str`: Pure-Python `envsubst` supporting `$VAR`, `${VAR}`, and `\$` / `\${` escaping.
+* `extract_var_refs(value: str) -> FrozenSet[str]`: Extracts unescaped `$VAR` / `${VAR}` reference names using `ENV_VAR_PATTERN` (shared by Kahn's env DAG sort and built-in `internal` render engine variable projection).
 * `get_env_path_value(env_map: Mapping[str, str]) -> str`: Extracts `"PATH"` (case-insensitively on Windows, returning `""` when absent so `shutil.which(..., path=...)` never silently falls back to host `os.environ["PATH"]`).
 * `read_plain_secrets_file(file_path: Path, required: bool = False) -> Dict[str, str]`, `parse_env_text(content: str, strict: bool = False, source_desc: str = "env") -> Dict[str, str]`, `parse_env_file(file_path: Path) -> Dict[str, str]`, `env_scope(...)`.
 

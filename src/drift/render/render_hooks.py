@@ -129,9 +129,9 @@ def render_hooks(
         silent=silent,
         expected_executable_src_paths=expected_executable_srcs,
         expected_executable_dst_paths=expected_executable_dsts,
+        env_impact=pkg_ctx.env_resolve.impact,
     )
 
-    with pkg_ctx.package_envs():
-        digest_render_dag(hooks_root, ctx)
+    digest_render_dag(hooks_root, ctx)
 
     return ctx.result

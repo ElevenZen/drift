@@ -21,11 +21,7 @@ from drift.core.constants import (
 )
 from drift.core.exceptions import HookMissingError, ConfigError
 from drift.config.workspace_config import WorkspaceConfig
-from drift.config.package_config import (
-    PackageConfig,
-    PackageDependencies,
-    PackageDependency,
-)
+from drift.config.package_config import PackageConfig
 from drift.primitives.package_assertions import assert_install_pkg_dirs_clean
 from drift.primitives.stage_repo import (
     run_primitive_4_stage_render_to_install,
@@ -41,7 +37,6 @@ from drift.primitives.stage_repo import (
     StageResult,
 )
 from drift.render.render_package import render_package
-from tests.test_utils import make_package_hooks
 
 
 class TestStageRepo(unittest.TestCase):
@@ -1174,22 +1169,19 @@ class TestStageRepo(unittest.TestCase):
         self.assertEqual(registry.get_package_state(pkg_a), "staged")
 
     def test_assert_packages_stage_ready(self) -> None:
-        """Verifies hook existence, midway transaction state, and install directory cleanliness assertions."""
-        from drift.config.package_config import PackageConfig
+        """Verifies midway transaction state and install directory cleanliness assertions."""
         from drift.core.state_registry import StateRegistry
         from drift.core.exceptions import DriftDetectedError
         import subprocess
 
         # Set up a rendered package
         render_package(self.workspace_config, self.pkg_a_src)
-        meta = PackageConfig.from_render_dir(self.render_dir / "pkg_a", self.workspace_config)
-        pkg_metadata = {"pkg_a": meta}
+        packages = ["pkg_a"]
         registry = StateRegistry()
 
         # 1. Valid clean state passes
         assert_packages_stage_ready(
-            pkg_metadata=pkg_metadata,
-            render_base=self.render_dir,
+            packages=packages,
             install_base=self.install_dir,
             state_registry=registry,
             force=False,
@@ -1199,8 +1191,7 @@ class TestStageRepo(unittest.TestCase):
         registry.set_package_state("pkg_a", "installing")
         with self.assertRaises(RuntimeError) as ctx:
             assert_packages_stage_ready(
-                pkg_metadata=pkg_metadata,
-                render_base=self.render_dir,
+                packages=packages,
                 install_base=self.install_dir,
                 state_registry=registry,
                 force=False,
@@ -1210,8 +1201,7 @@ class TestStageRepo(unittest.TestCase):
 
         # 3. Midway state with force=True bypasses the check
         assert_packages_stage_ready(
-            pkg_metadata=pkg_metadata,
-            render_base=self.render_dir,
+            packages=packages,
             install_base=self.install_dir,
             state_registry=registry,
             force=True,
@@ -1228,8 +1218,7 @@ class TestStageRepo(unittest.TestCase):
 
         with self.assertRaises(DriftDetectedError) as ctx_drift:
             assert_packages_stage_ready(
-                pkg_metadata=pkg_metadata,
-                render_base=self.render_dir,
+                packages=packages,
                 install_base=self.install_dir,
                 state_registry=registry,
                 force=False,
@@ -1238,78 +1227,56 @@ class TestStageRepo(unittest.TestCase):
 
         # 5. Dirty install repo with force=True bypasses the check
         assert_packages_stage_ready(
-            pkg_metadata=pkg_metadata,
-            render_base=self.render_dir,
+            packages=packages,
             install_base=self.install_dir,
             state_registry=registry,
             force=True,
         )
 
     def test_assert_packages_stage_ready_multi_package_aggregation(self) -> None:
-        """Verifies that missing hooks, midway transactions, and dirty directories aggregate all causing packages."""
-        from drift.config.package_config import PackageConfig
+        """Verifies that missing hooks (post-diff), midway transactions, and dirty directories aggregate all causing packages."""
         from drift.core.state_registry import StateRegistry
         from drift.core.exceptions import HookMissingError, MidwayTransactionError, DriftDetectedError
         import subprocess
 
         render_package(self.workspace_config, self.pkg_a_src)
         render_package(self.workspace_config, self.pkg_b_src)
-        meta_a = PackageConfig.from_render_dir(self.render_dir / "pkg_a", self.workspace_config)
-        meta_b = PackageConfig.from_render_dir(self.render_dir / "pkg_b", self.workspace_config)
-        pkg_metadata = {"pkg_a": meta_a, "pkg_b": meta_b}
+        packages = ["pkg_a", "pkg_b"]
         registry = StateRegistry()
 
-        # 1. Missing hook files aggregated across all failing packages
-        from drift.core.constants import PackageTier
-
-        meta_a = PackageConfig.create(
-            package=meta_a.package,
-            ctx=meta_a.ctx,
-            hooks=make_package_hooks(
-                {"post_install": (self.drift_root / "nonexistent" / "missing_a.sh").as_posix()},
-                package_name="pkg_a",
-                tier=PackageTier.RENDER,
-                workspace_config=self.workspace_config,
-            ),
-            tier=meta_a.tier,
+        # 1. Missing hook files aggregated across all failing changed packages in prepare_stage_packages
+        missing_a = (self.drift_root / "nonexistent" / "missing_a.sh").as_posix()
+        missing_b = (self.drift_root / "nonexistent" / "missing_b.sh").as_posix()
+        (self.render_dir / "pkg_a" / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "pkg_a"\nenable_install = true\n\n[hooks]\npost_install = "{missing_a}"\n',
+            encoding="utf-8",
         )
-        meta_b = PackageConfig.create(
-            package=meta_b.package,
-            ctx=meta_b.ctx,
-            hooks=make_package_hooks(
-                {"post_install": (self.drift_root / "nonexistent" / "missing_b.sh").as_posix()},
-                package_name="pkg_b",
-                tier=PackageTier.RENDER,
-                workspace_config=self.workspace_config,
-            ),
-            tier=meta_b.tier,
+        (self.render_dir / "pkg_b" / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "pkg_b"\nenable_install = true\n\n[hooks]\npost_install = "{missing_b}"\n',
+            encoding="utf-8",
         )
-        pkg_metadata = {"pkg_a": meta_a, "pkg_b": meta_b}
         with self.assertRaises(HookMissingError) as ctx:
-            assert_packages_stage_ready(
-                pkg_metadata=pkg_metadata,
-                render_base=self.render_dir,
-                install_base=self.install_dir,
-                state_registry=registry,
-                force=False,
-            )
-        self.assertEqual(ctx.exception.packages, ["pkg_a", "pkg_b"])
+            prepare_stage_packages(self.workspace_config, target_pkgs=packages)
+        self.assertEqual(sorted(ctx.exception.packages), ["pkg_a", "pkg_b"])
         self.assertIn("pkg_a", str(ctx.exception))
         self.assertIn("pkg_b", str(ctx.exception))
 
-        # Reset hooks by reloading clean metadata from render/
-        pkg_metadata = {
-            "pkg_a": PackageConfig.from_render_dir(self.render_dir / "pkg_a", self.workspace_config),
-            "pkg_b": PackageConfig.from_render_dir(self.render_dir / "pkg_b", self.workspace_config),
-        }
+        # Passing HookExecFlags(no_hooks=True) bypasses post-diff hook validation
+        from drift.hooks.lifecycle_hooks import HookExecFlags
+
+        bypassed_plan = prepare_stage_packages(
+            self.workspace_config,
+            target_pkgs=packages,
+            options=StageOptions(flags=HookExecFlags(no_hooks=True)),
+        )
+        self.assertEqual(sorted(bypassed_plan.packages_stage_order), ["pkg_a", "pkg_b"])
 
         # 2. Midway transaction states aggregated across all packages
         registry.set_package_state("pkg_a", "installing")
         registry.set_package_state("pkg_b", "staging")
         with self.assertRaises(MidwayTransactionError) as ctx_midway:
             assert_packages_stage_ready(
-                pkg_metadata=pkg_metadata,
-                render_base=self.render_dir,
+                packages=packages,
                 install_base=self.install_dir,
                 state_registry=registry,
                 force=False,
@@ -1335,8 +1302,7 @@ class TestStageRepo(unittest.TestCase):
 
         with self.assertRaises(DriftDetectedError) as ctx_dirty:
             assert_packages_stage_ready(
-                pkg_metadata=pkg_metadata,
-                render_base=self.render_dir,
+                packages=packages,
                 install_base=self.install_dir,
                 state_registry=registry,
                 force=False,
@@ -1470,53 +1436,6 @@ class TestStageDependencies(unittest.TestCase):
             lines.append(f"dependencies = [{', '.join(formatted_deps)}]")
         (dot_drift / PACKAGE_CONFIG_FILE_NAME).write_text("\n".join(lines) + "\n", encoding="utf-8")
         (pkg_dir / "file.txt").write_text(f"content for {pkg_name}", encoding="utf-8")
-
-    def test_assert_packages_stage_ready_with_full_universe_deps(self) -> None:
-        self._create_render_package("pkg_a")
-        self._create_render_package("pkg_b")
-        metadata = {
-            "pkg_a": PackageConfig.from_render_dir(self.render_dir / "pkg_a", self.workspace_config),
-            "pkg_b": PackageConfig.from_render_dir(self.render_dir / "pkg_b", self.workspace_config),
-        }
-        from drift.core.state_registry import load_state_registry
-        state_registry = load_state_registry(self.install_dir / "state.toml")
-
-        # 1. full_universe_deps=None skips dependency DAG validation
-        assert_packages_stage_ready(
-            pkg_metadata=metadata,
-            render_base=self.render_dir,
-            install_base=self.install_dir,
-            state_registry=state_registry,
-            full_universe_deps=None,
-        )
-
-        # 2. Valid full_universe_deps passes
-        valid_deps = {
-            "pkg_a": PackageDependencies(items=()),
-            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
-        }
-        assert_packages_stage_ready(
-            pkg_metadata=metadata,
-            render_base=self.render_dir,
-            install_base=self.install_dir,
-            state_registry=state_registry,
-            full_universe_deps=valid_deps,
-        )
-
-        # 3. Cyclic dependency raises ConfigError
-        cyclic_deps = {
-            "pkg_a": PackageDependencies(items=(PackageDependency(name="pkg_b"),)),
-            "pkg_b": PackageDependencies(items=(PackageDependency(name="pkg_a"),)),
-        }
-        with self.assertRaises(ConfigError) as ctx:
-            assert_packages_stage_ready(
-                pkg_metadata=metadata,
-                render_base=self.render_dir,
-                install_base=self.install_dir,
-                state_registry=state_registry,
-                full_universe_deps=cyclic_deps,
-            )
-        self.assertIn("Cyclic package dependency detected", str(ctx.exception))
 
     def test_prepare_stage_packages_topological_ordering(self) -> None:
         # pkg_c depends on pkg_b, pkg_b depends on pkg_a
@@ -1902,6 +1821,133 @@ pre_install = "{ext_hook_on_host.as_posix()}"
             options=StageOptions(flags=HookExecFlags(no_hooks=True)),
         )
         self.assertEqual(res_live_2.packages_changed, [])
+
+    def test_stage_excludes_render_only_cache_and_skips_sudo_hooks_and_legacy_install_cleanup(self) -> None:
+        """Verifies Scheme A in stage_repo:
+        1. Cold stage copies payload + deployment control plane (.drift/drift_package.toml, .drift_ignore, hooks/)
+           while excluding .drift/render_lock.json and .drift/render/.
+        2. Mutating only .drift/render_lock.json or .drift/render/* (e.g. drift_package.toml comments) on a sudo=true
+           package produces 0 stage changes, never invokes assert_can_escalate, and keeps state='installed'.
+        3. Unchanged packages with missing hooks do NOT block staging of another substantively changed package,
+           while a substantively changed package with missing hooks still raises HookMissingError.
+        4. Legacy install/<pkg>/ directories containing old .drift/render_lock.json and .drift/render/ files
+           remain 0-change no-ops during staging.
+        """
+        from drift.core.constants import RENDER_LOCK_FILE_NAME, DRIFT_INTERNAL_RENDER_DIR_NAME
+        from drift.core.state_registry import load_state_registry
+        from drift.utils.git_utils import git_init_repo, configure_repo_git_user
+
+        git_init_repo(self.install_dir, "install")
+        configure_repo_git_user(self.install_dir, "Test User", "test@example.com")
+
+        pkg_sudo = "pkg_scheme_a_sudo"
+        pkg_other = "pkg_scheme_a_other"
+        pkg_sudo_src = self.source_dir / pkg_sudo
+        pkg_other_src = self.source_dir / pkg_other
+        pkg_sudo_src.mkdir(parents=True, exist_ok=True)
+        pkg_other_src.mkdir(parents=True, exist_ok=True)
+
+        target_sudo = Path(self.temp_dir.name).resolve() / "target_sudo"
+        target_other = Path(self.temp_dir.name).resolve() / "target_other"
+        target_sudo.mkdir(parents=True, exist_ok=True)
+        target_other.mkdir(parents=True, exist_ok=True)
+
+        (pkg_sudo_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_sudo}"\nsudo = true\ninstall_method = "copy"\n'
+            f'target_directory = "{target_sudo.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (pkg_sudo_src / "app.conf").write_text("v=1\n", encoding="utf-8")
+
+        (pkg_other_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_other}"\ninstall_method = "copy"\n'
+            f'target_directory = "{target_other.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (pkg_other_src / "other.conf").write_text("o=1\n", encoding="utf-8")
+
+        self.workspace_config.packages_enable[pkg_sudo] = True
+        self.workspace_config.packages_enable[pkg_other] = True
+
+        render_package(self.workspace_config, pkg_sudo_src)
+        render_package(self.workspace_config, pkg_other_src)
+
+        # 1. Cold stage (mock assert_can_escalate for sudo package)
+        with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo:
+            res_cold = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo, pkg_other])
+            self.assertEqual(set(res_cold.packages_changed), {pkg_sudo, pkg_other})
+            mock_sudo.assert_called_once()
+
+        # Verify install/<pkg>/.drift/ excludes render_lock.json and .drift/render/
+        for pkg in (pkg_sudo, pkg_other):
+            self.assertTrue((self.install_dir / pkg / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).is_file())
+            self.assertFalse((self.install_dir / pkg / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME).exists())
+            self.assertFalse((self.install_dir / pkg / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_RENDER_DIR_NAME).exists())
+
+        # Simulate both packages committed and marked 'installed'
+        state_file = self.install_dir / "state.toml"
+        reg = load_state_registry(state_file)
+        reg.set_package_state(pkg_sudo, "installed")
+        reg.set_package_state(pkg_other, "installed")
+        reg.save()
+        import subprocess
+        subprocess.run(["git", "-C", self.install_dir.as_posix(), "add", "."], capture_output=True, check=True)
+        subprocess.run(["git", "-C", self.install_dir.as_posix(), "commit", "-m", "baseline"], capture_output=True, check=True)
+
+        # 2. Comment-only edit in src/<pkg_sudo>/drift_package.toml + lockfile edit in render/ -> 0 stage changes, NO sudo prompt!
+        (pkg_sudo_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'# harmless comment added\n[package]\nname = "{pkg_sudo}"\nsudo = true\ninstall_method = "copy"\n'
+            f'target_directory = "{target_sudo.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        render_package(self.workspace_config, pkg_sudo_src)
+        (self.render_dir / pkg_sudo / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME).write_text(
+            '{"version": 1, "config_hashes": [], "hook_hashes": [], "payload_hashes": ["synthetic"]}\n',
+            encoding="utf-8",
+        )
+
+        with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo_noop:
+            res_noop = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo])
+            self.assertEqual(res_noop.packages_changed, [])
+            mock_sudo_noop.assert_not_called()
+
+        self.assertEqual(load_state_registry(state_file).get_package_state(pkg_sudo), "installed")
+
+        # 3. Legacy install/<pkg>/ containing leftover render_lock.json and .drift/render/ remains a 0-change no-op
+        legacy_lock = self.install_dir / pkg_sudo / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME
+        legacy_render = self.install_dir / pkg_sudo / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_RENDER_DIR_NAME / "package" / PACKAGE_CONFIG_FILE_NAME
+        legacy_render.parent.mkdir(parents=True, exist_ok=True)
+        legacy_lock.write_text('{"legacy": true}\n', encoding="utf-8")
+        legacy_render.write_text("# legacy intermediate copy\n", encoding="utf-8")
+        res_legacy = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo])
+        self.assertEqual(res_legacy.packages_changed, [])
+
+        # 4. Unchanged package with missing hook does NOT block staging of a substantively changed sibling package
+        # Inject a missing external hook path into BOTH render/ and install/ compiled configs of pkg_sudo so pkg_sudo is unchanged
+        missing_hook_path = (Path(self.temp_dir.name).resolve() / "does_not_exist_hook.sh").as_posix()
+        unchanged_cfg_text = (
+            f'[package]\nname = "{pkg_sudo}"\nsudo = true\ninstall_method = "copy"\n'
+            f'target_directory = "{target_sudo.as_posix()}"\n\n'
+            f'[hooks]\npost_install = "{missing_hook_path}"\n'
+        )
+        (self.render_dir / pkg_sudo / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(unchanged_cfg_text, encoding="utf-8")
+        (self.install_dir / pkg_sudo / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(unchanged_cfg_text, encoding="utf-8")
+        subprocess.run(["git", "-C", self.install_dir.as_posix(), "add", f"{pkg_sudo}/"], capture_output=True, check=True)
+        subprocess.run(["git", "-C", self.install_dir.as_posix(), "commit", "-m", "sync unchanged hook cfg"], capture_output=True, check=True)
+
+        # Modify pkg_other payload so only pkg_other has substantive changes
+        (pkg_other_src / "other.conf").write_text("o=2\n", encoding="utf-8")
+        render_package(self.workspace_config, pkg_other_src)
+
+        with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo_batch:
+            res_batch = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo, pkg_other])
+            self.assertEqual(res_batch.packages_changed, [pkg_other])
+            mock_sudo_batch.assert_not_called()
+
+        # Conversely, when pkg_sudo itself has a substantive change, its missing hook MUST still fail staging
+        (self.render_dir / pkg_sudo / "app.conf").write_text("v=2\n", encoding="utf-8")
+        with self.assertRaises(HookMissingError):
+            prepare_stage_packages(self.workspace_config, target_pkgs=[pkg_sudo])
 
 
 if __name__ == "__main__":

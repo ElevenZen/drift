@@ -79,8 +79,8 @@ If you accidentally run `drift install`, Drift intercepts the call with a helpfu
 
 The `install/` directory represents the **Zone 3 Local State Database** in Drift's architecture. It is an independent Git repository that maintains the authoritative baseline of what is currently deployed on the host system.
 
-### 1. Structure & 100% 1:1 Mirroring of `render/`
-The `install/` repository mirrors the structure of `render/` with complete 1:1 structural fidelity:
+### 1. Structure & 1:1 Mirroring of Deployable Payload & Control Plane
+The `install/` repository mirrors the deployable payload and deployment control plane of `render/` with strict 1:1 structural fidelity:
 
 ```
 install/
@@ -89,7 +89,7 @@ install/
 │   │   └── nvim/
 │   │       └── init.lua
 │   ├── dot-zshrc
-│   └── .drift/                 # Mirrored control plane (hooks, config, assets)
+│   └── .drift/                 # Mirrored deployment control plane (hooks, config, ignore)
 │       ├── drift_package.toml
 │       ├── .drift_ignore
 │       └── hooks/
@@ -97,7 +97,7 @@ install/
 └── .git/                       # Dedicated state Git repository
 ```
 
-* **100% 1:1 Structural Fidelity**: Every package directory `install/<pkg>/` mirrors `render/<pkg>/` strictly. All payload files, `.drift_ignore`, `drift_package.toml`, and control-plane directories (`.drift/hooks/`, `.drift/render/`) are preserved strictly 1:1.
+* **1:1 Structural Fidelity (Excluding Render-Only Cache Artifacts)**: Every package directory `install/<pkg>/` mirrors `render/<pkg>/` strictly across all payload files, `.drift/.drift_ignore`, `.drift/drift_package.toml`, and `.drift/hooks/`. Render-only cache and intermediate artifacts (`.drift/render_lock.json` and `.drift/render/`) stay exclusively in `render/` and are not staged into `install/`, so cache-only updates never trigger unnecessary staging, `sudo` checks, or host updates.
 * **State Registry Database (`state.toml`)**:
   * Authoritative record of package transaction states (`"staging"`, `"staged"`, `"installing"`, `"installed"`).
   * Records active target directories, deployment methods, and file manifests.

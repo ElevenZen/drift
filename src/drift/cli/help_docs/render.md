@@ -22,9 +22,10 @@ Drift supports both global and package-level engine definitions:
   * `suffix`: Bare alphanumeric file suffix token triggering the engine (e.g. `"envst"`, `"j2"`, without dots).
   * `render_command`: Execution command string supporting dynamic placeholders (`%s` template source, `%i` input file), or `"internal"` for built-in variable substitution.
   * `input_file`: Optional dependency file inside `config/` providing structured input data (e.g. `"mustache.envst.json"`).
+  * `use_env`: Optional boolean (default `true`) controlling whether resolved workspace/package environment variables are injected into external engine subprocesses and included in their Merkle cache hashes. Set `use_env = false` for external engines that rely exclusively on `input_file` (`%i`) to avoid cache invalidation when unrelated env vars change; cannot be `false` on built-in `internal` engines.
 * **Package-Level Engine Configuration (`drift_package.toml`)**:
   * Defined under `[render.<engine_name>]` within individual packages.
-  * **Field-Level Inheritance**: Overlays onto workspace engines, inheriting unspecified `suffix` or `render_command` while allowing package-specific customizations.
+  * **Field-Level Inheritance**: Overlays onto workspace engines, inheriting unspecified `suffix`, `render_command`, and `use_env` while allowing package-specific customizations.
   * **Scoped Input Files**: Resolves `input_file` strictly inside `src/<pkg>/` (paths outside the package directory are forbidden), allowing packages to provide localized data sources.
   * **Exclusive Package Scope**: Package-level engines apply strictly to that package's source templates and hooks.
 * **Selective Render Bypassing**:
@@ -63,8 +64,9 @@ Template engines receive a rich, cohesive variable context stitched together acr
   * Runs programmatic pre-render scripts to dynamically fetch tokens or compute host-specific settings.
 * **Native Variable Self-Referencing**:
   * Resolves inter-variable references (`$VAR`, `${VAR}`) across all TOML tables using Kahn's topological sort algorithm with cycle detection.
-* **Execution Scoping**:
-  * Pre-resolved environment variables are scoped strictly around template compilation (`DigestionContext.template_env_scope()` / `pkg_config.package_envs()`), keeping `drift_package.py` free of `os.environ` mutations.
+* **Execution Scoping & Env Cache Denoising**:
+  * Template compilation passes an explicit read-only environment dictionary (`env_impact.full_env()`) directly into `python_envsubst(..., env=...)` and external engine subprocesses (`run_command(..., env=...)`), keeping both `drift_package.py` and template rendering free of process-global `os.environ` mutations.
+  * Built-in `internal` (`python_envsubst`) templates project their Merkle cache dependency strictly to the variables referenced in the template text (`extract_var_refs`), while external engines can set `use_env = false` to receive only the clean inherited process environment and drop env-hash coupling altogether.
 
 ### 5. Render Collision Guard & Safety Checks
 * **Render Collision Guard**: Detects when two different source templates would compile into the identical destination path (e.g. `config.j2` and `config.envst` both producing `config`) and halts with `RenderCollisionError` before writing.

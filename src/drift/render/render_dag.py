@@ -20,8 +20,9 @@ Pipeline Architecture:
          (non-dry-run) and computes its Merkle hash.
        - StaticFileNode / EngineOutputFileNode: checks lockfile cache via
          check_and_apply_cache, copies static files or compiles templates via
-         render_template_to_file inside context.template_env_scope(), applies
-         0o755 for configured hooks before Merkle hashing, attaches
+         render_template_to_file with read-only context.env_impact.full_env()
+         (or None when engine_config.use_env is False, without mutating os.environ),
+         applies 0o755 for configured hooks before Merkle hashing, attaches
          subtree_hashes (EngineOutputFileNode), and populates context.cache.
        - DirectoryNode: checks cache, creates directory and touches .drift_keep
          stub, tracks both directory and .drift_keep in rendered/skipped paths.
@@ -375,7 +376,7 @@ class EngineOutputFileNode(FileNode[Path]):
 
     input_node: Optional[Node]
     template_node: PathNode[Any, Path]
-    env_node: JsonNode
+    env_node: Optional[JsonNode]
     engine_node: JsonNode
     engine_config: Optional["RenderEngineConfig"]
 
@@ -384,11 +385,11 @@ class EngineOutputFileNode(FileNode[Path]):
         dst_path: Path,
         input_node: Optional[Node],
         template_node: PathNode[Any, Path],
-        env_node: JsonNode,
+        env_node: Optional[JsonNode],
         engine_node: JsonNode,
         engine_config: Optional["RenderEngineConfig"] = None,
     ):
-        deps = [input_node, template_node, env_node, engine_node] if input_node else [template_node, env_node, engine_node]
+        deps: List[Node] = list(filter(None, (input_node, template_node, env_node, engine_node)))
         super().__init__(dst_path=dst_path, src_path=template_node.src_path, depends_on=deps)
         self.input_node = input_node
         self.template_node = template_node
@@ -424,14 +425,19 @@ class EngineOutputFileNode(FileNode[Path]):
         _log_digested_action(action, context)
 
         if not context.dry_run:
-            with context.template_env_scope():
-                render_template_to_file(
-                    engine_config=self.engine_config,
-                    drift_root=context.drift_root,
-                    template_file_path=tmpl,
-                    output_file_path=dst,
-                    input_file_path=in_file,
-                )
+            template_env = branch(
+                self.engine_config.use_env,
+                context.env_impact.full_env,
+                lambda: None,
+            )
+            render_template_to_file(
+                engine_config=self.engine_config,
+                drift_root=context.drift_root,
+                template_file_path=tmpl,
+                output_file_path=dst,
+                input_file_path=in_file,
+                env=template_env,
+            )
             _apply_executable_mode_if_configured(dst, context)
 
         self.hashes = None
@@ -460,7 +466,6 @@ class PackageConfigNode(FileNode[Optional[Path]]):
         self,
         dst_path: Path,
         sources: List[Node],
-        env_node: JsonNode,
         package_dir: Path,
         workspace_config: "WorkspaceConfig",
     ):
@@ -475,7 +480,7 @@ class PackageConfigNode(FileNode[Optional[Path]]):
                                     map(lambda s: getattr(s, "src_path", None),
                                         sources)),  # type: ignore
                              None))
-        super().__init__(dst_path=dst_path, src_path=primary_src, depends_on=[*sources, env_node])
+        super().__init__(dst_path=dst_path, src_path=primary_src, depends_on=list(sources))
         self.package_dir = package_dir
         self.workspace_config = workspace_config
         self.package_config = None

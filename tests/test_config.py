@@ -4216,6 +4216,8 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
                     with self.assertRaises(ConfigError):
                         WorkspaceConfig(drift_root=part_p)
 
+                    from drift.utils.env_utils import EnvImpact
+
                     bad_digest_ctx = DigestionContext(
                         drift_root=abs_p,
                         package_name="pkg",
@@ -4223,6 +4225,7 @@ class TestAnchoredPathValidationEdgeCases(unittest.TestCase):
                         lockfile=RenderLockfile(),
                         bucket=RenderBucket.PAYLOAD,
                         cache=RenderCache(),
+                        env_impact=EnvImpact(),
                     )
                     with self.assertRaises(ValueError) as cm_dig:
                         _ = bad_digest_ctx.absolute_package_render_dir

@@ -182,9 +182,15 @@ class TestDiff(unittest.TestCase):
         run_primitive_5_install(self.workspace_config)
         run_primitive_6_commit_install_repo(self.workspace_config, "initial install")
 
-        # Verify 1:1 structural fidelity: render and install trees are identical
-        from drift.utils.file_inspect import tree_files
-        self.assertEqual(tree_files(self.install_dir / pkg), tree_files(self.render_dir / pkg))
+        # Verify 1:1 structural fidelity for payload + deployment control plane (excluding render-only cache/intermediate artifacts)
+        from drift.utils.file_inspect import tree_files, is_render_only_control_path
+        expected_install_files = [
+            p for p in tree_files(self.render_dir / pkg)
+            if not is_render_only_control_path(p)
+        ]
+        self.assertEqual(tree_files(self.install_dir / pkg), expected_install_files)
+        self.assertFalse((self.install_dir / pkg / ".drift" / "render_lock.json").exists())
+        self.assertFalse((self.install_dir / pkg / ".drift" / "render").exists())
 
         # 2. Diff Δ should be completely empty
         with io.StringIO() as stdout, patch("sys.stdout", stdout), patch("sys.stderr", io.StringIO()):

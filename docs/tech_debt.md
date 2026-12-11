@@ -26,13 +26,12 @@ These items represent redundant compute or disk-write passes discovered during p
      * During `render_package`, Phase 2 calls `render_hooks(...)` and then `trigger_probe` / `trigger_prepare_source` re-enters `compile_source_hook_spec`, which invokes `render_hooks(...)` again (currently mitigated by `RenderCache` hits, but still performs DAG construction twice).
      * When an already-rendered package (`had_render_dir == True`) later fails `[package.requirements]`, Phase 1/2 already writes updated `.drift/drift_package.toml`, `.drift/hooks/*`, and `render_lock.json` on disk before returning `SKIPPED` (only cold renders remove `real_render_pkg_dir`).
    * **Planned Cleanup**: Allow `render_package` to dispatch `probe` / `prepare_source` directly against already-compiled Phase 2 hooks without re-entering `render_hooks`, and defer flushing Phase 1/2 disk outputs until after declarative `[package.requirements]` pass.
-4. **Render DAG Merkle Formula, Subtree Digest, Action Logging & Env Scoping Consolidation**
-   * **Location**: [`src/drift/render/render_hasher.py`](../src/drift/render/render_hasher.py), [`src/drift/render/render_lock.py`](../src/drift/render/render_lock.py), [`src/drift/render/render_dag.py`](../src/drift/render/render_dag.py), [`src/drift/render/render_digester.py`](../src/drift/render/render_digester.py), [`src/drift/render/render_package.py`](../src/drift/render/render_package.py), [`src/drift/render/render_hooks.py`](../src/drift/render/render_hooks.py)
+4. **Render DAG Merkle Formula, Subtree Digest & Action Logging Consolidation**
+   * **Location**: [`src/drift/render/render_hasher.py`](../src/drift/render/render_hasher.py), [`src/drift/render/render_lock.py`](../src/drift/render/render_lock.py), [`src/drift/render/render_dag.py`](../src/drift/render/render_dag.py), [`src/drift/render/render_digester.py`](../src/drift/render/render_digester.py)
    * **Planned Cleanup**:
      * Extract a single-source `compose_merkle_hash(cls_name, own_hash, dep_hashes)` in `render_hasher.py` shared by `compute_merkle_node_hash` and `render_lock.check_lockfile_matches` to eliminate hash-formula drift risk.
      * Extract a shared helper for the duplicated digest $\to$ prune $\to$ lockfile-update sequence in `PackageHooksNode.digest` and `PackagePayloadNode.digest`.
      * Unify `render_dag._log_digested_action` with `DigestionContext.log_action` (updating the 3 `assertLogs("drift.render.render_dag", ...)` checks in [`tests/test_render_digester.py`](../tests/test_render_digester.py)).
-     * Remove redundant nested `with pkg_config.package_envs():` wrappers in `render_package.py` / `render_hooks.py` in favor of `DigestionContext.template_env_scope()`.
 
 ---
 
@@ -83,7 +82,9 @@ These items represent redundant compute or disk-write passes discovered during p
 ## 4. Post-Release Hygiene Sweep & Additional AST Gate Rules
 
 1. **Dead Parameters, Legacy Helpers & Unused Imports**
-   * Drop unused `render_base: Path` from `assert_packages_stage_ready` ([`src/drift/primitives/stage_repo.py`](../src/drift/primitives/stage_repo.py), 21 call/test sites).
+   * **Unused & Always-Constant Parameter Audit** *(review extensibility & API symmetry before removing)*:
+     * *Likely safe to prune (internal / strictly unused)*: `_inspect_resolved_leaf_file(..., handled_targets)` ([`folder_delivery.py`](../src/drift/core/folder_delivery.py)), `rollback_uninstalled_first_time_package(..., flags=None)` ([`rollback_repo.py`](../src/drift/primitives/rollback_repo.py)), unused `drift_root` across 6 helpers & legacy alias `check_drift_workspace` in [`workspace_check.py`](../src/drift/primitives/workspace_check.py), and unused `workspace_config`/`drift_root` in `repair_secrets_env`/`repair_package_metadata_structure` ([`workspace_repair.py`](../src/drift/primitives/workspace_repair.py)) — bundle the latter two with Section 3.2.
+     * *Evaluate extensibility / public symmetry first*: `execute_stage_packages(workspace_config, plan)` ([`stage_repo.py`](../src/drift/primitives/stage_repo.py), symmetrical with `execute_install`/`execute_uninstall_packages`), `assert_packages_install_ready(..., full_universe_deps=None)` ([`install_repo.py`](../src/drift/primitives/install_repo.py)), `check_existing_workspace_status`/`check_workspace_config` `quiet=False` default ([`workspace_check.py`](../src/drift/primitives/workspace_check.py)), `resolve_and_commit_converged_drifts(..., dry_run=False)` ([`adopt_repo.py`](../src/drift/primitives/adopt_repo.py)), and `CommandStepResult.resolved_target` rename review ([`workspace_models.py`](../src/drift/models/workspace_models.py)).
    * Retire the 9 legacy test-only compatibility wrapper helpers identified during cold-context audits (Group D3) by migrating their unit tests directly to the canonical APIs.
    * Prune unused top-level imports in [`src/drift/cli/actions.py`](../src/drift/cli/actions.py) (31 unused model/exception imports) and sibling modules.
    * Remove legacy constant alias `DEFAULT_DRIFT_LOCAL_TOML_CONTENT`, deduplicate `RollbackPolicy._missing_` vs `from_val` ([`constants.py`](../src/drift/core/constants.py)), and share a `get_system_encoding()` helper across [`workspace_config.py`](../src/drift/config/workspace_config.py) and [`lifecycle_hooks.py`](../src/drift/hooks/lifecycle_hooks.py).

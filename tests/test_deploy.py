@@ -1766,6 +1766,87 @@ target_directory = "{self.system_target_dir.as_posix()}"
         self.assertEqual(res.status, "FAILED")
         self.assertTrue(res.is_global_deploy)
 
+    def test_deploy_skips_install_and_hooks_when_only_config_comments_or_render_lock_change(self) -> None:
+        """Verifies Scheme A end-to-end in drift deploy:
+        - Comment-only edits in drift_package.toml (updating .drift/render/ and render_lock.json only)
+          skip stage, install, update hooks, and sudo checks.
+        - Substantive edits in drift_package.toml (updating compiled .drift/drift_package.toml)
+          still trigger stage, install, and update hooks.
+        """
+        from drift.primitives.plan_repo import preview_deploy
+
+        pkg_name = "pkg_comment_vs_cfg"
+        pkg_src = self.source_dir / pkg_name
+        hooks_dir = pkg_src / "drift_hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = self.drift_root.parent / "target_comment_vs_cfg"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        marker = self.drift_root.parent / "update_hook_count.txt"
+
+        hook_script = hooks_dir / "on_update.py"
+        hook_script.write_text(
+            f"#!/usr/bin/env python3\nimport pathlib\np = pathlib.Path({marker.as_posix()!r})\n"
+            "p.write_text((p.read_text() if p.exists() else '') + 'run\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (pkg_src / "app.conf").write_text("k = 1\n", encoding="utf-8")
+        (pkg_src / "drift_package.toml").write_text(
+            f'[package]\nname = "{pkg_name}"\ninstall_method = "copy"\n'
+            f'target_directory = "{target_dir.as_posix()}"\n\n'
+            f'[env.default]\nTAG = "v1"\n\n'
+            f'[hooks]\npost_update = "drift_hooks/on_update.py"\n',
+            encoding="utf-8",
+        )
+        (self.config_dir / "drift_workspace.toml").write_text(
+            f'[workspace]\n[packages.enable]\n{pkg_name} = true\n',
+            encoding="utf-8",
+        )
+
+        # 1. Cold deploy
+        ws1 = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            res1 = run_primitive_deploy_pipeline(ws1, [pkg_name])
+        self.assertEqual(res1.status, "SUCCESS")
+        self.assertEqual([p.package for p in res1.deployed_packages], [pkg_name])
+        self.assertFalse(marker.exists())  # First install triggers post_install, not post_update
+
+        # 2. Comment-only change in drift_package.toml -> render updates .drift/render/ & lockfile,
+        #    but plan & deploy skip stage, install, and post_update hook!
+        (pkg_src / "drift_package.toml").write_text(
+            f'# updated comment only\n[package]\nname = "{pkg_name}"\ninstall_method = "copy"\n'
+            f'target_directory = "{target_dir.as_posix()}"\n\n'
+            f'[env.default]\nTAG = "v1"\n\n'
+            f'[hooks]\npost_update = "drift_hooks/on_update.py"\n',
+            encoding="utf-8",
+        )
+        ws2 = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        plan2 = preview_deploy(ws2, [pkg_name])
+        p2 = plan2.package_previews[pkg_name]
+        assert p2.stage_plan is not None and p2.install_plan is not None
+        self.assertFalse(p2.stage_plan.has_changes)
+        self.assertTrue(p2.install_plan.can_skip)
+
+        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            res2 = run_primitive_deploy_pipeline(ws2, [pkg_name])
+        self.assertEqual(res2.status, "SUCCESS")
+        self.assertEqual(res2.deployed_packages, [])
+        self.assertFalse(marker.exists())
+
+        # 3. Substantive change in drift_package.toml ([env.default] TAG = "v2") -> triggers stage + install + post_update!
+        (pkg_src / "drift_package.toml").write_text(
+            f'# updated comment only\n[package]\nname = "{pkg_name}"\ninstall_method = "copy"\n'
+            f'target_directory = "{target_dir.as_posix()}"\n\n'
+            f'[env.default]\nTAG = "v2"\n\n'
+            f'[hooks]\npost_update = "drift_hooks/on_update.py"\n',
+            encoding="utf-8",
+        )
+        ws3 = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            res3 = run_primitive_deploy_pipeline(ws3, [pkg_name])
+        self.assertEqual(res3.status, "SUCCESS")
+        self.assertEqual([p.package for p in res3.deployed_packages], [pkg_name])
+        self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), ["run"])
+
 
 if __name__ == "__main__":
     unittest.main()

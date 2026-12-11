@@ -10,20 +10,23 @@ Pipeline Architecture:
             - Package Discovery & Selection (filter_render_packages_by_target)
             - Metadata Resolution (PackageConfig.from_render_dir)
             - Filtering (meta.package.enable_install and meta.requirements.check_requirements()[0])
-            - Pre-flight Readiness (assert_packages_stage_ready [Layer 1])
-                * If not no_hooks: assert_packages_hooks_exist(pkg_metadata, will_install_payload=True) [from package_assertions]
-                * If full_universe_deps is not None: assert_no_cyclic_package_dependencies(full_universe_deps) [from package_assertions]
+            - Pre-flight Transaction & Cleanliness Guard (assert_packages_stage_ready [Layer 1])
                 * If force: return (bypasses midway transaction and cleanliness checks below)
                 * assert_packages_not_in_midway_state [from package_assertions]
                 * assert_install_pkg_dirs_clean [from package_assertions]
             - Staging Ordering (resolve_target_package_order)
             - Declarative Plan Compilation (plan_package_stage for each package in action_order)
             - Change Partitioning (partition splits packages_stage_order and unchanged_packages via plan.has_changes)
+            - Hook Validation (when not no_hooks and packages_stage_order is non-empty):
+                * assert_packages_hooks_exist on changed packages only (will_install_payload=True)
             -> Returns StagePlan(pkg_metadata, state_registry, packages_stage_order, package_plans, unchanged_packages, options)
 
     2. Diff Computation & Planning (Read-Only):
         plan_package_stage(pkg, install_base, render_base, drift_root) [Layer 2]
-            - Runs single-pass compare_folders without ignore_handler (1:1 structural fidelity)
+            - Runs single-pass compare_folders with _STAGE_IGNORE_HANDLER
+              (1:1 structural fidelity across payload and deployment control-plane metadata
+              .drift/drift_package.toml, .drift/.drift_ignore, .drift/hooks/, while excluding
+              render-only cache/intermediate artifacts .drift/render_lock.json and .drift/render/)
             - Compiles FolderDiff to actions via plan_actions_from_folder_diff
             -> Returns PackageStagePlan(package, drift_root, actions)
 
@@ -61,12 +64,14 @@ Layers (ordered bottom-up by dependency):
 ===============================================================================
 """
 
+from functools import partial
 import logging
+from operator import attrgetter
 from pathlib import Path
-from typing import Optional, Sequence, Dict, Mapping, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from ..config.workspace_config import WorkspaceConfig
-from ..config.package_config import PackageConfig, PackageDependencies
+from ..config.package_config import PackageConfig
 from ..core.file_action import (
     FileActionExecutionContext,
     execute_delivery_actions,
@@ -76,15 +81,16 @@ from ..core.folder_delivery import (
     plan_actions_from_folder_diff,
 )
 from ..models import PackageStagePlan, StageOptions, StagePlan, StageResult
-from ..utils.func_utils import partition
+from ..utils.file_inspect import is_render_only_control_path
+from ..utils.func_utils import partition, star_filter
 from ..utils.process_utils import assert_can_escalate
 from ..core.folder_diff import compare_folders
+from ..core.ignore import IgnoreHandler
 from ..core.state_registry import load_state_registry, StateRegistry
 from .package_assertions import (
     assert_packages_hooks_exist,
     assert_install_pkg_dirs_clean,
     assert_packages_not_in_midway_state,
-    assert_no_cyclic_package_dependencies,
     resolve_target_package_order,
 )
 
@@ -96,51 +102,53 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 
 def assert_packages_stage_ready(
-    pkg_metadata: Mapping[str, PackageConfig],
-    render_base: Path,
+    packages: Iterable[str],
     install_base: Path,
     state_registry: StateRegistry,
     force: bool = False,
-    no_hooks: bool = False,
-    full_universe_deps: Optional[Mapping[str, PackageDependencies]] = None,
 ) -> None:
     """Validates that packages in render/ are ready for staging into install/.
 
-    Pre-flight safety assertions:
-    1. Hook file existence in render/ sandbox for each enabled package (unless no_hooks is True).
-    2. Package dependency DAG validation on full universe (if full_universe_deps is provided).
-    3. When force is False, validates that no package is in a midway transaction state
+    Pre-flight safety assertions (skipped when force is True):
+    1. Validates that no package is in a midway transaction state
        ('staging' or 'installing') in the state registry.
-    4. When force is False, validates that no package directory in install/ has uncommitted
+    2. Validates that no package directory in install/ has uncommitted
        local git modifications.
 
     Raises:
-        HookMissingError: If configured hook files do not exist or are invalid.
-        ConfigError: If a dependency cycle is detected.
         MidwayTransactionError: If any package is in a midway transaction state.
         DriftDetectedError: If install package directories have uncommitted modifications.
     """
-    # 1. Collect all package hook assertion errors before raising (skipped when --no-hooks is active)
-    if not no_hooks:
-        assert_packages_hooks_exist(pkg_metadata, will_install_payload=True)
-
-    # 2. Package dependency DAG validation on full universe (skipped if None)
-    if full_universe_deps is not None:
-        assert_no_cyclic_package_dependencies(full_universe_deps)
-
     if force:
         return
 
-    # 3. Collect all midway transaction state packages before raising
-    assert_packages_not_in_midway_state(pkg_metadata.keys(), state_registry)
+    pkg_names: Tuple[str, ...] = tuple(packages)
 
-    # 4. Collect all unclean package directories before raising
-    assert_install_pkg_dirs_clean(install_base, pkg_metadata.keys())
+    # 1. Collect all midway transaction state packages before raising
+    assert_packages_not_in_midway_state(pkg_names, state_registry)
+
+    # 2. Collect all unclean package directories before raising
+    assert_install_pkg_dirs_clean(install_base, pkg_names)
 
 
 # =====================================================================
 # Layer 2: Diff Computation & Planning
 # =====================================================================
+
+class _StageRenderOnlyIgnoreHandler(IgnoreHandler):
+    """Read-only ignore filter excluding render-only cache/intermediate artifacts from staging.
+
+    Excludes `.drift/render_lock.json` and `.drift/render/` on both `render/<pkg>/` and
+    `install/<pkg>/` sides while mirroring payload files, `.drift_keep` stubs, and deployment
+    control-plane files (`.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/`).
+    """
+
+    def match_path(self, rel_path: Path, is_dir: bool = False) -> bool:
+        return is_render_only_control_path(rel_path)
+
+
+_STAGE_IGNORE_HANDLER = _StageRenderOnlyIgnoreHandler()
+
 
 def plan_package_stage(
     pkg: str,
@@ -150,8 +158,11 @@ def plan_package_stage(
 ) -> PackageStagePlan:
     """Computes physical file diff between render/ and install/ and compiles a PackageStagePlan.
 
-    Evaluates 1:1 structural fidelity differences without ignore filtering, compiling
-    discrete CREATE_COPY, UPDATE_COPY, UPDATE_PERMISSION, ENSURE_DIR, and DELETE_ITEM actions.
+    Mirrors all payload files, `.drift_keep` stubs, and deployment control-plane metadata
+    (`.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/`) with 1:1 structural
+    fidelity while excluding render-only cache/intermediate artifacts (`.drift/render_lock.json`
+    and `.drift/render/`), compiling discrete CREATE_COPY, UPDATE_COPY, UPDATE_PERMISSION,
+    ENSURE_DIR, and DELETE_ITEM actions.
     """
     install_pkg_dir = install_base / pkg
     render_pkg_dir = render_base / pkg
@@ -162,7 +173,7 @@ def plan_package_stage(
     diff = compare_folders(
         src_dir=render_pkg_dir,
         dst_dir=install_pkg_dir,
-        ignore_handler=None,
+        ignore_handler=_STAGE_IGNORE_HANDLER,
         resolve_symlinks=False,
     )
 
@@ -266,57 +277,59 @@ def prepare_stage_packages(
         return StagePlan(pkg_metadata={}, state_registry=state_registry, packages_stage_order=[], options=opts)
 
     # 1. Collect: Load metadata for active packages from RENDER directory
-    all_metadata: Dict[str, PackageConfig] = {
-        pkg: PackageConfig.from_render_dir(render_base / pkg, workspace_config)
-        for pkg in active_packages
-    }
+    all_metadata: Dict[str, PackageConfig] = dict(zip(active_packages, map(
+                lambda pkg: PackageConfig.from_render_dir(render_base / pkg, workspace_config),
+                active_packages,
+            )))
 
     # 2. Filter: Retain only packages enabled for installation and meeting declarative host requirements
-    pkg_metadata = {
-        pkg: meta
-        for pkg, meta in all_metadata.items()
-        if meta.package.enable_install and meta.requirements.check_requirements()[0]
-    }
+    pkg_metadata: Dict[str, PackageConfig] = dict(star_filter(
+            lambda _pkg, meta: meta.package.enable_install and meta.requirements.check_requirements()[0],
+            all_metadata.items(),
+        ))
     if not pkg_metadata:
         logger.info("No active packages are enabled for installation/deployment. Skipping.")
         return StagePlan(pkg_metadata={}, state_registry=state_registry, packages_stage_order=[], options=opts)
 
-    # 3. Assert: Verify hook files, transaction state, and install directory cleanliness
-    # (full_universe_deps=None skips redundant DAG sort here as resolve_package_install_order validates it below)
+    # 3. Assert: Verify transaction state and install directory cleanliness across targets
     hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
     assert_packages_stage_ready(
-        pkg_metadata=pkg_metadata,
-        render_base=render_base,
+        packages=pkg_metadata.keys(),
         install_base=install_base,
         state_registry=state_registry,
         force=opts.force,
-        no_hooks=hook_flags.no_hooks,
-        full_universe_deps=None,
     )
 
     # 4. Resolve topological order over universe, filtered to targeted packages
-    action_order = resolve_target_package_order(
+    action_order: List[str] = resolve_target_package_order(
         target_metadata=pkg_metadata,
         state_registry=state_registry,
         workspace_config=workspace_config,
         no_deps=(opts.force or opts.no_deps),
     )
 
-    # 5. Compile declarative per-package stage plans
-    package_plans = {
-        pkg: plan_package_stage(
-            pkg=pkg,
-            install_base=install_base,
-            render_base=render_base,
-            drift_root=workspace_config.drift_root,
-        )
-        for pkg in action_order
-    }
+    # 5. Compile declarative per-package stage plans (excluding render-only cache/intermediate artifacts)
+    plan_for_pkg = partial(
+        plan_package_stage,
+        install_base=install_base,
+        render_base=render_base,
+        drift_root=workspace_config.drift_root,
+    )
+    package_plans: Dict[str, PackageStagePlan] = dict(
+        zip(action_order, map(plan_for_pkg, action_order))
+    )
 
     packages_stage_order, unchanged_packages = partition(
         lambda pkg: package_plans[pkg].has_changes,
         action_order,
     )
+
+    # 6. Assert hook existence strictly for packages with substantive changes to stage
+    if not hook_flags.no_hooks and packages_stage_order:
+        changed_metadata: Dict[str, PackageConfig] = dict(
+            zip(packages_stage_order, map(pkg_metadata.__getitem__, packages_stage_order))
+        )
+        assert_packages_hooks_exist(changed_metadata, will_install_payload=True)
 
     return StagePlan(
         pkg_metadata=pkg_metadata,
@@ -354,7 +367,7 @@ def execute_stage_packages(
         logger.info(f"🔍 Staging {len(plan.pkg_metadata)} packages: {', '.join(package_order)}")
 
     # Packages with physical changes in topological order
-    packages_to_stage = [ plan.package_plans[pkg] for pkg in package_order ]
+    packages_to_stage: List[PackageStagePlan] = list(map(plan.package_plans.__getitem__, package_order))
 
     # Apply physical changes and state transitions for modified packages in order
     if not dry_run and packages_to_stage:
@@ -376,7 +389,7 @@ def execute_stage_packages(
     return StageResult(
         command="stage",
         status="SUCCESS",
-        packages_changed=[p.package for p in packages_to_stage],
+        packages_changed=list(map(attrgetter("package"), packages_to_stage)),
         plans=packages_to_stage,
         dry_run=dry_run,
     )

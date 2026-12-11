@@ -33,7 +33,8 @@ Layers (ordered bottom-up by dependency):
     Layer 1: Raw Field Parsers & Invariant Checkers
         parse_render_command, parse_render_input_file, _parse_engine_dict_fields,
         _check_engine_name, _check_engine_suffix, _check_engine_command,
-        _check_engine_input_file
+        _check_engine_input_file, _check_engine_use_env,
+        _check_engine_internal_use_env
 
     Layer 2: Individual Engine Models, Override Parser & Source Match
         RenderEngineOverride
@@ -80,6 +81,7 @@ from ..utils.config_utils import (
     capture_config_error,
     check_duplicate_keys,
     load_known_table_fields,
+    parse_bool_value,
     parse_command_tokens,
     parse_optional_config_path,
     partition_config_outcomes,
@@ -100,8 +102,10 @@ def _parse_engine_dict_fields(
     config_dict: Any,
     base_dir: Path,
     known_keys: Tuple[str, ...],
+    *,
+    use_env_default: Optional[bool],
 ) -> Dict[str, Any]:
-    """Validates `[render.<name>]` keys and parses `input_file`, `suffix`, and `render_command` in one pass."""
+    """Validates `[render.<name>]` keys and parses `input_file`, `suffix`, `render_command`, and `use_env` in one pass."""
     if not isinstance(config_dict, dict):
         raise ConfigError(f"Render engine '{name}' configuration must be a dictionary.")
     return load_known_table_fields(
@@ -110,6 +114,11 @@ def _parse_engine_dict_fields(
             "input_file": lambda v: parse_render_input_file(v, base_dir=base_dir, engine_name=name),
             "suffix": lambda v: when_none(v, ""),
             "render_command": lambda v: tuple(parse_render_command(v, name)),
+            "use_env": lambda v: branch(
+                v is None,
+                lambda: use_env_default,
+                lambda: parse_bool_value(v, strict=True, context=f"render.{name} use_env"),
+            ),
         },
         known_keys=known_keys,
         context=f"render.{name}",
@@ -183,15 +192,36 @@ def _check_engine_input_file(input_file: Any, engine_name: str) -> Optional[str]
     return None
 
 
+def _check_engine_use_env(use_env: Any, engine_name: str, allow_none: bool = False) -> Optional[str]:
+    """Returns an error message if use_env is not a strict bool (or None when allow_none=True)."""
+    if allow_none and use_env is None:
+        return None
+    if not isinstance(use_env, bool):
+        expected = choose(allow_none, "a boolean or None", "a boolean")
+        return f"Render engine '{engine_name}' use_env must be {expected}, got {type(use_env).__name__}."
+    return None
+
+
+def _check_engine_internal_use_env(render_command: Any, use_env: Any, engine_name: str) -> Optional[str]:
+    """Returns an error message when the built-in internal engine explicitly disables environment variables."""
+    if isinstance(render_command, tuple) and render_command == (INTERNAL_RENDER_COMMAND,) and use_env is False:
+        return (
+            f"Render engine '{engine_name}': built-in '{INTERNAL_RENDER_COMMAND}' engine requires "
+            "environment variable access and cannot set 'use_env = false'."
+        )
+    return None
+
+
 @dataclass(frozen=True)
 class RenderEngineOverride(AlwaysTruthy):
     """Represents a package-level [render.<name>] partial override or engine definition."""
-    KNOWN_KEYS: ClassVar[Tuple[str, ...]] = ("input_file", "suffix", "render_command")
+    KNOWN_KEYS: ClassVar[Tuple[str, ...]] = ("input_file", "suffix", "render_command", "use_env")
 
     name: str
     input_file: Optional[Path] = None
     suffix: str = ""
     render_command: Tuple[str, ...] = ()
+    use_env: Optional[bool] = None
 
     def __post_init__(self) -> None:
         """Validates canonical partial render engine override fields."""
@@ -204,6 +234,7 @@ class RenderEngineOverride(AlwaysTruthy):
         input_file: Optional[Union[Path, str]] = None,
         suffix: str = "",
         render_command: Sequence[str] = (),
+        use_env: Optional[bool] = None,
     ) -> "RenderEngineOverride":
         """Normalizes path/command inputs and constructs a validated RenderEngineOverride."""
         if not isinstance(render_command, (list, tuple)):
@@ -217,6 +248,7 @@ class RenderEngineOverride(AlwaysTruthy):
             ),
             suffix=suffix,
             render_command=tuple(render_command),
+            use_env=use_env,
         )
 
     def validate(self) -> None:
@@ -225,26 +257,30 @@ class RenderEngineOverride(AlwaysTruthy):
         - `suffix` must be a `str` (empty allowed; if non-empty, no `.` and not in `FORBIDDEN_RENDER_ENGINE_SUFFIXES`).
         - `render_command` must be a `tuple` of non-empty `str` tokens (empty tuple allowed).
         - `input_file` must be `None` or a non-partially-anchored `Path`.
+        - `use_env` must be `None` or a strict `bool`, and cannot be `False` when `render_command` is `('internal',)`.
         Collects all independent errors and raises ConfigError.
         """
-        errors = tuple(
-            filter(
-                None,
-                (
+        errors = tuple(filter(None, (
                     _check_engine_name(self.name),
                     _check_engine_suffix(self.suffix, allow_empty=True),
                     _check_engine_command(self.render_command, allow_empty=True),
                     _check_engine_input_file(self.input_file, str(self.name)),
-                ),
-            )
-        )
+                    _check_engine_use_env(self.use_env, str(self.name), allow_none=True),
+                    _check_engine_internal_use_env(self.render_command, self.use_env, str(self.name)),
+                )))
         if errors:
             raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(cls, name: str, config_dict: Any, base_dir: Path) -> "RenderEngineOverride":
         """Builds a RenderEngineOverride instance from a parsed package [render.<name>] TOML dictionary."""
-        parsed = _parse_engine_dict_fields(name, config_dict, base_dir=base_dir, known_keys=cls.KNOWN_KEYS)
+        parsed = _parse_engine_dict_fields(
+            name,
+            config_dict,
+            base_dir=base_dir,
+            known_keys=cls.KNOWN_KEYS,
+            use_env_default=None,
+        )
         return cls(name=name, **parsed)
 
     def to_config(self) -> "RenderEngineConfig":
@@ -254,6 +290,7 @@ class RenderEngineOverride(AlwaysTruthy):
             input_file=self.input_file,
             suffix=self.suffix,
             render_command=tuple(self.render_command),
+            use_env=when_none(self.use_env, True),
         )
 
 
@@ -281,12 +318,13 @@ def parse_render_engine_overrides(config_dict: Any, base_dir: Path) -> Tuple[Ren
 @dataclass(frozen=True)
 class RenderEngineConfig(AlwaysTruthy):
     """Represents a complete render engine configuration inside workspace or resolved package context."""
-    KNOWN_KEYS: ClassVar[Tuple[str, ...]] = ("input_file", "suffix", "render_command")
+    KNOWN_KEYS: ClassVar[Tuple[str, ...]] = ("input_file", "suffix", "render_command", "use_env")
 
     name: str
     input_file: Optional[Path] = None
     suffix: str = ""
     render_command: Tuple[str, ...] = ()
+    use_env: bool = True
 
     def __post_init__(self) -> None:
         """Validates canonical complete render engine configuration fields."""
@@ -299,6 +337,7 @@ class RenderEngineConfig(AlwaysTruthy):
         input_file: Optional[Union[Path, str]] = None,
         suffix: str = "",
         render_command: Sequence[str] = (),
+        use_env: bool = True,
     ) -> "RenderEngineConfig":
         """Normalizes path/command inputs and constructs a validated RenderEngineConfig."""
         if not isinstance(render_command, (list, tuple)):
@@ -312,6 +351,7 @@ class RenderEngineConfig(AlwaysTruthy):
             ),
             suffix=suffix,
             render_command=tuple(render_command),
+            use_env=use_env,
         )
 
     @property
@@ -332,6 +372,7 @@ class RenderEngineConfig(AlwaysTruthy):
         - `suffix` must be a non-empty `str` containing no `.` and not in `FORBIDDEN_RENDER_ENGINE_SUFFIXES`.
         - `render_command` must be a non-empty `tuple` of non-empty `str` tokens.
         - `input_file` must be `None` or a non-partially-anchored `Path`, and is required when `%i` is used.
+        - `use_env` must be a strict `bool`, and cannot be `False` when `is_internal` is `True`.
         Collects all independent errors and raises ConfigError.
         """
         missing_input_err = choose(
@@ -339,25 +380,28 @@ class RenderEngineConfig(AlwaysTruthy):
             "input_file must be specified for render engine when '%i' is used in render_command.",
             None,
         )
-        errors = tuple(
-            filter(
-                None,
-                (
+        errors = tuple(filter(None, (
                     _check_engine_name(self.name),
                     _check_engine_suffix(self.suffix, allow_empty=False),
                     _check_engine_command(self.render_command, allow_empty=False),
                     missing_input_err,
                     _check_engine_input_file(self.input_file, str(self.name)),
-                ),
-            )
-        )
+                    _check_engine_use_env(self.use_env, str(self.name), allow_none=False),
+                    _check_engine_internal_use_env(self.render_command, self.use_env, str(self.name)),
+                )))
         if errors:
             raise ConfigError("\n".join(errors))
 
     @classmethod
     def from_dict(cls, name: str, config_dict: Any, base_dir: Path) -> "RenderEngineConfig":
         """Builds a RenderEngineConfig instance from a parsed [render.<name>] TOML dictionary."""
-        parsed = _parse_engine_dict_fields(name, config_dict, base_dir=base_dir, known_keys=cls.KNOWN_KEYS)
+        parsed = _parse_engine_dict_fields(
+            name,
+            config_dict,
+            base_dir=base_dir,
+            known_keys=cls.KNOWN_KEYS,
+            use_env_default=True,
+        )
         return cls(name=name, **parsed)
 
     def patch(self, override: RenderEngineOverride) -> "RenderEngineConfig":
@@ -375,6 +419,7 @@ class RenderEngineConfig(AlwaysTruthy):
                 lambda: tuple(override.render_command),
                 lambda: tuple(self.render_command),
             ),
+            use_env=when_none(override.use_env, self.use_env),
         )
 
     def matches_filename(self, filename: str) -> bool:

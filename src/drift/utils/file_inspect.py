@@ -17,7 +17,8 @@ Pipeline Architecture:
 
     Trackability Classification:
         check_is_trackable(path, base_dir)
-          -> excludes is_internal_lock_file(), is_temp_file(), and is_concrete_dir()
+          -> excludes is_render_only_control_path() (is_internal_lock_file +
+             is_internal_render_artifact), is_temp_file(), and is_concrete_dir()
 
 Layers (ordered bottom-up by dependency):
     Layer 1: Atomic Inspection & Classification Primitives
@@ -29,6 +30,8 @@ Layers (ordered bottom-up by dependency):
         - is_temp_file(file_name_or_path) -> bool: Editor/OS temporary file pattern match
         - is_concrete_dir(path) -> bool: True iff existing concrete directory (not symlink)
         - is_internal_lock_file(path, base_dir) -> bool: True iff internal `.drift/` render lockfile
+        - is_internal_render_artifact(path, base_dir) -> bool: True iff `.drift/render` or entry inside it
+        - is_render_only_control_path(path, base_dir) -> bool: True iff render-only control-plane artifact
         - check_can_symlink() -> bool: Cached OS/process symlink creation capability probe
 
     Layer 2: Composite Comparison & Trackability Predicates
@@ -55,6 +58,7 @@ from ..core.constants import (
     TEMPORARY_FILE_PATTERNS,
     RENDER_LOCK_FILE_NAME,
     DRIFT_INTERNAL_DIR_NAME,
+    DRIFT_INTERNAL_RENDER_DIR_NAME,
 )
 
 logger = logging.getLogger(__name__)
@@ -186,17 +190,29 @@ def is_internal_lock_file(path: Path, base_dir: Optional[Path] = None) -> bool:
     )
 
 
+def is_internal_render_artifact(path: Path, base_dir: Optional[Path] = None) -> bool:
+    """Read-only check returning True if the path is Drift's internal .drift/render/ directory or an entry within it."""
+    target = (base_dir / path) if base_dir is not None else path
+    parts = target.parts
+    return (DRIFT_INTERNAL_DIR_NAME, DRIFT_INTERNAL_RENDER_DIR_NAME) in zip(parts, parts[1:])
+
+
+def is_render_only_control_path(path: Path, base_dir: Optional[Path] = None) -> bool:
+    """Read-only check returning True if the path is a render-only control-plane artifact (.drift/render_lock.json or .drift/render/)."""
+    return is_internal_lock_file(path, base_dir=base_dir) or is_internal_render_artifact(path, base_dir=base_dir)
+
+
 def check_is_trackable(
     path: Path,
     base_dir: Optional[Path] = None,
 ) -> bool:
     """Read-only predicate determining if an entry is a valid trackable file or symlink for diffing and status.
 
-    Returns False if the entry matches the internal render lockfile (.drift/render_lock.json)
-    or temporary file patterns, or if it is a concrete directory (not a symlink).
+    Returns False if the entry matches render-only internal artifacts (.drift/render_lock.json
+    or .drift/render/), temporary file patterns, or if it is a concrete directory (not a symlink).
     """
     target = (base_dir / path) if base_dir is not None else path
-    if is_internal_lock_file(target) or is_temp_file(target):
+    if is_render_only_control_path(target) or is_temp_file(target):
         return False
     return not is_concrete_dir(target)
 

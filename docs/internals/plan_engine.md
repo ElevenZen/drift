@@ -127,7 +127,7 @@ Executed in [`execute_plan_render_phase`](../../src/drift/primitives/plan_repo.p
 
 ### 3.3 Phase 2: Staging Planning
 Executed in [`execute_plan_stage_phase`](../../src/drift/primitives/plan_repo.py):
-* Diffs canonical `render/<pkg>` directly against canonical `install/<pkg>`.
+* Diffs canonical `render/<pkg>` directly against canonical `install/<pkg>` across payload files and deployment control-plane metadata (`.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/`), excluding render-only cache/intermediate artifacts (`.drift/render_lock.json`, `.drift/render/`).
 * Compiles [`PackageStagePlan`](../../src/drift/models/stage_models.py) using the declarative delivery engine without touching `install/`.
 * Isolates per-package staging exceptions into `stage_errors[pkg]`.
 

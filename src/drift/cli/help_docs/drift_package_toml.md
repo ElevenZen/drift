@@ -222,8 +222,8 @@ command = "drift_hooks/setup.ps1"
 # Package-Level Render Engines & Field-Level Inheritance
 # ---------------------------------------------------------------------
 # Packages can define custom render engines or override workspace engines.
-# When overriding an existing engine from drift_workspace.toml, unspecified fields (suffix, render_command)
-# are inherited from workspace configuration, while input_file is overridden.
+# When overriding an existing engine from drift_workspace.toml, unspecified fields (suffix, render_command, use_env)
+# are inherited from workspace configuration, while specified fields (such as input_file or use_env) are overridden.
 # Relative input_file paths are resolved relative to this package's directory (src/<pkg>/). Paths outside the package directory are forbidden.
 # Intermediate input file template outputs are rendered into render/<pkg>/.drift/render/package/ sandbox.
 #
@@ -237,8 +237,9 @@ command = "drift_hooks/setup.ps1"
 input_file = "config_data.json"
 suffix = "custom"
 render_command = "bash -c 'cat %i %s'"
+# use_env = true
 
-# Or override only the input_file of a workspace-level engine (inherits suffix and render_command):
+# Or override only the input_file of a workspace-level engine (inherits suffix, render_command, and use_env):
 # [render.envsubst]
 # input_file = "pkg_env.sh"
 ```
@@ -392,6 +393,7 @@ When a package defines a `[render.<name>]` table for an engine already defined i
 * **`input_file`**: Overridden by the package's local input file (must reside within `src/<pkg>/`; paths outside are forbidden).
 * **`suffix`**: Inherited from the workspace engine if omitted in the package config.
 * **`render_command`**: Inherited from the workspace engine if omitted in the package config.
+* **`use_env`**: Inherited from the workspace engine if omitted in the package config (defaults to `true`; may be set to `false` on external engines that read only `input_file`).
 
 ### 2. Multi-Phase Compilation Chain & Sandbox Isolation
 Drift evaluates compilation pipelines across three distinct phases:

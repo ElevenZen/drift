@@ -134,6 +134,10 @@ suffix = "mustache"
 # Render execution shell command
 render_command = "mustache %i %s"
 
+# Optional: set to false for external engines that read only input_file (%i)
+# so Drift skips injecting resolved env vars and decouples the render cache from env changes.
+# use_env = true
+
 
 # ---------------------------------------------------------------------
 # Workspace Behavioral Settings
@@ -298,11 +302,10 @@ During variable stitching, template rendering, and lifecycle hook execution, var
 | **Tier 5** | **Default** | Standard baseline defaults: Package `[env.default]` > Workspace `[env.default]`. |
 | **Tier 6** | **Fallback** | Soft fallback defaults: Package `[env.fallback]` > Workspace `[env.fallback]`. |
 
-### 3. Clean-Room Transient Execution (`package_envs`)
-* When Drift renders package templates or executes lifecycle hooks, it enters an isolated execution context (`package_envs()`).
-* Injected secrets and facts are populated in memory.
+### 3. Clean-Room Transient Execution (`package_envs` & Explicit Template Env Passing)
+* When Drift executes lifecycle hooks, it enters an isolated execution context (`package_envs()`) and restores the original host process environment upon exiting.
+* When Drift compiles templates, it passes a read-only environment dictionary explicitly (`env=`) to built-in and external engines without mutating process-global `os.environ` (or omits it for external engines with `use_env = false`).
 * Secret values are automatically masked in debug logs as `KEY=****`.
-* Upon exiting the scope, Drift completely restores the original host process environment, preventing ambient leakage.
 
 
 ## 🧩 Native Variable Stitching & Kahn's Topological Sort
@@ -339,6 +342,7 @@ The `[render.<name>]` section defines how templates in `src/` are compiled into 
 * **`suffix`**: The bare alphanumeric template file suffix that triggers this engine (e.g. `suffix = "envst"` matches `*.envst` and `*.envst.<ext>` files).
 * **`input_file`**: An optional data or environment file passed into the compiler. Must reside within the `config/` directory under drift root (paths outside `config/` are forbidden).
 * **`render_command`**: The shell command to execute, where `%i` is replaced by the resolved input file path and `%s` is replaced by the source template path. Use `"internal"` for built-in zero-dependency variable substitution (`[render.envsubst]`).
+* **`use_env`**: Optional boolean (default `true`). Controls whether Drift injects resolved workspace/package environment variables into external engine subprocesses and includes them in the node's Merkle cache hash. Set `use_env = false` for external engines that consume only `input_file` (`%i`) so unrelated environment churn (e.g. host IP changes) does not trigger re-renders; cannot be `false` on built-in `internal` engines.
 
 ### 2. Multi-Engine DAG Dependency Chaining
 If an engine's `input_file` is itself a template produced by another render engine (for example, `mustache.envst.json` which has the `.envst` suffix of the `envsubst` engine):

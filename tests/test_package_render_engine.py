@@ -702,6 +702,159 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
         r2 = render_package(ws_cfg, pkg_src)
         self.assertEqual(r2.status, "UP_TO_DATE")
 
+    def test_render_engine_use_env_schema_validation_and_override_inheritance(self) -> None:
+        """Verifies use_env defaults, strict bool validation, override inheritance, and internal-engine conflict guard."""
+        from drift.config.render_engine_config import RenderEngineConfig, RenderEngineOverride, RenderEngineRegistry
+
+        # 1. Defaults & strict bool parsing
+        cfg_default = RenderEngineConfig.from_dict(
+            "ext",
+            {"suffix": "ext", "render_command": "cat %s"},
+            base_dir=self.config_dir,
+        )
+        self.assertTrue(cfg_default.use_env)
+
+        cfg_false = RenderEngineConfig.from_dict(
+            "ext_no_env",
+            {"suffix": "ext2", "render_command": "cat %s", "use_env": False},
+            base_dir=self.config_dir,
+        )
+        self.assertFalse(cfg_false.use_env)
+
+        for bad_val in ("maybe", 2, ["true"], {"a": 1}):
+            with self.assertRaises(ConfigError):
+                RenderEngineConfig.from_dict(
+                    "bad_bool",
+                    {"suffix": "bb", "render_command": "cat %s", "use_env": bad_val},
+                    base_dir=self.config_dir,
+                )
+            with self.assertRaises(ConfigError):
+                RenderEngineOverride.from_dict(
+                    "bad_bool",
+                    {"use_env": bad_val},
+                    base_dir=self.config_dir,
+                )
+
+        # Direct programmatic non-bool rejected by validate()
+        with self.assertRaises(ConfigError):
+            RenderEngineConfig(name="bad", suffix="b", render_command=("cat", "%s"), use_env=1)  # type: ignore[arg-type]
+        with self.assertRaises(ConfigError):
+            RenderEngineOverride(name="bad", use_env="no")  # type: ignore[arg-type]
+
+        # 2. Built-in 'internal' engine cannot set use_env = false (direct, from_dict, override, or patch)
+        with self.assertRaises(ConfigError):
+            RenderEngineConfig(name="envsubst", suffix="envst", render_command=("internal",), use_env=False)
+        with self.assertRaises(ConfigError):
+            RenderEngineConfig.from_dict(
+                "envsubst",
+                {"suffix": "envst", "render_command": "internal", "use_env": False},
+                base_dir=self.config_dir,
+            )
+        with self.assertRaises(ConfigError):
+            RenderEngineOverride(name="envsubst", render_command=("internal",), use_env=False)
+
+        internal_base = RenderEngineConfig(name="envsubst", suffix="envst", render_command=("internal",), use_env=True)
+        with self.assertRaises(ConfigError):
+            internal_base.patch(RenderEngineOverride(name="envsubst", use_env=False))
+        with self.assertRaises(ConfigError):
+            cfg_false.patch(RenderEngineOverride(name="ext_no_env", render_command=("internal",)))
+
+        # 3. Override inheritance: None inherits base, True/False explicitly overrides
+        reg = RenderEngineRegistry([cfg_default, cfg_false])
+        overlaid = reg.overlay([
+            RenderEngineOverride(name="ext", suffix="ext_new"),            # None -> inherits True
+            RenderEngineOverride(name="ext_no_env", use_env=True),         # False -> overridden to True
+            RenderEngineOverride(name="brand_new", suffix="bn", render_command=("cat", "%s"), use_env=False),
+        ])
+        self.assertTrue(overlaid["ext"].use_env)
+        self.assertTrue(overlaid["ext_no_env"].use_env)
+        self.assertFalse(overlaid["brand_new"].use_env)
+        overlaid_disable = reg.overlay([RenderEngineOverride(name="ext", use_env=False)])
+        self.assertFalse(overlaid_disable["ext"].use_env)
+
+    def test_external_engine_use_env_false_isolates_runtime_env_and_cache(self) -> None:
+        """Verifies external engine with use_env=false blocks package/workspace env injection, ignores env/IP churn in cache,
+        still invalidates on input_file/template edits, and invalidates when toggling use_env false -> true.
+        """
+        import sys
+        import drift.utils.host_facts as hf
+        from drift.core.constants import DRIFT_INTERNAL_DIR_NAME, RENDER_LOCK_FILE_NAME
+
+        pkg_src = self.src_dir / "pkg_ext_no_env"
+        pkg_src.mkdir(parents=True, exist_ok=True)
+        py_exe = Path(sys.executable).as_posix()
+
+        # External python script printing input_file, template, PKG_SECRET, and drift_os
+        script_code = (
+            "import os, pathlib, sys; "
+            "print(pathlib.Path(sys.argv[1]).read_text().strip() + '|' + "
+            "pathlib.Path(sys.argv[2]).read_text().strip() + '|' + "
+            "os.environ.get('PKG_VAR', 'UNSET') + '|' + "
+            "os.environ.get('drift_os', 'UNSET'))"
+        )
+        (pkg_src / "data.txt").write_text("DATA_V1\n", encoding="utf-8")
+        (pkg_src / "app.ext.conf").write_text("TMPL_V1\n", encoding="utf-8")
+
+        def _write_pkg_cfg(use_env: bool, pkg_var: str) -> None:
+            (pkg_src / "drift_package.toml").write_text(
+                f'[package]\nname = "pkg_ext_no_env"\n\n'
+                f'[env.default]\nPKG_VAR = "{pkg_var}"\n\n'
+                f'[render.ext]\ninput_file = "data.txt"\nsuffix = "ext"\n'
+                f'use_env = {"true" if use_env else "false"}\n'
+                f'render_command = [{py_exe!r}, "-c", {script_code!r}, "%i", "%s"]\n',
+                encoding="utf-8",
+            )
+
+        (self.config_dir / WORKSPACE_CONFIG_FILE_NAME).write_text(
+            '[workspace]\n[packages.enable]\npkg_ext_no_env = true\n[env.default]\nWS_NOISE = "v1"\n',
+            encoding="utf-8",
+        )
+        _write_pkg_cfg(use_env=False, pkg_var="secret_v1")
+
+        # Pass 1 (Cold): use_env=false -> subprocess sees UNSET for PKG_VAR and drift_os
+        ws1 = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        r1 = render_package(ws1, pkg_src)
+        self.assertEqual(r1.status, "SUCCESS")
+        rendered_file = ws1.render_path / "pkg_ext_no_env" / "app.conf"
+        self.assertEqual(rendered_file.read_text(encoding="utf-8").strip(), "DATA_V1|TMPL_V1|UNSET|UNSET")
+
+        lock_path = ws1.render_path / "pkg_ext_no_env" / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME
+        lock_before = lock_path.read_text(encoding="utf-8")
+
+        # Pass 2: Change workspace env AND host drift_ip_addresses -> 100% UP_TO_DATE, zero lockfile churn!
+        (self.config_dir / WORKSPACE_CONFIG_FILE_NAME).write_text(
+            '[workspace]\n[packages.enable]\npkg_ext_no_env = true\n[env.default]\nWS_NOISE = "v2"\n',
+            encoding="utf-8",
+        )
+        orig_facts = dict(hf.SYSTEM_FACTS)
+        try:
+            hf.SYSTEM_FACTS["drift_ip_addresses"] = "10.0.0.2"
+            ws2 = WorkspaceConfig.from_workspace_dir(self.drift_root)
+            r2 = render_package(ws2, pkg_src)
+            self.assertEqual(r2.status, "UP_TO_DATE")
+            self.assertEqual(lock_path.read_text(encoding="utf-8"), lock_before)
+        finally:
+            hf.SYSTEM_FACTS.clear()
+            hf.SYSTEM_FACTS.update(orig_facts)
+
+        # Pass 3: Change input_file -> invalidates cache and re-renders accurately
+        (pkg_src / "data.txt").write_text("DATA_V2\n", encoding="utf-8")
+        ws3 = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        r3 = render_package(ws3, pkg_src)
+        self.assertEqual(r3.status, "SUCCESS")
+        self.assertEqual(rendered_file.read_text(encoding="utf-8").strip(), "DATA_V2|TMPL_V1|UNSET|UNSET")
+
+        # Pass 4: Toggle use_env=true -> engine_node hash changes -> re-renders WITH package env & facts
+        _write_pkg_cfg(use_env=True, pkg_var="secret_v1")
+        ws4 = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        r4 = render_package(ws4, pkg_src)
+        self.assertEqual(r4.status, "SUCCESS")
+        out4 = rendered_file.read_text(encoding="utf-8").strip()
+        self.assertTrue(out4.startswith("DATA_V2|TMPL_V1|secret_v1|"))
+        self.assertNotIn("UNSET", out4)
+        # Warm pass converges cleanly
+        self.assertEqual(render_package(ws4, pkg_src).status, "UP_TO_DATE")
+
 
 if __name__ == "__main__":
     unittest.main()

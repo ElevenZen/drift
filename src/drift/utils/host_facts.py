@@ -200,7 +200,7 @@ def _get_ips_from_getifaddrs() -> List[str]:
             curr = ifa.ifa_next
 
         libc.freeifaddrs(addrs)
-        return ips
+        return sorted(ips)
     except Exception:
         return []
 
@@ -217,7 +217,7 @@ def _get_ips_from_windows() -> List[str]:
                 ips.append(ip)
     except (socket.error, OSError):
         pass
-    return ips
+    return sorted(ips)
 
 
 def get_host_ip_addresses() -> List[str]:
@@ -233,7 +233,7 @@ def get_host_ip_addresses() -> List[str]:
     reach a given destination. All probes are safe and invisible to the network.
 
     Returns:
-        A deduplicated list of non-loopback, non-link-local IP address strings (IPv4 and IPv6).
+        A deterministically sorted, deduplicated list of non-loopback, non-link-local IP address strings (IPv4 and IPv6).
     """
     ips: List[str] = []
 
@@ -271,7 +271,7 @@ def get_host_ip_addresses() -> List[str]:
         except (socket.error, OSError):
             pass
 
-    return ips
+    return sorted(ips)
 
 
 @dataclass

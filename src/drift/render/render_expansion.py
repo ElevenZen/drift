@@ -7,9 +7,9 @@ Architecture & Call Chain Overview
 Pipeline Architecture:
     1. Package DAG Construction (build_package_dag)
        - Wraps discovered items as UnknownPathNode children of root_cls,
-         constructs env_node from pkg_ctx.env_resolve.impact.restricted_env(),
-         initializes ExpansionContext (including expected_executable_src_paths and
-         expected_executable_dst_paths), and calls expand_node_dependencies.
+         constructs package-scoped env_node from pkg_ctx.env_resolve.impact.restricted_env(),
+         initializes ExpansionContext (with env_impact and expected_executable_*_paths),
+         and calls expand_node_dependencies.
 
     2. Recursive Dependency & Engine Input Expansion
        - expand_node_dependencies replaces UnknownPathNode entries via
@@ -26,7 +26,10 @@ Pipeline Architecture:
          matching .drift_ignore via assert_not_driftignore_template_target
          (ConfigError), recursively expands engine.input_file via
          derive_engine_input_context + expand_unknown_path (with visiting_engines
-         cycle detection), and returns EngineOutputFileNode or StaticFileNode.
+         cycle detection), resolves per-engine env dependency via
+         ctx.resolve_env_node_for_engine (exact variable projection for internal
+         engines, None when use_env=False, shared env_node otherwise), and returns
+         EngineOutputFileNode or StaticFileNode.
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -52,11 +55,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, FrozenSet, Iterable, List, Set, Optional, Callable, TypeVar, cast, TYPE_CHECKING
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Set, Optional, Callable, TypeVar, cast, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..config.package_context import PackageContext
     from ..config.render_engine_config import RenderEngineRegistry, RenderEngineConfig
+    from ..utils.env_utils import EnvImpact
 
 _RootNodeT = TypeVar("_RootNodeT", bound="Node")
 
@@ -70,7 +74,8 @@ from ..core.constants import (
     DRIFT_INTERNAL_PACKAGE_INPUT_DIR_NAME,
 )
 from ..core.exceptions import RenderCollisionError, ConfigError, CyclicDependencyError
-from ..utils.func_utils import branch, when_none, when_not_none
+from ..utils.env_utils import extract_var_refs
+from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.path_utils import encode_dot_prefix, to_relative_posix
 from .render_cache import RenderCache
 from .render_dag import (
@@ -103,6 +108,7 @@ class ExpansionContext:
     env_node: JsonNode
     render_engines: "RenderEngineRegistry"
     cache: RenderCache
+    env_impact: Optional["EnvImpact"] = None
     path_translation: Dict[Path, Path] = field(default_factory=dict)
     expected_executable_src_paths: FrozenSet[Path] = field(default_factory=frozenset)
     expected_executable_dst_paths: FrozenSet[Path] = field(default_factory=frozenset)
@@ -125,6 +131,39 @@ class ExpansionContext:
         """Retrieves or registers a node for a filesystem path using its translation-aware key."""
         return self.get_or_register_node(self.path_node_key(path), factory)
 
+    def resolve_env_node_for_engine(
+        self,
+        engine: "RenderEngineConfig",
+        template_path: Path,
+    ) -> Optional[JsonNode]:
+        """Resolves the deterministic env JsonNode for a template node based on engine env semantics.
+
+        - Built-in `internal` (`python_envsubst`) engines: extracts exact unescaped `$VAR` / `${VAR}`
+          references from `template_path` via `extract_var_refs()` and projects only those keys from
+          `env_impact.full_env()` (or `env_node.data`), eliminating cache churn from unrelated
+          workspace/package variables or volatile host facts (e.g. `drift_ip_addresses`).
+        - External engines with `use_env=False`: returns `None` (no env dependency tracked).
+        - External engines with `use_env=True`: returns the package-scoped `self.env_node`.
+        """
+        if engine.is_internal:
+            if not template_path.is_file():
+                return self.env_node
+            try:
+                template_text = template_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                return self.env_node
+            referenced_vars = extract_var_refs(template_text)
+            full_env: Mapping[str, Any] = when_none(
+                when_not_none(self.env_impact, lambda imp: imp.full_env()),
+                lambda: choose(isinstance(self.env_node.data, Mapping), self.env_node.data, {}),
+            )
+            sorted_vars = sorted(referenced_vars)
+            projected: Dict[str, Any] = dict(zip(sorted_vars, map(full_env.get, sorted_vars)))
+            return JsonNode(projected)
+        if not engine.use_env:
+            return None
+        return self.env_node
+
     def get_engine_node(self, engine: "RenderEngineConfig") -> JsonNode:
         """Retrieves or creates a deterministic JsonNode for an engine configuration."""
         key = f"engine:{engine.name}"
@@ -137,6 +176,7 @@ class ExpansionContext:
                     "render_command": engine.render_command,
                     "suffix": engine.suffix,
                     "is_internal": engine.is_internal,
+                    "use_env": engine.use_env,
                 }),
             ),
         )
@@ -169,6 +209,7 @@ class ExpansionContext:
             env_node=self.env_node,
             render_engines=self.render_engines,
             cache=self.cache,
+            env_impact=self.env_impact,
             path_translation=self.get_engine_input_translation_rules(),
             expected_executable_src_paths=self.expected_executable_src_paths,
             expected_executable_dst_paths=self.expected_executable_dst_paths,
@@ -300,12 +341,13 @@ def create_node_for_file(file_path: Path, ctx: ExpansionContext) -> Node:
                 ctx.visiting_engines.pop()
         template_node = IndependentFileNode(file_path)
         engine_node = ctx.get_engine_node(engine)
+        resolved_env_node = ctx.resolve_env_node_for_engine(engine, file_path)
 
         return EngineOutputFileNode(
             dst_path=dst_path,
             input_node=input_node,
             template_node=template_node,
-            env_node=ctx.env_node,
+            env_node=resolved_env_node,
             engine_node=engine_node,
             engine_config=engine,
         )
@@ -378,13 +420,15 @@ def build_package_dag(
     initial_nodes: List[Node] = list(map(UnknownPathNode, items))
     root_node = root_cls(pkg_name, initial_nodes)
 
-    env_node = JsonNode(pkg_ctx.env_resolve.impact.restricted_env())
+    env_impact = pkg_ctx.env_resolve.impact
+    env_node = JsonNode(env_impact.restricted_env())
     exp_ctx = ExpansionContext(
         package_name=pkg_name,
         enable_render=pkg_ctx.enable_render,
         env_node=env_node,
         render_engines=pkg_ctx.render_engines,
         cache=render_cache,
+        env_impact=env_impact,
         path_translation=path_translation,
         expected_executable_src_paths=expected_executable_src_paths,
         expected_executable_dst_paths=expected_executable_dst_paths,

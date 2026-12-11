@@ -275,6 +275,7 @@ render_command = "internal"                              # Built-in zero-depende
 *   `%s`: Automatically replaced by the path to the template file being compiled (in external `render_command` pipelines).
 *   `%i`: Automatically replaced by the resolved path to `input_file`.
 *   `render_command = "internal"`: Built-in zero-dependency variable replacement engine (used by default `[render.envsubst]`).
+*   `use_env`: Optional boolean (default `true`). Set `use_env = false` on external engines that read only `input_file` (`%i`) so Drift skips resolved env injection and omits env hashes from their Merkle cache keys (cannot be `false` on built-in `internal` engines).
 
 #### B. Piping Engines Together (DAG Dependency Pipelines)
 When an engine's `input_file` is itself a template (e.g. `mustache` needing a JSON configuration generated from environment variables), Drift automatically builds a dependency graph and pipes them in order:
@@ -301,7 +302,7 @@ render_command = "python3 render_template.py %i %s"
 *   **Compilation Scope & Engine Rules**:
     *   **Global Engines Only for Package Config**: Only global workspace engines defined in `drift_workspace.toml` can compile dynamic package configuration templates (e.g. `src/<pkg>/drift_package.envst.toml`). This is because package configuration must be compiled during workspace bootstrap *before* package-level `[render.<name>]` definitions can be discovered or parsed.
     *   **Package-Level Engines Scope**: Render engines defined inside `drift_package.toml` (`[render.<name>]`) operate strictly during package source compilation on **package source dotfiles and templates** (under `src/<pkg>/`) and cannot be used to compile `drift_package.toml` itself.
-*   **Field-Level Inheritance**: When overriding a workspace engine, unspecified attributes (`suffix`, `render_command`) are inherited automatically from the workspace engine, allowing you to override only `input_file` for that specific package.
+*   **Field-Level Inheritance**: When overriding a workspace engine, unspecified attributes (`suffix`, `render_command`, `use_env`) are inherited automatically from the workspace engine, allowing you to override only `input_file` (or `use_env`) for that specific package.
 *   **Intermediate Sandboxing (`.drift/render/`)**: Package-specific input templates compile into `render/<pkg>/.drift/render/`, keeping control plane compilation cleanly isolated from deployable dotfiles.
 *   **Two-Way Synchronization**: Downstream commands (`drift reverse-sync`, `drift adopt`, `drift add`) seamlessly resolve template suffixes against these package-level engines.
 
@@ -318,8 +319,8 @@ Instead of relying on slow, procedural loops that blindly re-render templates an
     where:
     *   $I$: Render engine input file (optional auxiliary asset or parent template output).
     *   $T$: Template source leaf file ($T : []$).
-    *   $V$: Deterministic environment variable dictionary in the current scope.
-    *   $E$: Render engine definition (suffix pattern, render command template).
+    *   $V$: Deterministic environment variable dictionary in the current scope (projected strictly to variables referenced in $T$ for built-in `internal` engines, full resolved env for external engines with `use_env = true`, or omitted `∅` for external engines with `use_env = false`).
+    *   $E$: Render engine definition (suffix pattern, render command template, `use_env`).
     *   $O$: Compiled destination artifact in the `render/` sandbox ($O : [I, T, V, E]$).
 
     Drift binds each node to its direct prerequisites through dual-component Merkle cryptographic hashing:

@@ -167,6 +167,34 @@ class TestFileUtils(unittest.TestCase):
         self.assertFalse(check_is_trackable(Path("sub_dir/.drift/render_lock.json"), base_dir=self.root))
         self.assertTrue(check_is_trackable(Path("sub_dir/render_lock.json"), base_dir=self.root))
 
+        # 3. Render-only intermediate artifacts (.drift/render/) vs user-owned render/ paths
+        from drift.utils.file_inspect import is_internal_render_artifact, is_render_only_control_path
+
+        internal_render_file = internal_drift_dir / "render" / "package" / "drift_package.toml"
+        internal_render_file.parent.mkdir(parents=True)
+        internal_render_file.write_text("[package]\nname = 'test'\n")
+        user_render_file = sub_dir / "render" / "app.conf"
+        user_render_file.parent.mkdir(parents=True)
+        user_render_file.write_text("k=v\n")
+        hook_render_file = internal_drift_dir / "hooks" / "render" / "step.sh"
+        hook_render_file.parent.mkdir(parents=True)
+        hook_render_file.write_text("#!/bin/sh\n")
+
+        self.assertTrue(is_internal_render_artifact(internal_drift_dir / "render"))
+        self.assertTrue(is_internal_render_artifact(internal_render_file))
+        self.assertTrue(is_render_only_control_path(internal_render_file))
+        self.assertTrue(is_render_only_control_path(internal_lock_file))
+        self.assertFalse(check_is_trackable(internal_render_file))
+        self.assertFalse(check_is_trackable(Path("sub_dir/.drift/render/package/drift_package.toml"), base_dir=self.root))
+
+        # User render/ directory and .drift/hooks/render/ must remain trackable
+        self.assertFalse(is_internal_render_artifact(user_render_file))
+        self.assertFalse(is_render_only_control_path(user_render_file))
+        self.assertTrue(check_is_trackable(user_render_file))
+        self.assertFalse(is_internal_render_artifact(hook_render_file))
+        self.assertFalse(is_render_only_control_path(hook_render_file))
+        self.assertTrue(check_is_trackable(hook_render_file))
+
     def test_translate_dot_prefixes(self) -> None:
         """Verifies encode_dot_prefix converts 'dot-' to leading '.', skips 'dot-'/'dot-.',
         and only translates segments that start with 'dot-'.

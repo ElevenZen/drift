@@ -52,32 +52,25 @@ $$(\Delta I = \varnothing) \land (\Delta T = \varnothing) \land (\Delta V = \var
 
 When this condition holds, physical compilation can be safely bypassed. The system validates the existing artifact on disk against its cryptographic proof and marks it as up to date.
 
-### 2.3 Scoping of $V$: Effective Dictionary vs. Ambient Process Environment
-In Drift's Merkle DAG, $V$ is intentionally bound to `pkg_config.env_resolve.impact.restricted_env()` rather than Python's raw `os.environ`.
+### 2.3 Scoping of $V$: Per-Engine Environment Projection & Zero `os.environ` Mutation
+Drift resolves $V$ according to the rendering engine's environment contract so templates never suffer unnecessary cache churn from unrelated variables or volatile host facts (such as `drift_ip_addresses`):
 
-#### The Cache Invariance Risk of Ambient `os.environ`
-The host operating system's process environment contains dozens of volatile, session-specific variables that mutate continuously across terminal tabs, subshells, SSH sessions, and desktop managers (e.g. `SHLVL`, `_`, `OLDPWD`, `PWD`, `SSH_AUTH_SOCK`, `TERM_SESSION_ID`, `XDG_SESSION_ID`, `WINDOWID`, `TMUX_PANE`, or ephemeral temp directory paths).
-
-If $V$ were to capture the raw process environment `os.environ`:
-$$\Delta V \neq \varnothing \quad \text{(virtually 100% of the time between different shells/sessions)}$$
-This would break change invariance on every command invocation, dropping the Merkle cache hit rate to 0%, forcing unnecessary template re-rendering across all packages, and producing continuous churn in `.drift/render_lock.json`.
-
-#### Deterministic Ingestion via Declarative Fallbacks (`[env.fallback]`)
-To preserve change invariance while still enabling dotfile templates and lifecycle hooks to react to changes in ambient host environment variables, Drift provides a declarative bridge via **Tier 6 (`[env.fallback]`)**:
+1. **Built-in `internal` (`python_envsubst`) Engine — Exact Variable Projection**:
+   * Because `python_envsubst` substitutes strictly unescaped `$VAR` / `${VAR}` tokens matching `ENV_VAR_PATTERN`, `ExpansionContext.resolve_env_node_for_engine()` statically extracts the template's exact referenced variable names via [`extract_var_refs()`](../../src/drift/utils/env_utils.py) and constructs $V$ by projecting only those keys from `env_impact.full_env()`.
+   * Unreferenced workspace/package variables, escaped `\$VAR` literals, and volatile facts (`drift_ip_addresses` when unused) incur **zero** cache invalidation; meanwhile, any host `os.environ` variable explicitly referenced in the template (e.g. `${HOME}`, `${USER}`) is accurately tracked even without declaring it in `[env.fallback]`.
+2. **External Engines with `use_env = false` — Pure Input-File Mode**:
+   * External engines driven solely by `%i` input files (e.g. Mustache, Jinja2) may set `use_env = false` under `[render.<name>]`.
+   * `EngineOutputFileNode` omits $V$ (`env_node = None`) from its Merkle dependencies and invokes the subprocess with `env=None` (inheriting clean host `os.environ` without Drift's `[env.*]`, secrets, or `drift_*` facts). Switching `use_env` changes `engine_node` and automatically invalidates cached outputs.
+3. **External Engines with `use_env = true` (Default) — Restricted Environment Tracking**:
+   * Because external black-box commands can inspect any declared Drift variable, $V$ binds to `pkg_config.env_resolve.impact.restricted_env()` (excluding volatile ambient session noise such as `SHLVL`, `_`, `OLDPWD`, `SSH_AUTH_SOCK`, `TMUX_PANE`), while execution passes a read-only `env_impact.full_env()` dict directly to `run_command(..., env=...)` with **zero** process-global `os.environ` mutations.
+   * For ambient host variables consumed by external engines, declare them in **Tier 6 (`[env.fallback]`)** so they are deterministically tracked in `restricted_env()`.
 
 ```toml
 [env.fallback]
-# Declare ambient host variables needed by templates (host value wins if set; fallback applies when unset)
+# Declare ambient host variables needed by external engines (host value wins if set; fallback applies when unset)
 EDITOR = "vim"
 THEME  = "dark"
 ```
-
-During configuration ingestion, Drift evaluates `[env.fallback]` against the ambient process environment (`os.environ` / Tier 3). If the host environment defines `EDITOR`, its value is resolved into `restricted_env` and tracked deterministically in $V$ (`env_node`).
-
-This pattern yields three critical architectural properties:
-1. **Targeted Tracking**: Only host variables explicitly declared in configuration are tracked in the Merkle tree.
-2. **Selective Invalidation**: When an ambient variable like `EDITOR` changes, $\Delta V \neq \varnothing$ correctly fires, invalidating and re-rendering only the templates that depend on it.
-3. **Session Noise Isolation**: Transient session noise (`SHLVL`, `_`, `OLDPWD`, etc.) is completely excluded from the Merkle DAG digest, guaranteeing stable cache hits across diverse shell environments.
 
 ### 2.4 Cryptographic Merkle Hashing
 To track invariance deterministically across command runs without relying on unreliable filesystem timestamps, each node in the DAG is identified by a two-component cryptographic hash:
@@ -155,13 +148,13 @@ The AST is implemented in [`src/drift/render/render_dag.py`](../../src/drift/ren
 * **`EngineOutputFileNode`**
   * **Destination (`dst_path`)**: Stripped output path in `render/<pkg>/file`
   * **Source (`src_path`)**: Template source path in `src/<pkg>/file.<suffix>`
-  * **Prerequisites (`depends_on`)**: `[I, T, V, E]` (optional input file node `I`, template node `T`, environment `JsonNode` `V`, engine `JsonNode` `E`)
-  * **Digestion Semantics**: Verifies cache match (and executable mode when `dst_path` is in `context.expected_executable_dst_paths`); compiles template via `render_template_to_file` (preserving template mode bits, then applying `0o755` before hashing if `dst_path` is a configured hook); records child `input_node` active hashes in `NodeHashes.subtree_hashes`; emits `RENDER_ITEM`.
+  * **Prerequisites (`depends_on`)**: `[I?, T, V?, E]` (optional input file node `I`, template node `T`, optional environment `JsonNode` `V` — exact referenced-variable projection for `internal` engines, omitted when `use_env = false`, or package `restricted_env()` when `use_env = true` — and engine `JsonNode` `E`)
+  * **Digestion Semantics**: Verifies cache match (and executable mode when `dst_path` is in `context.expected_executable_dst_paths`); compiles template via `render_template_to_file(..., env=...)` passing a local read-only `context.env_impact.full_env()` dict when `use_env=True` or `None` when `use_env=False` (preserving template mode bits, then applying `0o755` before hashing if `dst_path` is a configured hook); records child `input_node` active hashes in `NodeHashes.subtree_hashes`; emits `RENDER_ITEM`.
 
 * **`PackageConfigNode`**
   * **Destination (`dst_path`)**: `render/<pkg>/.drift/drift_package.toml`
   * **Source (`src_path`)**: `src/<pkg>/drift_package.toml` (or first template source if static config is absent)
-  * **Prerequisites (`depends_on`)**: `[UnknownPathNode(sources)..., JsonNode(env)]`
+  * **Prerequisites (`depends_on`)**: `[UnknownPathNode(sources)...]` (omits redundant full-workspace `env_node` so static packages stay invariant across unrelated workspace env or IP changes, while compiled `.drift/drift_package.toml` `own_hash` captures all interpolated config output and templated configs track their own variables via `EngineOutputFileNode`)
   * **Digestion Semantics**: Merges candidate TOMLs; executes dynamic Python package hook (`apply_package_hook`); resolves and stitches package variables; compares stitched TOML against existing `.drift/drift_package.toml` to emit `SKIP_IDENTICAL` when unchanged or `WRITE_CONFIG` when created/modified; prunes obsolete config files (`DELETE_ITEM`); updates `config_hashes` bucket in `.drift/render_lock.json`.
 
 * **`PackageHooksNode`**
@@ -390,7 +383,7 @@ context.save_lockfile()
 This guarantees self-pruning of stale hashes without cross-phase clobbering.
 
 #### End-to-End Lockfile `FileAction` Emission (`WRITE_CACHE` vs `SKIP_IDENTICAL`)
-Because `stage_repo` mirrors `render/<pkg>/` (including `.drift/render_lock.json`) 1:1 into `install/<pkg>/`, `render_package()` explicitly models the net lockfile transition across all 3 phases as a `FileAction`:
+Because `render_package()` tracks every mutation written into `render/<pkg>/` (including render-only `.drift/render_lock.json`, which `stage_repo` excludes when mirroring deployment control-plane artifacts into `install/<pkg>/`), it explicitly models the net lockfile transition across all 3 phases as a `FileAction`:
 1. **Baseline Snapshot**: Before Phase 1 runs, `_read_optional_lockfile_text(lock_path)` reads the existing `render/<pkg>/.drift/render_lock.json` text (or `None` on initial render).
 2. **Composite Lockfile Assembly**: After Phases 1–3 finish, `render_package()` constructs `final_lockfile` from the final `config_hashes`, `hook_hashes`, and `payload_hashes` reported by each phase's `DigestionResult.updated_lockfile`.
 3. **Dry-Run Unmaterialized Output Guard**: In `dry_run=True` mode, newly planned outputs in `phase1_final_res.rendered_paths`, `phase2_final_res.rendered_paths`, or `phase3_res.rendered_paths` are not written to disk (so their post-render disk hashes evaluate to `None` during simulation). `has_unmaterialized_dry_run_nodes` detects any non-existent rendered destination path so dry-run never falsely reports the lockfile as unchanged on a cold package.
@@ -419,7 +412,7 @@ The Render DAG is completely decoupled from direct host output through [`FileAct
 `render_package()` folds `(phase1_actions, phase2_actions, driftignore_actions, phase3_res.actions, (lock_action,))` through `merge_render_actions()` by `dst_path` while preserving deterministic execution order:
 * **Mutating + `SKIP_IDENTICAL` $\to$ Mutating**: If a pre-`prepare_source` pass creates/updates an item and the post-`prepare_source` refresh sees `SKIP_IDENTICAL`, the mutating action is preserved.
 * **`CREATE_COPY` + `UPDATE_COPY` $\to$ `CREATE_COPY`**: If a brand-new file is created and updated again within the same render run (e.g. modified by `prepare_source`), its net transition remains `CREATE_COPY`.
-* **Status Derivation**: `PackageRenderResult.status` resolves to `"UP_TO_DATE"` when `actions` is non-empty and contains zero mutating actions (`is_mutating_action`), or `"SUCCESS"` when any file or control-plane artifact changed. This gives `drift render -n` and `drift plan` 1:1 visibility with `drift stage -n` across payload files, `.drift/drift_package.toml`, `.drift/hooks/*`, `.drift/.drift_ignore`, and `.drift/render_lock.json`.
+* **Status Derivation**: `PackageRenderResult.status` resolves to `"UP_TO_DATE"` when `actions` is non-empty and contains zero mutating actions (`is_mutating_action`), or `"SUCCESS"` when any file or control-plane artifact changed. This gives `drift render -n` and `drift plan` complete visibility across payload files, deployment control-plane metadata (`.drift/drift_package.toml`, `.drift/hooks/*`, `.drift/.drift_ignore`), and render-only artifacts (`.drift/render_lock.json`, `.drift/render/`), while `drift stage -n` mirrors only the payload and deployment control-plane subset into `install/<pkg>/`.
 
 ### 8.3 Dry-Run Simulation (`--dry-run`)
 When `drift render --dry-run` (or `drift plan`) is invoked:

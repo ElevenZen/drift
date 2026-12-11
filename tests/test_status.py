@@ -360,6 +360,35 @@ class TestStatus(unittest.TestCase):
         self.assertEqual(status, "CLEAN")
         self.assertIsNone(diff)
 
+    def test_status_clean_after_comment_only_package_config_edit(self) -> None:
+        """Verifies editing comments in drift_package.toml (updating only .drift/render/ & lockfile) keeps status CLEAN."""
+        pkg = "pkg_comment_status"
+        pkg_src_dir = self.source_dir / pkg
+        pkg_src_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_src_dir / "drift_package.toml").write_text(f'[package]\nname="{pkg}"\ninstall_method="copy"\n')
+        (pkg_src_dir / "file.txt").write_text("content\n")
+
+        from drift.primitives.render_repo import run_primitive_2_render_packages, run_primitive_3_commit_render_repo
+        from drift.primitives.stage_repo import run_primitive_4_stage_render_to_install
+        from drift.primitives.install_repo import run_primitive_5_install, run_primitive_6_commit_install_repo
+
+        self.workspace_config.packages_enable[pkg] = True
+        run_primitive_2_render_packages(self.workspace_config, [pkg])
+        run_primitive_3_commit_render_repo(self.workspace_config, "initial render", [pkg])
+        run_primitive_4_stage_render_to_install(self.workspace_config, [pkg])
+        run_primitive_5_install(self.workspace_config, [pkg])
+        run_primitive_6_commit_install_repo(self.workspace_config, "initial install", [pkg])
+
+        # Edit only a comment in src/<pkg>/drift_package.toml
+        (pkg_src_dir / "drift_package.toml").write_text(
+            f'# comment only\n[package]\nname="{pkg}"\ninstall_method="copy"\n'
+        )
+        res = run_primitive_status(self.workspace_config, [pkg])
+        self.assertEqual(res.overall_status, "CLEAN")
+        self.assertEqual(res[0].template_status, "CLEAN")
+        self.assertEqual(res[0].pending_status, "CLEAN")
+        self.assertEqual(res[0].system_status, "CLEAN")
+
 
 if __name__ == "__main__":
     unittest.main()

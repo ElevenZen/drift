@@ -22,6 +22,7 @@ from drift.core.constants import (
     set_test_mode,
 )
 
+from drift.utils.env_utils import EnvImpact
 from drift.utils.file_inspect import check_can_symlink
 
 CAN_SYMLINK = check_can_symlink()
@@ -103,6 +104,7 @@ class TestScopedPruning(unittest.TestCase):
                 package_render_dir=Path("render/pkg_a"),
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.CONFIG,
+                env_impact=EnvImpact(),
                 cache=RenderCache(),
                 dry_run=True,
                 result=DigestionResult(rendered_paths=active_paths),
@@ -120,6 +122,7 @@ class TestScopedPruning(unittest.TestCase):
                 package_render_dir=Path("render/pkg_a"),
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.CONFIG,
+                env_impact=EnvImpact(),
                 cache=RenderCache(),
                 dry_run=False,
                 result=DigestionResult(rendered_paths=active_paths),
@@ -155,6 +158,7 @@ class TestScopedPruning(unittest.TestCase):
                 package_render_dir=Path("render/pkg_b"),
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.HOOKS,
+                env_impact=EnvImpact(),
                 cache=RenderCache(),
                 dry_run=True,
                 result=DigestionResult(rendered_paths=active_paths),
@@ -171,6 +175,7 @@ class TestScopedPruning(unittest.TestCase):
                 package_render_dir=Path("render/pkg_b"),
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.HOOKS,
+                env_impact=EnvImpact(),
                 cache=RenderCache(),
                 dry_run=False,
                 result=DigestionResult(rendered_paths=active_paths),
@@ -217,6 +222,7 @@ class TestScopedPruning(unittest.TestCase):
                 package_render_dir=Path("render/pkg_c"),
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=RenderCache(),
                 dry_run=False,
                 result=DigestionResult(rendered_paths=active_paths),
@@ -282,6 +288,7 @@ class TestDigestionModelsAndCache(unittest.TestCase):
                 package_render_dir=drift_root / "render/pkg",
                 lockfile=lock,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
 
@@ -312,6 +319,7 @@ class TestDigestionModelsAndCache(unittest.TestCase):
                 package_render_dir=drift_root / "render/pkg",
                 lockfile=lock,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 force=True,
                 cache=self.render_cache,
             )
@@ -390,6 +398,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=lockfile,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
 
@@ -437,6 +446,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=lock1,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
             digest_render_dag(payload_root, ctx1)
@@ -453,6 +463,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=loaded_lock,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
             result2 = digest_render_dag(payload_root2, ctx2)
@@ -498,6 +509,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
             digest_render_dag(payload_root, ctx1)
@@ -524,6 +536,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=loaded_lock,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
             result2 = digest_render_dag(payload_root2, ctx2)
@@ -552,6 +565,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
             digest_render_dag(payload_root, ctx1)
@@ -572,6 +586,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=loaded_lock,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
             result2 = digest_render_dag(payload_root2, ctx2)
@@ -598,6 +613,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
                 dry_run=True,
             )
@@ -638,7 +654,6 @@ class TestDigestRenderDAG(unittest.TestCase):
             cfg_node = PackageConfigNode(
                 dst_path=cfg_out,
                 sources=[IndependentFileNode(src_cfg)],
-                env_node=JsonNode({"USER": "tester"}),
                 package_dir=drift_root / "src" / pkg_name,
                 workspace_config=WorkspaceConfig(drift_root),
             )
@@ -649,6 +664,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.CONFIG,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
 
@@ -695,6 +711,7 @@ class TestDigestRenderDAG(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.HOOKS,
+                env_impact=EnvImpact(),
                 cache=self.render_cache,
             )
 
@@ -801,6 +818,7 @@ class TestRenderActionLogging(unittest.TestCase):
                 package_render_dir=pkg_render_dir,
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=RenderCache(),
                 force=True,
             )
@@ -844,6 +862,7 @@ class TestRenderActionLogging(unittest.TestCase):
                         package_render_dir=pkg_render_dir,
                         lockfile=RenderLockfile(),
                         bucket=RenderBucket.PAYLOAD,
+                        env_impact=EnvImpact(),
                         cache=RenderCache(),
                     )
 
@@ -893,6 +912,7 @@ class TestRenderActionLogging(unittest.TestCase):
                         package_render_dir=pkg_render_dir,
                         lockfile=RenderLockfile(),
                         bucket=RenderBucket.PAYLOAD,
+                        env_impact=EnvImpact(),
                         cache=RenderCache(),
                     )
 
@@ -912,6 +932,7 @@ class TestRenderActionLogging(unittest.TestCase):
                         package_render_dir=pkg_render_dir,
                         lockfile=RenderLockfile(),
                         bucket=RenderBucket.PAYLOAD,
+                        env_impact=EnvImpact(),
                         cache=RenderCache(),
                         force=True,
                     )
@@ -995,6 +1016,7 @@ class TestSymlinkAndMacOsPathResolution(unittest.TestCase):
                 package_render_dir=sym_pkg,
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=RenderCache(),
             )
             ctx.result.rendered_paths = [active_cfg, active_hook, active_payload, active_sub_payload, sym_payload_sub]
@@ -1049,6 +1071,7 @@ class TestSymlinkAndMacOsPathResolution(unittest.TestCase):
                 package_render_dir=render_pkg,
                 lockfile=lockfile1,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=cache1,
             )
             result1 = digest_render_dag(payload_root, ctx1)
@@ -1076,6 +1099,7 @@ class TestSymlinkAndMacOsPathResolution(unittest.TestCase):
                 package_render_dir=render_pkg,
                 lockfile=saved_lock,
                 bucket=RenderBucket.PAYLOAD,
+                env_impact=EnvImpact(),
                 cache=cache2,
             )
             result2 = digest_render_dag(payload_root2, ctx2)

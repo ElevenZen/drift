@@ -1365,7 +1365,8 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
         (hooks_dir / "old.sh").write_text("#!/bin/sh\necho old\n", encoding="utf-8")
         self._deploy_package_clean(pkg_name)
 
-        # 1. Static drift_package.toml update -> 3 Render Actions == 3 Stage Actions
+        # 1. Static drift_package.toml update -> 3 Render Actions (intermediate copy, WRITE_CONFIG, WRITE_CACHE),
+        #    and 1 Stage Action (.drift/drift_package.toml only; render-only cache/intermediate artifacts excluded)
         cfg_file = pkg_dir / "drift_package.toml"
         cfg_file.write_text(cfg_file.read_text(encoding="utf-8") + '\n[env.default]\nFOO = "2"\n', encoding="utf-8")
         ws1 = load_workspace_config(self.drift_root)
@@ -1376,7 +1377,11 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
         r1_mut = [a for a in p1.render_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
         s1_mut = [a for a in p1.stage_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
         self.assertEqual(len(r1_mut), 3)
-        self.assertEqual(len(s1_mut), 3)
+        self.assertEqual(len(s1_mut), 1)
+        self.assertEqual(
+            s1_mut[0].dst_path,
+            self.drift_root / "install" / pkg_name / ".drift" / "drift_package.toml",
+        )
         self.assertEqual(
             {a.action_type for a in r1_mut},
             {FileActionType.UPDATE_COPY, FileActionType.WRITE_CONFIG, FileActionType.WRITE_CACHE},
@@ -1389,13 +1394,13 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
         self.assertIn("🎨 Render Actions: (3 actions)", text1)
         self.assertIn("⚙️ [WRITE_CONFIG]    render/pkg_ctrl_1to1/.drift/drift_package.toml", text1)
         self.assertIn("💾 [WRITE_CACHE]     render/pkg_ctrl_1to1/.drift/render_lock.json", text1)
-        self.assertIn("📁 Stage Actions: (3 actions)", text1)
+        self.assertIn("📁 Stage Actions: (1 action)", text1)
 
         # Deploy clean baseline before Case 2
         with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
             main(["-C", self.drift_root.as_posix(), "deploy", pkg_name])
 
-        # 2. drift_hooks/* add + modify + delete -> 4 Render Actions == 4 Stage Actions
+        # 2. drift_hooks/* add + modify + delete -> 4 Render Actions (3 hooks + WRITE_CACHE), 3 Stage Actions (3 hooks)
         (hooks_dir / "h1.sh").write_text("#!/bin/sh\necho v2\n", encoding="utf-8")
         (hooks_dir / "new_hook.tmpl.sh").write_text("#!/bin/sh\necho ${FOO}\n", encoding="utf-8")
         (hooks_dir / "old.sh").unlink()
@@ -1407,7 +1412,7 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
         r2_mut = [a for a in p2.render_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
         s2_mut = [a for a in p2.stage_plan.actions if a.action_type != FileActionType.SKIP_IDENTICAL]
         self.assertEqual(len(r2_mut), 4)
-        self.assertEqual(len(s2_mut), 4)
+        self.assertEqual(len(s2_mut), 3)
         self.assertEqual(
             {a.action_type for a in r2_mut},
             {

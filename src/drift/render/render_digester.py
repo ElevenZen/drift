@@ -37,7 +37,7 @@ Layers (ordered bottom-up by dependency):
     Layer 2: Digestion Models, Cache Application & Scoped Pruning
         DigestionResult (actions, rendered_paths, skipped_paths, pruned_paths,
         updated_lockfile, active_paths, rebase)
-        DigestionContext (execution flags, template_env_scope, hash_file,
+        DigestionContext (execution flags, env_impact, hash_file,
         log_action, save_lockfile, add_active_hash)
         check_and_apply_cache(node, target_path, context) -> bool
         _prune_obsolete_entries(candidates, active_set, stop_dir, context) -> List[Path]
@@ -54,13 +54,9 @@ Layers (ordered bottom-up by dependency):
 from __future__ import annotations
 
 import logging
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, ContextManager, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from ..utils.env_utils import EnvImpact
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -76,8 +72,9 @@ from ..core.constants import (
 from ..core.exceptions import CyclicDependencyError
 from ..core.file_action import FileAction, NormalFileAction, FileActionType, format_action_line
 from ..core.folder_diff import list_folder_paths
+from ..utils.env_utils import EnvImpact
 from ..utils.file_ops import prune_empty_parents
-from ..utils.func_utils import when_none, when_not_none
+from ..utils.func_utils import when_none
 from ..utils.path_utils import (
     rebase_path,
     resolve_hybrid_path,
@@ -157,12 +154,12 @@ class DigestionContext:
     lockfile: RenderLockfile
     bucket: RenderBucket
     cache: RenderCache
+    env_impact: EnvImpact
     force: bool = False
     dry_run: bool = False
     silent: bool = False
     expected_executable_src_paths: FrozenSet[Path] = field(default_factory=frozenset)
     expected_executable_dst_paths: FrozenSet[Path] = field(default_factory=frozenset)
-    env_impact: Optional["EnvImpact"] = None
 
     # Result container mutated during traversal (all paths relative to drift_root)
     result: DigestionResult = field(default_factory=DigestionResult)
@@ -171,12 +168,12 @@ class DigestionContext:
     active_hashes: Set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.env_impact, EnvImpact):
+            raise ValueError(
+                f"DigestionContext.env_impact must be an EnvImpact instance, got {type(self.env_impact).__name__}."
+            )
         if not self.result.updated_lockfile.get_all_hashes():
             self.result.updated_lockfile = self.lockfile
-
-    def template_env_scope(self) -> ContextManager[Any]:
-        """Returns an os.environ context manager scoped strictly to template engine invocations."""
-        return when_none(when_not_none(self.env_impact, lambda imp: imp.scope()), nullcontext)
 
     @property
     def absolute_package_render_dir(self) -> Path:

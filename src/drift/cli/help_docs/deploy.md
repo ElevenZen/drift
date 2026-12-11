@@ -94,7 +94,7 @@ Immediately after `render/` is up to date—and **before** `install/` or your ho
 
 ### Step 3: Delta Staging (`Primitive 4: stage`)
 * Sequences targeted packages in **topological dependency order** (Kahn's algorithm) so prerequisites always stage and deploy before dependents.
-* Computes file deltas between `render/<pkg>/` and `install/<pkg>/`, mirrors updated files 1:1 into `install/<pkg>/`, and marks modified packages as `"staged"` in `install/state.toml`.
+* Computes file deltas between `render/<pkg>/` and `install/<pkg>/`, mirroring updated payload and deployment control-plane metadata (`.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/`) 1:1 into `install/<pkg>/` while excluding render-only cache and intermediate artifacts (`.drift/render_lock.json`, `.drift/render/`). Only packages with substantive changes are marked `"staged"` in `install/state.toml` and require hook validation or host delivery.
 
 ### Step 4: Physical Host Delivery (`Primitive 5: apply`)
 * Identifies packages requiring host delivery (packages with staged file/hook/config changes, packages not yet in `"installed"` state, or all targeted packages when `--reinstall` is passed).

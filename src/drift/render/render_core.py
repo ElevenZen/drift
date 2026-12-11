@@ -5,7 +5,7 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Layer 3: File Output Compilation (Public Entry Point)
-    render_template_to_file(engine_config, drift_root, template_file_path, output_file_path, input_file_path)
+    render_template_to_file(engine_config, drift_root, template_file_path, output_file_path, input_file_path, env)
         1. Render Template Content:
             render_template [Layer 2]
         2. Write Destination & Preserve Mode:
@@ -14,15 +14,15 @@ Layer 3: File Output Compilation (Public Entry Point)
             shutil.copymode (preserve permissions/mode)
 
 Layer 2: Core Render Execution
-    render_template(engine_config, drift_root, template_file_path, input_file_path)
+    render_template(engine_config, drift_root, template_file_path, input_file_path, env)
         1. Internal Engine Path (is_internal):
             render_template_internal [Layer 2]
-                python_envsubst
+                python_envsubst(content, error_cls, env=env)
         2. External Engine Validation & Input Resolution:
             validate_render_template_args [Layer 1]
             resolve_render_input_file [Layer 1]
         3. Subprocess Command Execution:
-            run_command (with %i and %s placeholder substitution)
+            run_command (with %i and %s placeholder substitution and explicit env)
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -41,11 +41,11 @@ import shutil
 import logging
 import subprocess
 from pathlib import Path
-from typing import Optional, Type, cast
+from typing import Mapping, Optional, Type
 
 from ..config.render_engine_config import RenderEngineConfig
 from ..core.constants import CONFIG_DIR_NAME
-from ..utils.func_utils import branch
+from ..utils.func_utils import branch, when_not_none
 from ..utils.process_utils import run_command
 from ..core.exceptions import DriftError, RenderError
 from ..utils.env_utils import python_envsubst
@@ -111,19 +111,21 @@ def resolve_render_input_file(
 def render_template_internal(
     template_file_path: Path,
     error_cls: Type[DriftError] = RenderError,
+    env: Optional[Mapping[str, str]] = None,
 ) -> str:
     """Validates template file existence and renders its content using the internal python_envsubst engine."""
     if not template_file_path.exists():
         raise FileNotFoundError(f"Template file not found: {template_file_path}")
     content = template_file_path.read_text(encoding="utf-8")
-    return python_envsubst(content, error_cls=error_cls)
+    return python_envsubst(content, error_cls=error_cls, env=env)
 
 
 def render_template(
     engine_config: RenderEngineConfig,
     drift_root: Path,
     template_file_path: Path,
-    input_file_path: Optional[Path] = None
+    input_file_path: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> str:
     """Renders a template file to a string using a specified render engine configuration.
 
@@ -137,6 +139,8 @@ def render_template(
         drift_root: The root directory of the drift workspace, used to resolve relative paths.
         template_file_path: The physical path to the template file to render.
         input_file_path: Optional explicit path to the engine's input file.
+        env: Optional read-only environment mapping passed directly to python_envsubst
+            or the external subprocess without mutating process-global os.environ.
 
     Returns:
         The rendered template content as a string.
@@ -147,31 +151,40 @@ def render_template(
     """
     if engine_config.is_internal:
         logger.debug(f"Using internal python_envsubst engine for '{template_file_path}'")
-        return render_template_internal(template_file_path)
+        return render_template_internal(template_file_path, env=env)
 
     validate_render_template_args(engine_config, template_file_path)
     if not engine_config.render_command:
         raise RenderError(f"Render engine '{engine_config.name}' has an empty render_command.")
 
-    resolved_input_file: Optional[Path] = None
+    template_posix = template_file_path.as_posix()
     if engine_config.requires_input_file:
-        resolved_input_file = resolve_render_input_file(
+        resolved_input_posix = resolve_render_input_file(
             engine_config=engine_config,
             engine_config_input_base_dir=drift_root / CONFIG_DIR_NAME,
             input_file_path_override=input_file_path,
-        )
+        ).as_posix()
+        cmd = list(map(
+                lambda token: token.replace("%i", resolved_input_posix).replace("%s", template_posix),
+                engine_config.render_command,
+            ))
+    else:
+        if any("%i" in token for token in engine_config.render_command):
+            raise RenderError(
+                f"Render engine '{engine_config.name}' command contains '%i', but requires_input_file is False."
+            )
+        cmd = list(map(
+                lambda token: token.replace("%s", template_posix),
+                engine_config.render_command,
+            ))
 
-    cmd = [
-        branch(
-            resolved_input_file is not None,
-            lambda: token.replace("%i", cast(Path, resolved_input_file).as_posix()),
-            lambda: token,
-        ).replace("%s", template_file_path.as_posix())
-        for token in engine_config.render_command
-    ]
+    subprocess_env = when_not_none(
+        env,
+        lambda m: branch(isinstance(m, dict), lambda: m, lambda: dict(m)),
+    )
 
     try:
-        result = run_command(cmd, text=True, suppress_output=True)
+        result = run_command(cmd, text=True, suppress_output=True, env=subprocess_env)
         return result.stdout
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
         err_msg = (
@@ -191,7 +204,8 @@ def render_template_to_file(
     drift_root: Path,
     template_file_path: Path,
     output_file_path: Path,
-    input_file_path: Optional[Path] = None
+    input_file_path: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Renders a template file and writes the output directly to the specified file path.
 
@@ -204,6 +218,7 @@ def render_template_to_file(
         template_file_path: The physical path to the template file to render.
         output_file_path: The path where the rendered content will be written.
         input_file_path: Optional explicit path to the engine's input file.
+        env: Optional read-only environment mapping passed directly to template rendering.
 
     Raises:
         FileNotFoundError, ValueError, RuntimeError: Same as render_template.
@@ -212,7 +227,8 @@ def render_template_to_file(
         engine_config=engine_config,
         drift_root=drift_root,
         template_file_path=template_file_path,
-        input_file_path=input_file_path
+        input_file_path=input_file_path,
+        env=env,
     )
 
     output_file_path.parent.mkdir(parents=True, exist_ok=True)

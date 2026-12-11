@@ -13,7 +13,7 @@ Pipeline Architecture:
                     * update_env_dict(scratch_base, ...) [Layer 1]
                     * resolve_env_references(raw_env, base_env, error_cls) [Layer 1]
                         -> topological_sort_env(raw_env, error_cls)
-                             -> _extract_var_refs() + topological_sort()
+                             -> extract_var_refs() + topological_sort()
                         -> python_envsubst(template_content, error_cls, env)
                 - Returns EnvResolve.create(current, effective, all_facts)
                     -> lazy cached EnvResolve.impact -> build_env_impact() -> EnvImpact
@@ -48,7 +48,7 @@ Layers (ordered bottom-up by dependency):
             * read_plain_secrets_file(file_path, required) -> Dict[str, str]
             * parse_env_file(file_path) -> Dict[str, str]
         - Reference Extraction, Kahn's DAG Sort & Substitution:
-            * _extract_var_refs(value) -> Set[str]
+            * extract_var_refs(value) -> FrozenSet[str]
             * topological_sort(graph, error_cls, cycle_msg_prefix) -> List[T]
             * topological_sort_env(raw_env, error_cls) -> List[str]
             * python_envsubst(template_content, error_cls, env) -> str
@@ -687,13 +687,14 @@ Capture groups:
 """
 
 
-def _extract_var_refs(value: str) -> Set[str]:
-    """Extracts the set of unescaped variable names referenced in a value string."""
-    return {
-        braced or plain
-        for escaped, braced, plain in ENV_VAR_PATTERN.findall(value)
-        if not escaped
-    }
+def extract_var_refs(value: str) -> FrozenSet[str]:
+    """Extracts the immutable set of unescaped variable names referenced in a text string."""
+    return frozenset(starmap(
+            lambda _escaped, braced, plain: braced or plain,
+            star_filter(
+                lambda escaped, _braced, _plain: not escaped,
+                ENV_VAR_PATTERN.findall(value),
+            )))
 
 
 T = TypeVar("T")
@@ -807,10 +808,9 @@ def topological_sort_env(
     raw_keys = set(raw_env.keys())
 
     # Build dependency graph: each key maps to internal dependencies within raw_env
-    graph: Dict[str, Set[str]] = {
-        k: _extract_var_refs(v) & raw_keys
-        for k, v in raw_env.items()
-    }
+    graph: Dict[str, Set[str]] = dict(starmap(
+            lambda k, v: (k, set(extract_var_refs(v) & raw_keys)),
+            raw_env.items()))
 
     return topological_sort(
         graph,

@@ -1083,6 +1083,118 @@ def configure_package(context):
         res2 = render_package(ws_symlink, pkg_dir)
         self.assertEqual(res2.status, "UP_TO_DATE")
 
+    def test_internal_envsubst_and_static_package_env_denoise_invariance(self) -> None:
+        """Verifies Layer 1 env denoising:
+        1. Internal python_envsubst templates only track referenced $VAR/${VAR} (ignoring drift_ip_addresses,
+           unrelated workspace/package env vars, and escaped \\$VAR), while tracking referenced host os.environ vars.
+        2. Static packages (no templates) keep config_hashes & render_lock.json invariant across IP/unrelated env churn,
+           yet still update when a natively interpolated ${VAR} in drift_package.toml changes.
+        3. Template digestion never mutates process-global os.environ.
+        """
+        import drift.utils.host_facts as hf
+        from drift.core.constants import RENDER_LOCK_FILE_NAME, WORKSPACE_CONFIG_FILE_NAME
+
+        # Create workspace with two packages: one templated (internal envsubst) and one purely static
+        pkg_tmpl = self.src_dir / "pkg_denoise_tmpl"
+        pkg_tmpl.mkdir(parents=True, exist_ok=True)
+        (pkg_tmpl / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "pkg_denoise_tmpl"\n\n[env.default]\nUSED_VAR = "u1"\nUNUSED_PKG_VAR = "p1"\n',
+            encoding="utf-8",
+        )
+        (pkg_tmpl / "app.envst.conf").write_text(
+            "used=${USED_VAR}\nhost=${DRIFT_TEST_HOST_AMBIENT}\nescaped=\\$IGNORED_ESC\n",
+            encoding="utf-8",
+        )
+
+        pkg_static = self.src_dir / "pkg_denoise_static"
+        pkg_static.mkdir(parents=True, exist_ok=True)
+        (pkg_static / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "pkg_denoise_static"\n\n[env.default]\nSTATIC_VAL = "${INTERP_WS_VAR}"\n',
+            encoding="utf-8",
+        )
+        (pkg_static / "plain.txt").write_text("hello static\n", encoding="utf-8")
+
+        def _write_ws(noise: str, interp: str) -> WorkspaceConfig:
+            (self.drift_root / "config").mkdir(parents=True, exist_ok=True)
+            (self.drift_root / "config" / WORKSPACE_CONFIG_FILE_NAME).write_text(
+                '[workspace]\n[packages.enable]\nDEFAULT = true\n'
+                f'[env.default]\nWS_NOISE = "{noise}"\nINTERP_WS_VAR = "{interp}"\n'
+                '[render.envsubst]\nsuffix = "envst"\nrender_command = "internal"\n',
+                encoding="utf-8",
+            )
+            return WorkspaceConfig.from_workspace_dir(self.drift_root)
+
+        orig_facts = dict(hf.SYSTEM_FACTS)
+        orig_host_var = os.environ.get("DRIFT_TEST_HOST_AMBIENT")
+        orig_esc_var = os.environ.get("IGNORED_ESC")
+        try:
+            hf.SYSTEM_FACTS["drift_ip_addresses"] = "10.0.0.1"
+            os.environ["DRIFT_TEST_HOST_AMBIENT"] = "ambient_v1"
+            os.environ["IGNORED_ESC"] = "esc_v1"
+            os.environ.pop("USED_VAR", None)
+
+            ws1 = _write_ws(noise="n1", interp="iv1")
+            r_tmpl_1 = render_package(ws1, pkg_tmpl)
+            r_stat_1 = render_package(ws1, pkg_static)
+            self.assertEqual(r_tmpl_1.status, "SUCCESS")
+            self.assertEqual(r_stat_1.status, "SUCCESS")
+            # Process-global os.environ must NOT have been polluted with package env vars
+            self.assertNotIn("USED_VAR", os.environ)
+            self.assertEqual(
+                (self.render_dir / "pkg_denoise_tmpl" / "app.conf").read_text(encoding="utf-8"),
+                "used=u1\nhost=ambient_v1\nescaped=$IGNORED_ESC\n",
+            )
+
+            lock_tmpl = self.render_dir / "pkg_denoise_tmpl" / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME
+            lock_stat = self.render_dir / "pkg_denoise_static" / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME
+            lock_tmpl_v1 = lock_tmpl.read_text(encoding="utf-8")
+            lock_stat_v1 = lock_stat.read_text(encoding="utf-8")
+
+            # Mutate volatile drift_ip_addresses, unrelated workspace env, and escaped var -> 0 churn in BOTH packages!
+            hf.SYSTEM_FACTS["drift_ip_addresses"] = "192.168.1.2;10.0.0.2"
+            os.environ["IGNORED_ESC"] = "esc_v2"
+            ws2 = _write_ws(noise="n2", interp="iv1")
+            r_tmpl_2 = render_package(ws2, pkg_tmpl)
+            r_stat_2 = render_package(ws2, pkg_static)
+            self.assertEqual(r_tmpl_2.status, "UP_TO_DATE")
+            self.assertEqual(r_stat_2.status, "UP_TO_DATE")
+            self.assertEqual(lock_tmpl.read_text(encoding="utf-8"), lock_tmpl_v1)
+            self.assertEqual(lock_stat.read_text(encoding="utf-8"), lock_stat_v1)
+
+            # Mutate host os.environ variable referenced by internal template (even though NOT in [env.fallback]) -> invalidates!
+            os.environ["DRIFT_TEST_HOST_AMBIENT"] = "ambient_v2"
+            ws3 = _write_ws(noise="n2", interp="iv1")
+            r_tmpl_3 = render_package(ws3, pkg_tmpl)
+            self.assertEqual(r_tmpl_3.status, "SUCCESS")
+            self.assertEqual(
+                (self.render_dir / "pkg_denoise_tmpl" / "app.conf").read_text(encoding="utf-8"),
+                "used=u1\nhost=ambient_v2\nescaped=$IGNORED_ESC\n",
+            )
+            # Static package remains untouched
+            self.assertEqual(render_package(ws3, pkg_static).status, "UP_TO_DATE")
+
+            # Mutate workspace var natively interpolated into static package's drift_package.toml -> updates config & lockfile!
+            ws4 = _write_ws(noise="n2", interp="iv2")
+            r_stat_4 = render_package(ws4, pkg_static)
+            self.assertEqual(r_stat_4.status, "SUCCESS")
+            self.assertIn(
+                'STATIC_VAL = "iv2"',
+                (self.render_dir / "pkg_denoise_static" / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).read_text(encoding="utf-8"),
+            )
+            self.assertNotEqual(lock_stat.read_text(encoding="utf-8"), lock_stat_v1)
+            self.assertEqual(render_package(ws4, pkg_static).status, "UP_TO_DATE")
+        finally:
+            hf.SYSTEM_FACTS.clear()
+            hf.SYSTEM_FACTS.update(orig_facts)
+            if orig_host_var is None:
+                os.environ.pop("DRIFT_TEST_HOST_AMBIENT", None)
+            else:
+                os.environ["DRIFT_TEST_HOST_AMBIENT"] = orig_host_var
+            if orig_esc_var is None:
+                os.environ.pop("IGNORED_ESC", None)
+            else:
+                os.environ["IGNORED_ESC"] = orig_esc_var
+
 
 if __name__ == "__main__":
     unittest.main()

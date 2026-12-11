@@ -173,8 +173,8 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
    * Before mutating `install/` or `state.toml`, `drift deploy` runs both `prepare_stage_packages` and `prepare_install` (using `install_path_mask`) so any pre-flight failure aborts cleanly with zero rollback needed.
 6. **CLI Privilege & Sudo Guard**:
    * Running the `drift` CLI under `sudo` on a user-owned workspace is prohibited (`check_sudo_and_root`) to prevent `$HOME`/`~` expanding to `/root` and root-owned file corruption in `render/.git` and `install/.git`. Root deployment is configured per-package via `sudo = true`.
-7. **Stage Structural Fidelity Invariant**:
-   * `install/<pkg>/` mirrors `render/<pkg>/` with 100% 1:1 structural fidelity, including `.drift_keep` empty-folder stubs and `.drift/` control-plane files (`.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/`, `.drift/render/`).
+7. **Stage Deployment-Control-Plane Fidelity Invariant**:
+   * `install/<pkg>/` mirrors `render/<pkg>/` with 100% 1:1 structural fidelity across payload files, `.drift_keep` empty-folder stubs, and deployment control-plane metadata (`.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/`), while excluding render-only cache/intermediate artifacts (`.drift/render_lock.json`, `.drift/render/`). Consequently, comment-only or lockfile-only changes produce zero staging deltas and skip sudo prompts, hook checks, and `install` execution.
 8. **Render Engine Scope Invariant**:
    * Package configuration templates (`src/<pkg>/drift_package.<suffix>.toml`) can only be compiled by global workspace render engines (`drift_workspace.toml`) during Phase 1 bootstrap. Package-level `[render.<name>]` engines operate strictly in Phase 2 (hooks) and Phase 3 (payload).
 9. **Lifecycle Hooks & `drift_hooks/` Isolation**:
@@ -189,6 +189,7 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
 12. **Render DAG & Incremental Merkle Invariance**:
     * Compilation runs in 3 isolated phases: Phase 1 (Config) $\rightarrow$ Phase 2 (Hooks) $\rightarrow$ Phase 3 (Payload).
     * Re-rendering is skipped when $\Delta [I, T, V, E] = \emptyset$ via cryptographic Merkle hashes persisted across 3 isolated buckets in `.drift/render_lock.json` (`config_hashes`, `hook_hashes`, `payload_hashes`) and cached in-memory via `RenderCache`.
+    * Built-in `internal` (`python_envsubst`) templates bind $V$ strictly to their statically referenced `$VAR` / `${VAR}` names (`extract_var_refs()`) projected from `full_env()`; external engines default to `use_env = true` (tracking `restricted_env()` and receiving a read-only `full_env()` dict without mutating `os.environ`) or may set `use_env = false` to omit both env hashing and env injection.
 13. **Full-Cycle Dry-Run Engine & Path Mask Invariant**:
     * `drift plan` and `drift deploy --dry-run` compile directly into the transient `render/` working tree (consistent with `drift status`, `drift diff`, and `drift adopt`) with zero mutations to `src/`, `render/.git` commits, `install/`, `state.toml`, or host files, using `install_path_mask` / `source_dir_mask` to evaluate existing host symlinks against canonical `install/` paths.
 14. **3-State Path Taxonomy & Cross-Platform Anchor Invariant**:

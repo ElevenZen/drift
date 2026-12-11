@@ -393,6 +393,7 @@ def _execute_load_package_config_dag(
         env_node=env_node,
         render_engines=workspace_config.render_engine_configs,
         cache=render_cache,
+        env_impact=env_res.impact,
         path_translation=translation_map,
         drift_root=workspace_config.drift_root,
         package_render_dir=pkg_render_dir,
@@ -405,7 +406,6 @@ def _execute_load_package_config_dag(
     cfg_node = PackageConfigNode(
         dst_path=dst_path,
         sources=cand_nodes,
-        env_node=env_node,
         package_dir=package_dir,
         workspace_config=workspace_config,
     )

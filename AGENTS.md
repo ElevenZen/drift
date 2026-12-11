@@ -36,7 +36,7 @@
   * Execution handlers enforce canonical preconditions without guessing, pass dependencies explicitly (no ambient globals), honor execution flags inside the inner primitive itself (`execute_hook_spec` scopes `package_envs()` when `HookExecFlags.load_envs` is `True` without duplicate outer `env_ctx` wrappers in callers), and enforce file-mode normalizations (`0o755` hook permissions) inside the DAG before Merkle hashing rather than in separate pre/post passes.
 * **Git Index & Stage Fidelity**:
   * **Preserve Git Index & Status**: Never run git commands that alter git index, staging status, or workspace state (`git add`, `git restore`, `git reset`, `git commit`) unless explicitly instructed by the user.
-  * **Stage 1:1 Fidelity**: `stage_repo` mirrors `render/` into `install/` with strict 1:1 fidelity across payload and `.drift/` control-plane metadata.
+  * **Stage Deployment-Control-Plane Fidelity**: `stage_repo` mirrors payload files, `.drift_keep` stubs, and deployment control-plane metadata (`.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/`) from `render/` into `install/` with strict 1:1 fidelity while excluding render-only cache/intermediate artifacts (`.drift/render_lock.json`, `.drift/render/`).
 * **Privacy, Links & Markdown Formatting**:
   * Never leak host-specific paths (`/home/<user>`), usernames, IPs, or credentials in code, comments, docs, or tests; use relative repository links (`[file.py](src/drift/...)`) and generic placeholders (`~`, `$HOME`, `test_user`).
   * Avoid ASCII box-drawing tables (`┌───┐`), keep Markdown table cells concise (move details to bullets below), and prefer Markdown lists over Mermaid for simple linear or tree flows.

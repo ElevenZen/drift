@@ -139,7 +139,7 @@ Provides deep comparisons between configuration layers:
 *   **`drift diff [packages...] --system` (or `-s`, Diff B)**: Visualizes Active System Drift (`System` vs `install/`).
 *   **`drift diff [packages...] --stat`**: Shows a concise diffstat summary of file change counts.
 *   **`drift diff [packages...] --side-by-side` (or `-y`)**: Launches an interactive visual diff session in your configured editor (`$VISUAL`, `$EDITOR`, Neovim/Vim `<editor> <left> -c "vert diffsplit <right>"`, VS Code / VSCodium `code` / `codium` / `code-oss` / `code-insiders` `--wait --diff`, or GNU Emacs `ediff`) comparing changed file pairs.
-*   **Diff Filtering**: Excludes internal synthetic artifacts (`.drift/render_lock.json`) and editor/OS temporary files (`TEMPORARY_FILE_PATTERNS`, including `*.gitignore*`) while cleanly displaying user modifications to package metadata (`drift_package.toml`, `.drift_ignore`).
+*   **Diff Filtering**: Excludes render-only internal artifacts (`.drift/render_lock.json`, `.drift/render/`) and editor/OS temporary files (`TEMPORARY_FILE_PATTERNS`, including `*.gitignore*`) while cleanly displaying user modifications to deployment control-plane metadata (`drift_package.toml`, `.drift_ignore`, `.drift/hooks/`).
 *   **`--json`**: Returns a typed `DiffResult` containing per-package added, modified, and deleted files.
 
 ---

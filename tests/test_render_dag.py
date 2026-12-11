@@ -46,6 +46,7 @@ from drift.render.render_expansion import (
     translate_path,
 )
 from drift.render.render_lock import RenderLockfile, RenderBucket
+from drift.utils.env_utils import EnvImpact
 
 
 class TestRenderDAG(unittest.TestCase):
@@ -353,6 +354,7 @@ class TestRenderDAG(unittest.TestCase):
         mock_engine.suffix = "envst"
         mock_engine.render_command = "envsubst < %s"
         mock_engine.is_internal = False
+        mock_engine.use_env = True
         mock_engine.input_file = None
         mock_engine.strip_suffix.return_value = "config.toml"
 
@@ -394,6 +396,7 @@ class TestRenderDAG(unittest.TestCase):
         mustache_engine.suffix = "mustache"
         mustache_engine.render_command = "mustache %i %s"
         mustache_engine.is_internal = False
+        mustache_engine.use_env = True
         mustache_engine.input_file = Path("/workspace/src/test_pkg/data.json.envst")
         mustache_engine.strip_suffix.return_value = "rendered.html"
 
@@ -403,6 +406,7 @@ class TestRenderDAG(unittest.TestCase):
         envsubst_engine.suffix = "envst"
         envsubst_engine.render_command = "envsubst < %s"
         envsubst_engine.is_internal = False
+        envsubst_engine.use_env = True
         envsubst_engine.input_file = None
         envsubst_engine.strip_suffix.return_value = "data.json"
 
@@ -447,6 +451,7 @@ class TestRenderDAG(unittest.TestCase):
         envsubst_engine.suffix = "envst"
         envsubst_engine.render_command = "envsubst < %s"
         envsubst_engine.is_internal = False
+        envsubst_engine.use_env = True
         envsubst_engine.input_file = None
         envsubst_engine.strip_suffix.return_value = "mustache.json"
 
@@ -479,6 +484,7 @@ class TestRenderDAG(unittest.TestCase):
         envsubst_engine.render_command = "envsubst"
         envsubst_engine.suffix = "envst"
         envsubst_engine.is_internal = False
+        envsubst_engine.use_env = True
         envsubst_engine.input_file = None
         envsubst_engine.strip_suffix.return_value = "mustache.json"
 
@@ -558,6 +564,7 @@ class TestRenderDAG(unittest.TestCase):
         mock_engine.suffix = "envst"
         mock_engine.render_command = "envsubst < %s"
         mock_engine.is_internal = False
+        mock_engine.use_env = True
         mock_engine.input_file = None
         mock_engine.strip_suffix.side_effect = lambda f: f.replace(".envst", "")
 
@@ -594,6 +601,7 @@ class TestRenderDAG(unittest.TestCase):
         mock_engine.suffix = "envst"
         mock_engine.render_command = "envsubst < %s"
         mock_engine.is_internal = False
+        mock_engine.use_env = True
         mock_engine.input_file = None
         mock_engine.strip_suffix.return_value = "config.toml"
 
@@ -811,7 +819,6 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         node = PackageConfigNode(
             dst_path=dst_path,
             sources=[],
-            env_node=JsonNode({}),
             package_dir=pkg_dir,
             workspace_config=self.workspace_config,
         )
@@ -829,7 +836,6 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         node = PackageConfigNode(
             dst_path=dst_path,
             sources=[dep_node],
-            env_node=JsonNode({}),
             package_dir=pkg_dir,
             workspace_config=self.workspace_config,
         )
@@ -844,7 +850,6 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         node = PackageConfigNode(
             dst_path=dst_path,
             sources=[],
-            env_node=JsonNode({}),
             package_dir=pkg_dir,
             workspace_config=self.workspace_config,
         )
@@ -873,7 +878,6 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         node = PackageConfigNode(
             dst_path=dst_path,
             sources=[dep_node],
-            env_node=JsonNode({}),
             package_dir=pkg_dir,
             workspace_config=self.workspace_config,
         )
@@ -886,6 +890,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             lockfile=RenderLockfile(),
             bucket=RenderBucket.CONFIG,
             cache=self.cache,
+            env_impact=EnvImpact(),
             silent=True,
         )
 
@@ -903,6 +908,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             lockfile=RenderLockfile(),
             bucket=RenderBucket.CONFIG,
             cache=self.cache,
+            env_impact=EnvImpact(),
             silent=True,
         )
         digest_render_dag(node, ctx2)
@@ -944,7 +950,6 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         node = PackageConfigNode(
             dst_path=dst_path,
             sources=[dep_node],
-            env_node=JsonNode({}),
             package_dir=pkg_dir,
             workspace_config=self.workspace_config,
         )
@@ -969,6 +974,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             lockfile=RenderLockfile(),
             bucket=RenderBucket.CONFIG,
             cache=self.cache,
+            env_impact=EnvImpact(),
             silent=True,
         )
         # Should NOT raise ValueError: FileActionType.SKIP_IDENTICAL must have src_path set
@@ -1000,7 +1006,6 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         node = PackageConfigNode(
             dst_path=dst_path,
             sources=[dep_node],
-            env_node=JsonNode({}),
             package_dir=pkg_dir,
             workspace_config=self.workspace_config,
         )
@@ -1012,6 +1017,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             lockfile=RenderLockfile(),
             bucket=RenderBucket.CONFIG,
             cache=self.cache,
+            env_impact=EnvImpact(),
             silent=True,
         )
 
@@ -1046,7 +1052,6 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         node = PackageConfigNode(
             dst_path=dst_path,
             sources=[dep_node],
-            env_node=JsonNode({}),
             package_dir=pkg_dir,
             workspace_config=self.workspace_config,
         )
@@ -1058,6 +1063,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             lockfile=RenderLockfile(),
             bucket=RenderBucket.CONFIG,
             cache=self.cache,
+            env_impact=EnvImpact(),
             silent=True,
         )
 
@@ -1091,7 +1097,6 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         node = PackageConfigNode(
             dst_path=dst_path,
             sources=[dep_node],
-            env_node=JsonNode({}),
             package_dir=pkg_dir,
             workspace_config=self.workspace_config,
         )
@@ -1103,6 +1108,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             lockfile=RenderLockfile(),
             bucket=RenderBucket.CONFIG,
             cache=self.cache,
+            env_impact=EnvImpact(),
             silent=True,
         )
 
@@ -1178,6 +1184,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
             lockfile=lock,
             bucket=RenderBucket.PAYLOAD,
             cache=self.cache,
+            env_impact=EnvImpact(),
             silent=True,
         )
         digest_render_dag(payload_root, ctx)
@@ -1198,6 +1205,7 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
                 lockfile=RenderLockfile(),
                 bucket=RenderBucket.HOOKS,
                 cache=RenderCache(),
+                env_impact=EnvImpact(),
                 silent=True,
                 expected_executable_src_paths=frozenset({src_hook}),
             )
@@ -1242,6 +1250,48 @@ class TestPackageConfigNodeResolutionAndEmptyGuard(unittest.TestCase):
         self.assertIsInstance(tmpl_node, EngineOutputFileNode)
         assert isinstance(tmpl_node, EngineOutputFileNode)
         self.assertEqual(tmpl_node.dst_path, render_pkg / "conf.envst.d" / "app.conf")
+
+    def test_digestion_context_requires_valid_env_impact_and_render_template_guards_percent_i(self) -> None:
+        """Verifies DigestionContext rejects None/non-EnvImpact and render_template rejects '%i' when requires_input_file is False."""
+        from types import SimpleNamespace
+        from typing import cast
+        from drift.config.render_engine_config import RenderEngineConfig
+        from drift.core.exceptions import RenderError
+        from drift.render.render_core import render_template
+
+        # 1. DigestionContext enforces non-None EnvImpact at runtime
+        for bad_impact in (None, {}):
+            with self.assertRaises(ValueError) as cm_ctx:
+                DigestionContext(
+                    drift_root=self.root,
+                    package_name="pkg",
+                    package_render_dir=self.render_dir / "pkg",
+                    lockfile=RenderLockfile(),
+                    bucket=RenderBucket.PAYLOAD,
+                    cache=self.cache,
+                    env_impact=cast(EnvImpact, bad_impact),
+                )
+            self.assertIn("env_impact must be an EnvImpact instance", str(cm_ctx.exception))
+
+        # 2. render_template rejects '%i' in render_command when requires_input_file is False
+        tmpl_file = self.root / "sample.tmpl"
+        tmpl_file.write_text("hello", encoding="utf-8")
+        inconsistent_engine = cast(
+            RenderEngineConfig,
+            SimpleNamespace(
+                name="broken_engine",
+                is_internal=False,
+                requires_input_file=False,
+                render_command=("echo", "%i", "%s"),
+            ),
+        )
+        with self.assertRaises(RenderError) as cm_render:
+            render_template(
+                engine_config=inconsistent_engine,
+                drift_root=self.root,
+                template_file_path=tmpl_file,
+            )
+        self.assertIn("contains '%i', but requires_input_file is False", str(cm_render.exception))
 
 
 if __name__ == "__main__":

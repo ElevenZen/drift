@@ -166,6 +166,19 @@ PRETTY_NAME="Ubuntu 22.04.1 LTS"
         self.assertIn("drift_os", cached)
         self.assertTrue(len(cached) >= 6)
 
+    def test_get_host_ip_addresses_returns_deterministically_sorted_list(self) -> None:
+        """Verifies get_host_ip_addresses sorts enumerated IPs deterministically regardless of interface order."""
+        from drift.utils.host_facts import get_host_ip_addresses
+
+        mock_socket = patch("drift.utils.host_facts.socket.socket", side_effect=OSError("disabled"))
+        if sys.platform == "win32":
+            enum_patch = patch("drift.utils.host_facts._get_ips_from_windows", return_value=["192.168.1.20", "10.0.0.5", "172.16.0.1"])
+        else:
+            enum_patch = patch("drift.utils.host_facts._get_ips_from_getifaddrs", return_value=["192.168.1.20", "10.0.0.5", "172.16.0.1"])
+        with enum_patch, mock_socket:
+            ips = get_host_ip_addresses()
+        self.assertEqual(ips, ["10.0.0.5", "172.16.0.1", "192.168.1.20"])
+
 
 if __name__ == "__main__":
     unittest.main()

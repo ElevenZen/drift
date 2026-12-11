@@ -26,8 +26,9 @@ Pipeline Architecture:
          and validates against nested ignore files (DriftIgnore.load_from_dir).
        - Builds Phase 3 DAG (build_phase3_payload_dag -> _is_renderable_payload_item
          -> build_package_dag), digests into RenderBucket.PAYLOAD via
-         digest_render_dag inside pkg_config.package_envs(), and triggers
-         post_render lifecycle hook (pkg_config.hooks.trigger_post_render).
+         digest_render_dag (passing env_impact on DigestionContext without
+         mutating process-global os.environ), and triggers post_render lifecycle
+         hook (pkg_config.hooks.trigger_post_render).
 
     4. Lockfile Action Diffing & Result Assembly (render_package)
        - Compares assembled RenderLockfile.to_json_text() against initial text
@@ -49,7 +50,7 @@ Layers (ordered bottom-up by dependency):
         _trigger_prepare_source_with_notice(pkg_config, render_cache, resolved_hook_flags) -> HookResult
         _execute_phase3_payload(pkg_config, render_cache, opts, resolved_hook_flags) -> Tuple[DigestionResult, List[FileAction], List[str], List[str]]
         _read_optional_lockfile_text(lock_path) -> Optional[str]
-        _compile_config_and_hooks(workspace_config, package_dir, opts, scoped_opts) -> Tuple[PackageConfig, DigestionResult, DigestionResult]
+        _compile_config_and_hooks(workspace_config, package_dir, opts) -> Tuple[PackageConfig, DigestionResult, DigestionResult]
         _evaluate_requirements_and_prepare_source(pkg_config, workspace_config, opts, hook_flags) -> Tuple[Optional[PackageRenderResult], bool]
 
     Layer 3: Single-Package Pipeline Entry Point
@@ -349,10 +350,10 @@ def _execute_phase3_payload(
         force=opts.no_cache,
         dry_run=opts.dry_run,
         silent=opts.silent,
+        env_impact=pkg_ctx.env_resolve.impact,
     )
 
-    with pkg_config.package_envs():
-        digest_render_dag(payload_root, ctx)
+    digest_render_dag(payload_root, ctx)
 
     if any(a.dst_path is None for a in ctx.result.actions):
         raise RuntimeError(f"Unexpected render action with dst_path=None in package '{package_name}'.")
@@ -403,7 +404,6 @@ def _compile_config_and_hooks(
     workspace_config: WorkspaceConfig,
     package_dir: Path,
     opts: RenderOptions,
-    scoped_opts: RenderOptions,
 ) -> Tuple[PackageConfig, DigestionResult, DigestionResult]:
     """Compiles Phase 1 package configuration and Phase 2 lifecycle/custom hooks."""
     from .render_hooks import render_hooks
@@ -419,9 +419,9 @@ def _compile_config_and_hooks(
         hooks=pkg_config.hooks,
         render_cache=workspace_config.render_cache,
         settings=workspace_config.settings,
-        dry_run=scoped_opts.dry_run,
-        silent=scoped_opts.silent,
-        no_cache=scoped_opts.no_cache,
+        dry_run=opts.dry_run,
+        silent=opts.silent,
+        no_cache=opts.no_cache,
     )
     return pkg_config, phase1_res, phase2_res
 
@@ -486,8 +486,6 @@ def render_package(
     package_name = package_dir.name
     opts = RenderOptions.resolve(options)
     hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
-    scoped_flags = hook_flags.with_overrides(load_envs=False)
-    scoped_opts = replace(opts, flags=scoped_flags)
 
     real_render_pkg_dir = workspace_config.render_path / package_name
     had_render_dir = real_render_pkg_dir.exists()
@@ -499,7 +497,6 @@ def render_package(
         workspace_config=workspace_config,
         package_dir=package_dir,
         opts=opts,
-        scoped_opts=scoped_opts,
     )
 
     skip_res, source_may_change = _evaluate_requirements_and_prepare_source(
@@ -526,20 +523,18 @@ def render_package(
             workspace_config=workspace_config,
             package_dir=package_dir,
             opts=opts,
-            scoped_opts=scoped_opts,
         )
         phase1_actions = merge_render_actions(phase1_res.actions, phase1_post.actions)
         phase1_final_res = phase1_post
         phase2_actions = merge_render_actions(phase2_res.actions, phase2_post.actions)
         phase2_final_res = phase2_post
 
-    with pkg_config.package_envs():
-        phase3_res, driftignore_actions, rendered_files, copied_files = _execute_phase3_payload(
-            pkg_config=pkg_config,
-            render_cache=workspace_config.render_cache,
-            opts=scoped_opts,
-            resolved_hook_flags=scoped_flags,
-        )
+    phase3_res, driftignore_actions, rendered_files, copied_files = _execute_phase3_payload(
+        pkg_config=pkg_config,
+        render_cache=workspace_config.render_cache,
+        opts=opts,
+        resolved_hook_flags=hook_flags,
+    )
 
     final_lockfile = RenderLockfile(
         config_hashes=set(phase1_final_res.updated_lockfile.config_hashes),
