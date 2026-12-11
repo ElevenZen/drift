@@ -414,19 +414,44 @@ class TestProcessUtils(unittest.TestCase):
         try:
             with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()), \
                  patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_sub:
-                child_env = {**os.environ, "DRIFT_TEST_ADDED": "abc", "DRIFT_TEST_SECRET": "raw_hidden_xyz"}
+                child_env = {
+                    **os.environ,
+                    "MY_TEST_ADDED": "abc",
+                    "MY_TEST_SECRET": "raw_hidden_xyz",
+                    "DRIFT_TEST_FACT": "fact_val",
+                }
                 with self.assertLogs("drift.utils.process_utils", level="DEBUG") as cm_logs:
                     run_command(
                         ["echo", "hi"],
                         env=child_env,
-                        mask_env_keys=frozenset({"DRIFT_TEST_SECRET"}),
+                        mask_env_keys=frozenset({"MY_TEST_SECRET"}),
                     )
                 combined = "\n".join(cm_logs.output)
-                self.assertIn("[External] Env diff (+2 added):", combined)
-                self.assertIn("'DRIFT_TEST_ADDED': 'abc'", combined)
-                self.assertIn("'DRIFT_TEST_SECRET': '****'", combined)
+                expected_drift_key = "drift_test_fact" if sys.platform == "win32" else "DRIFT_TEST_FACT"
+                self.assertIn("[External] Env diff (+3 added):", combined)
+                self.assertIn("'MY_TEST_ADDED': 'abc'", combined)
+                self.assertIn("'MY_TEST_SECRET': '****'", combined)
+                self.assertIn(f"'{expected_drift_key}': 'fact_val'", combined)
                 self.assertNotIn("raw_hidden_xyz", combined)
                 self.assertNotIn("mask_env_keys", mock_sub.call_args.kwargs)
+
+                # On Windows, normalize_windows_drift_env lowercases drift_* keys before logging and masking
+                with patch.object(sys, "platform", "win32"):
+                    win_child_env = {
+                        **os.environ,
+                        "DRIFT_WIN_PUB": "ok",
+                        "DRIFT_WIN_SEC": "win_hidden_val",
+                    }
+                    with self.assertLogs("drift.utils.process_utils", level="DEBUG") as cm_win:
+                        run_command(
+                            ["echo", "win"],
+                            env=win_child_env,
+                            mask_env_keys=frozenset({"DRIFT_WIN_SEC"}),
+                        )
+                    win_combined = "\n".join(cm_win.output)
+                    self.assertIn("'drift_win_pub': 'ok'", win_combined)
+                    self.assertIn("'drift_win_sec': '****'", win_combined)
+                    self.assertNotIn("win_hidden_val", win_combined)
 
                 # Identical env emits zero [External] Env diff lines
                 with self.assertLogs("drift.utils.process_utils", level="DEBUG") as cm_noop:
