@@ -26,8 +26,7 @@ audits live system drift, and executes deployments using atomic, reversible work
 [Zone 4: Active Host System]     Target destinations (~, /etc, etc.)
 ```
 
-> [!NOTE]
-> **Composite Deployment**: The commonly used command `drift deploy` is a composite workflow that automatically executes **Render ➔ Stage ➔ Apply** in sequence.
+> **Note — Composite Deployment:** The commonly used command `drift deploy` is a composite workflow that automatically executes **Render → Stage → Apply** in sequence.
 
 ---
 
@@ -130,6 +129,7 @@ Understanding these core concepts establishes the mental model:
 *   `drift help drift_workspace.toml`  Complete workspace global configuration reference, merging, and engine DAGs.
 *   `drift help src`                   Learn about the declarative source directory (`src/`).
 *   `drift help render`                Understand sandbox template compilation (`render/`).
+*   `drift help env`                   Understand the 6-tier environment model, built-in facts, render/hook scoping, and OS rules.
 *   `drift help install`               Understand the state database (`install/`) and `drift apply`.
 *   `drift help deploy`                Understand the 5-step composite `drift deploy` workflow and flags.
 *   `drift help fcd`                   Understand Fully-Controlled Directories (FCDs) and untracked file auditing.
@@ -138,3 +138,5 @@ Understanding these core concepts establishes the mental model:
 *   `drift help rollback`              Understand transactional WAL recovery, `drift rollback`, and auto-rollback policies.
 *   `drift help clone`                 Learn about cloning Drift repositories and bootstrapping new machines.
 *   `drift help faq`                   Troubleshooting recipes and frequently asked questions.
+
+> **Tip — Terminal Rendering:** On interactive terminals, `drift help` automatically renders Markdown using `glow` (if installed), falling back to Rich or `pydoc.pager`. Pass `--raw` (or pipe stdout) for raw Markdown; see `drift help faq` (Q16) to customize `glow` theme and wrap width.

@@ -385,9 +385,9 @@ Generates zero-latency native shell tab-completion scripts compiled directly fro
 ---
 
 ### P. Mini User Manual: `drift help [topic]`
-Provides built-in documentation with automatic terminal pager fallback.
-*   **Syntax**: `drift help [topic]`
-*   **Available Topics**: `overall`, `package`, `src`, `render`, `install`, `deploy`, `rollback`, `fcd`, `ignore`, `drift_package.toml`, `drift_workspace.toml`, `workspace`, `health`, `clone`, `faq`.
+Provides built-in documentation with automatic terminal Markdown rendering (`glow -p` → Rich `Markdown` pager → `pydoc.pager` fallback) on interactive TTYs and raw Markdown output on pipes or `--raw`.
+*   **Syntax**: `drift help [topic] [--raw]`
+*   **Available Topics**: `overall`, `package`, `src`, `render`, `env`, `install`, `deploy`, `rollback`, `fcd`, `ignore`, `drift_package.toml`, `drift_workspace.toml`, `workspace`, `health`, `clone`, `faq`.
 
 ---
 

@@ -886,10 +886,10 @@ def execute_clone(
         sys.exit(1)
 
 
-def execute_help(topic: Optional[str] = None) -> None:
-    """Core function to display help documentation pages with paging fallback support."""
+def execute_help(topic: Optional[str] = None, raw: bool = False) -> None:
+    """Core function to display help documentation pages with terminal Markdown rendering and paging fallback."""
     from .help_docs import print_help_document
-    print_help_document(topic)
+    print_help_document(topic, raw=raw)
 
 
 def execute_hook(

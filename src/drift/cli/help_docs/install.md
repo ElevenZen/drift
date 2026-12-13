@@ -33,20 +33,20 @@ Drift supports two distinct deployment strategies configured at the workspace le
   * Executes atomic, safe physical file delivery directly to the host destination.
   * Ideal for system daemons, root directories (`/etc`), and services requiring strict update boundaries.
 * **Dot-Prefix Translation (`dot-`)**:
-  * In both `symlink` and `copy` deployment modes, Drift automatically translates repository `dot-` prefixes (e.g. `dot-config/` $\rightarrow$ `.config/`, `dot-zshrc` $\rightarrow$ `.zshrc`) during deployment, keeping source repositories clean and tool-friendly.
+  * In both `symlink` and `copy` deployment modes, Drift automatically translates repository `dot-` prefixes (e.g. `dot-config/` → `.config/`, `dot-zshrc` → `.zshrc`) during deployment, keeping source repositories clean and tool-friendly.
 
 ### 4. Update Hook Trigger Order for Different Install Methods
-Because Drift separates template staging (Primitive 4: `render/` $\rightarrow$ `install/`) from host delivery (Primitive 5: `install/` $\rightarrow$ host), the timing of file content updates relative to lifecycle hooks depends on the package's `install_method`:
+Because Drift separates template staging (Primitive 4: `render/` → `install/`) from host delivery (Primitive 5: `install/` → host), the timing of file content updates relative to lifecycle hooks depends on the package's `install_method`:
 
 * **`copy` Method (Strict Event Ordering)**:
-  1. **Staging (`render/` $\rightarrow$ `install/`)**: Updates `install/<pkg>/` while host files remain 100% untouched.
+  1. **Staging (`render/` → `install/`)**: Updates `install/<pkg>/` while host files remain 100% untouched.
   2. **`pre_update` Hook**: Executes while host files are strictly at their prior version.
   3. **Physical File Delivery**: Atomic file copy and deletion operations execute on the host.
   4. **`post_update` Hook**: Executes after new files have been written to the host.
   * 👉 **Recommendation**: If your package configuration is watched by active system services or daemons (e.g. `systemd` user units with `inotify` watchers) that must be cleanly stopped in `pre_update` before configuration files change, use **`install_method = "copy"`**.
 
 * **`symlink` Method (Symlink Pointer Semantics)**:
-  1. **Staging (`render/` $\rightarrow$ `install/`)**: Modifies file contents in `install/<pkg>/`. Because host paths are symbolic links pointing into `install/<pkg>/`, content changes become visible on the host **before** `pre_update` runs.
+  1. **Staging (`render/` → `install/`)**: Modifies file contents in `install/<pkg>/`. Because host paths are symbolic links pointing into `install/<pkg>/`, content changes become visible on the host **before** `pre_update` runs.
   2. **`pre_update` Hook**: Executes.
   3. **Structural Symlink Adjustments**: New symlinks are created and deleted symlinks are pruned.
   4. **`post_update` Hook**: Executes.
@@ -55,7 +55,7 @@ Because Drift separates template staging (Primitive 4: `render/` $\rightarrow$ `
 ### 5. Update Order of Dependencies in the Same Install Method
 When multiple interdependent packages are updated within the same install method (or across methods), Drift processes them in strict forward topological order:
 * **Sequential Package Lifecycle**: Each prerequisite package completes its full deployment pipeline:
-  `pre_update` $\rightarrow$ file delivery $\rightarrow$ `post_update` $\rightarrow$ state registry commit
+  `pre_update` → file delivery → `post_update` → state registry commit
   ...before any dependent package begins its deployment lifecycle.
 * **Reliable Dependency Invariant**: Dependent packages are guaranteed that all prerequisite binaries, libraries, and configuration files are fully updated, linked, and verified on the host system before their own `pre_update` or `post_update` hooks execute.
 
@@ -67,7 +67,7 @@ Pass `--dry-run` to simulate deployment without modifying host files, executing 
 
 ### 7. Why `drift install` Is Not a Command
 New users frequently expect a `drift install` command due to the `install/` directory name and habits from traditional package managers (`brew install`, `apt install`). However, Drift intentionally does **not** provide a `drift install` command:
-* **The "Stale Pipeline" Ambiguity**: In traditional package managers, `install` is an end-to-end operation (compile source $\rightarrow$ deploy to system). If `drift install` were an alias for `drift apply`, executing `drift install` after modifying templates in `src/` would **not** re-render or stage those changes—it would silently deploy stale files already residing in `install/`.
+* **The "Stale Pipeline" Ambiguity**: In traditional package managers, `install` is an end-to-end operation (compile source → deploy to system). If `drift install` were an alias for `drift apply`, executing `drift install` after modifying templates in `src/` would **not** re-render or stage those changes—it would silently deploy stale files already residing in `install/`.
 * **Explicit Mental Model**:
   * **Use `drift deploy [pkgs]`** for end-to-end deployment: Compiles templates (`render`), stages deltas (`stage`), and applies configurations to your host system. (This is almost always what you want).
   * **Use `drift apply [pkgs]`** for low-level primitive control: Applies the files that are already staged in the `install/` state database directly to your host without re-compiling templates.

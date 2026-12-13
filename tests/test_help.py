@@ -34,6 +34,14 @@ class TestHelpDocs(unittest.TestCase):
         render = get_help_page("render")
         self.assertIn("Sandbox Compilation & Render Directory: `render/`", render)
 
+        # env
+        env_doc = get_help_page("env")
+        self.assertIn("Environment Variables, Facts & Execution Scoping (`drift help env`)", env_doc)
+        self.assertIn("The 6-Tier Variable Precedence Model", env_doc)
+        self.assertIn("use_env = false", env_doc)
+        self.assertIn("Sticky Secret-Key Masking", env_doc)
+        self.assertIn("Windows vs. Unix Case Semantics", env_doc)
+
         # install
         install = get_help_page("install")
         self.assertIn("Local State Database & Installation: `install/`", install)
@@ -105,6 +113,7 @@ class TestHelpDocs(unittest.TestCase):
         faq = get_help_page("faq")
         fcd = get_help_page("fcd")
         ignore = get_help_page("ignore")
+        env_doc = get_help_page("env")
 
         # package config aliases
         for alias in ("package_config", "pkg_config", "package-config", "pkg-config", "drift_package", "drift_package_toml", "package.toml", "pkg.toml"):
@@ -130,6 +139,8 @@ class TestHelpDocs(unittest.TestCase):
         self.assertEqual(get_help_page("troubleshooting"), faq)
         self.assertEqual(get_help_page("controlled_dirs"), fcd)
         self.assertEqual(get_help_page(".drift_ignore"), ignore)
+        for alias in ("envs", "environment", "variables", "vars", "facts"):
+            self.assertEqual(get_help_page(alias), env_doc, f"Alias '{alias}' failed to resolve to env")
 
     def test_get_help_page_invalid_topic_raises_error(self) -> None:
         """Verifies that querying an unknown/invalid help topic raises ValueError."""
@@ -141,6 +152,7 @@ class TestHelpDocs(unittest.TestCase):
         self.assertIn("'workspace'", str(context.exception))
         self.assertIn("'deploy'", str(context.exception))
         self.assertIn("'rollback'", str(context.exception))
+        self.assertIn("'env'", str(context.exception))
 
     @patch("sys.stdout.isatty")
     def test_print_help_document_falls_back_to_print_when_not_tty(self, mock_isatty) -> None:
@@ -169,6 +181,145 @@ class TestHelpDocs(unittest.TestCase):
         with patch("sys.stdout", StringIO()) as out_argparse:
             run_argparse_cli(["help", "rollback"])
             self.assertIn("Transactional Rollback & Auto-Rollback Configuration", out_argparse.getvalue())
+
+    @patch("sys.stdout.isatty", return_value=False)
+    def test_cli_help_env_dual_backends(self, _mock_isatty) -> None:
+        """Verifies `drift help env` across both Typer (`main`) and Argparse (`run_argparse_cli`) backends."""
+        with patch("sys.stdout", StringIO()) as out_typer:
+            main(["help", "env"])
+            self.assertIn("Environment Variables, Facts & Execution Scoping", out_typer.getvalue())
+
+        with patch("sys.stdout", StringIO()) as out_argparse:
+            run_argparse_cli(["help", "env"])
+            self.assertIn("Environment Variables, Facts & Execution Scoping", out_argparse.getvalue())
+
+    def test_cli_help_raw_flag_dual_backends_bypasses_tty_renderers(self) -> None:
+        """Verifies `drift help env --raw` prints raw Markdown directly even on a TTY across both CLI backends."""
+        class _TtyStringIO(StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        with patch("drift.cli.help_docs._render_with_glow") as mock_glow, \
+             patch("drift.cli.help_docs._render_with_rich") as mock_rich, \
+             patch("pydoc.pager") as mock_pager:
+            with patch("sys.stdout", _TtyStringIO()) as out_typer:
+                main(["help", "env", "--raw"])
+                self.assertIn("# 🌐 Environment Variables, Facts & Execution Scoping", out_typer.getvalue())
+            with patch("sys.stdout", _TtyStringIO()) as out_argparse:
+                run_argparse_cli(["help", "env", "--raw"])
+                self.assertIn("# 🌐 Environment Variables, Facts & Execution Scoping", out_argparse.getvalue())
+            mock_glow.assert_not_called()
+            mock_rich.assert_not_called()
+            mock_pager.assert_not_called()
+
+    def test_tty_renderer_priority_glow_rich_pydoc_and_zipapp_fallback(self) -> None:
+        """Verifies interactive TTY fallback chain: glow -p -> Rich Markdown pager -> pydoc.pager."""
+        import os
+        import types
+        from pathlib import Path
+        from unittest.mock import MagicMock
+        from drift.cli.help_docs import _render_with_glow, _render_with_rich
+
+        # 1. When glow is available and succeeds, print_help_document invokes glow -p <md_file> and stops
+        with patch("sys.stdout.isatty", return_value=True), \
+             patch("shutil.which", return_value="/usr/bin/glow"), \
+             patch("subprocess.run", return_value=MagicMock(returncode=0)) as mock_run, \
+             patch("drift.cli.help_docs._render_with_rich") as mock_rich, \
+             patch("pydoc.pager") as mock_pager:
+            print_help_document("env")
+            mock_run.assert_called_once()
+            args = mock_run.call_args.args[0]
+            self.assertEqual(args[0], "/usr/bin/glow")
+            self.assertEqual(args[1], "-p")
+            self.assertTrue(args[2].endswith("env.md"))
+            mock_rich.assert_not_called()
+            mock_pager.assert_not_called()
+
+        # 2. _render_with_glow falls back to a temporary .md file when no on-disk file exists (zipapp mode)
+        captured_tmp: list[str] = []
+
+        def _fake_glow(cmd: list[str], **_kwargs: object) -> MagicMock:
+            captured_tmp.append(Path(cmd[2]).read_text(encoding="utf-8"))
+            return MagicMock(returncode=0)
+
+        with patch("shutil.which", return_value="/usr/bin/glow"), \
+             patch("subprocess.run", side_effect=_fake_glow):
+            self.assertTrue(_render_with_glow("# Zipapp Doc\n", file_path=Path("/nonexistent/help.md")))
+            self.assertEqual(captured_tmp, ["# Zipapp Doc\n"])
+
+        # 3. When glow is absent (or fails), print_help_document falls back to Rich Markdown pager
+        with patch("sys.stdout.isatty", return_value=True), \
+             patch("drift.cli.help_docs._render_with_glow", return_value=False), \
+             patch("drift.cli.help_docs._render_with_rich", return_value=True) as mock_rich, \
+             patch("pydoc.pager") as mock_pager:
+            print_help_document("env")
+            mock_rich.assert_called_once()
+            mock_pager.assert_not_called()
+
+        # 4. _render_with_rich uses styles=True on POSIX and styles=False on Windows without PAGER/less
+        pager_styles: list[bool] = []
+        rendered_objs: list[object] = []
+
+        class _FakeConsole:
+            def pager(self, *, styles: bool = False):
+                pager_styles.append(styles)
+                from contextlib import nullcontext
+                return nullcontext()
+
+            def print(self, obj: object) -> None:
+                rendered_objs.append(obj)
+
+        class _FakeMarkdown:
+            def __init__(self, text: str) -> None:
+                self.text = text
+
+        fake_rich = types.ModuleType("rich")
+        fake_rich_console = types.ModuleType("rich.console")
+        fake_rich_markdown = types.ModuleType("rich.markdown")
+        setattr(fake_rich_console, "Console", _FakeConsole)
+        setattr(fake_rich_markdown, "Markdown", _FakeMarkdown)
+
+        with patch.dict(
+            sys.modules,
+            {"rich": fake_rich, "rich.console": fake_rich_console, "rich.markdown": fake_rich_markdown},
+        ):
+            with patch.object(sys, "platform", "linux"):
+                self.assertTrue(_render_with_rich("# Linux Doc"))
+            with patch.object(sys, "platform", "win32"), \
+                 patch.dict(os.environ, {}, clear=True), \
+                 patch("shutil.which", return_value=None):
+                self.assertTrue(_render_with_rich("# Win Doc"))
+        self.assertEqual(pager_styles, [True, False])
+        self.assertEqual(len(rendered_objs), 2)
+
+        # 5. When both glow and Rich are unavailable, print_help_document falls back to pydoc.pager
+        with patch("sys.stdout.isatty", return_value=True), \
+             patch("drift.cli.help_docs._render_with_glow", return_value=False), \
+             patch("drift.cli.help_docs._render_with_rich", return_value=False), \
+             patch("pydoc.pager") as mock_pager:
+            print_help_document("env")
+            mock_pager.assert_called_once()
+            self.assertIn("Environment Variables, Facts & Execution Scoping", mock_pager.call_args.args[0])
+
+    def test_all_help_docs_are_terminal_friendly_markdown(self) -> None:
+        """Guards against raw LaTeX arrows and GitHub-only alert markers across all help_docs/*.md manuals."""
+        import re
+        from pathlib import Path
+        from drift.cli.help_docs import HELP_TOPIC_ALIASES
+
+        bad_pattern = re.compile(r"\\rightarrow|\\leftarrow|\[!(?:NOTE|TIP|WARNING|IMPORTANT|CAUTION)\]")
+        help_dir = Path(__file__).resolve().parent.parent / "src" / "drift" / "cli" / "help_docs"
+        md_files = sorted(help_dir.glob("*.md"))
+        self.assertTrue(md_files)
+        for md_file in md_files:
+            text = md_file.read_text(encoding="utf-8")
+            self.assertIsNone(
+                bad_pattern.search(text),
+                f"{md_file.name} contains terminal-unfriendly LaTeX or GitHub Alert syntax",
+            )
+        # Every canonical topic in HELP_TOPIC_ALIASES loads cleanly
+        for stem in sorted(set(HELP_TOPIC_ALIASES.values())):
+            self.assertTrue(get_help_page(stem).strip())
 
 
 if __name__ == "__main__":

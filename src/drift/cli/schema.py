@@ -94,6 +94,7 @@ HELP_TOPICS: List[Choice] = [
     Choice("package", "Package structure, directory layouts, and configuration"),
     Choice("src", "Declarative source templates and dot-prefix rules"),
     Choice("render", "Sandbox rendering zone, compilers, and DAG pipelines"),
+    Choice("env", "6-tier environment model, built-in facts, render/hook scoping, and OS rules"),
     Choice("install", "State database mechanics, delta staging, and collision guards"),
     Choice("deploy", "End-to-end composite deployment pipeline, flags, and safeguards"),
     Choice("fcd", "Fully-Controlled Directories, wild file tracking, and adoption"),
@@ -696,14 +697,20 @@ def build_completion_schema() -> CompletionSchema:
                 positionals=[
                     PositionalSpec(
                         name="topic",
-                        description="Specific topic to display (package, src, render, install, deploy, drift_package.toml, drift_workspace.toml, workspace, health, rollback, clone)",
+                        description="Specific topic to display (package, src, render, env, install, deploy, drift_package.toml, drift_workspace.toml, workspace, health, rollback, clone)",
                         source_type=SourceType.FIXED_CHOICES,
                         choices=HELP_TOPICS,
                         nargs="?",
                         required=False
                     )
                 ],
-                options=[]
+                options=[
+                    OptionSpec(
+                        flags=["--raw"],
+                        description="Print raw Markdown without terminal rendering or paging",
+                        action="store_true",
+                    )
+                ]
             ),
             "complete": CommandSpec(
                 name="complete",

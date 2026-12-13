@@ -201,8 +201,7 @@ qbittorrent = true
 
 For programmatic workspace configuration and fleet management across heterogeneous machines, Drift supports **dynamic Python workspace hooks**.
 
-> [!TIP]
-> **Best Practice — Remote Secrets & Configs Fetching**:
+> **Tip — Best Practice (Remote Secrets & Configs Fetching):**
 > `drift_workspace.py` is the **recommended, canonical place** to fetch global configuration files or secret vaults from remote servers (such as 1Password CLI, HashiCorp Vault, Bitwarden, AWS Secrets Manager, or remote HTTP endpoints) and inject them dynamically into the workspace environment (`[env.default]` or `[env.secrets]`). Because this hook runs as a preprocessor before variable stitching, any values injected into `context.config["env"]["default"]` participate seamlessly in topological DAG resolution and cross-section template interpolation!
 
 ### Automatic Discovery or Custom Path
@@ -314,6 +313,7 @@ During variable stitching, template rendering, and lifecycle hook execution, var
 ### 3. Clean-Room Transient Execution (Explicit `env=` Passing)
 * When Drift compiles templates or executes lifecycle hooks, it passes a resolved read-only environment dictionary explicitly (`env=`) to built-in engines and child subprocesses without mutating process-global `os.environ` (or omits it for external render engines with `use_env = false`).
 * Secret values are automatically masked as `****` in consolidated DEBUG environment summaries (`[External] Env diff` and `[Internal] Template vars`).
+* Run `drift help env` for the complete environment architecture guide (built-in facts, `use_env` Merkle cache scoping, hook injections, and Windows vs. Unix case semantics).
 
 
 ## 🧩 Native Variable Stitching & Kahn's Topological Sort
@@ -361,7 +361,7 @@ If an engine's `input_file` is itself a template produced by another render engi
 3. The compiled artifact in `render/<pkg>/.drift/render/workspace/` is then supplied as the input file `%i` to the downstream engine.
 
 ### 3. Three-Phase Sandbox Compilation
-* **Phase 1 (Package Config & Env)**: Global workspace engines compile package configuration templates (`drift_package.envst.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), run `drift_package.py`, and emit `render/<pkg>/.drift/drift_package.toml`.
+* **Phase 1 (Package Config & Env)**: Global workspace engines compile package configuration templates (`drift_package.envst.toml` → intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), run `drift_package.py`, and emit `render/<pkg>/.drift/drift_package.toml`.
 * **Phase 2 (Control-Plane Hooks, Requirements & `prepare_source`)**: Package-level engines (defined in `drift_package.toml`) are overlaid onto workspace engines, `src/<pkg>/drift_hooks/` compiles into `render/<pkg>/.drift/hooks/`, `[package.requirements]` and `probe` are evaluated, and `prepare_source` runs.
 * **Phase 3 (Payload Dotfiles)**: Workspace and package engine input templates render into `render/<pkg>/.drift/render/{workspace,package}/`, and package payload files compile into `render/<pkg>/`.
 

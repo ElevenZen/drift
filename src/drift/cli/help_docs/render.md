@@ -37,18 +37,18 @@ Drift executes template compilation through an orchestrated three-phase Merkle D
   * **Built-in `internal` (`python_envsubst`)**: Native environment variable substitution selected explicitly via `render_command = "internal"` (the default for `[render.envsubst]`), requiring zero external subprocesses or external dependencies.
   * **External Engines**: Executes third-party CLI tools (`envsubst`, `mustache`, `jinja2`, `tera-cli`) explicitly configured via `render_command`, raising `RenderError` if the external command is missing or fails.
 * **Phase 1: Package Config & Environment DAG**:
-  * Compiles templated package configuration files (`drift_package.*.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), runs `drift_package.py` (`configure_package(context)`) with untouched `os.environ`, stitches 6-tier `[env.*]` variables, and writes `render/<pkg>/.drift/drift_package.toml`. Only global workspace engines can compile package configs.
+  * Compiles templated package configuration files (`drift_package.*.toml` → intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), runs `drift_package.py` (`configure_package(context)`) with untouched `os.environ`, stitches 6-tier `[env.*]` variables, and writes `render/<pkg>/.drift/drift_package.toml`. Only global workspace engines can compile package configs.
 * **Phase 2: Control-Plane Hooks, Requirements & `prepare_source`**:
   * Overlays package-level render engines onto workspace engines and compiles `src/<pkg>/drift_hooks/` into `render/<pkg>/.drift/hooks/` (enforcing `0o755` executable permissions).
   * Evaluates `[package.requirements]` and the `probe` hook (skipping Phase 3 payload compilation if unmet).
   * Triggers the `prepare_source` lifecycle hook (and re-runs Phase 1/2 if `src/<pkg>/` config or hooks changed dynamically).
 * **Phase 3: Payload Compilation & `post_render`**:
   * Compiles engine input dependencies into `render/<pkg>/.drift/render/workspace/` and `render/<pkg>/.drift/render/package/`.
-  * Copies static `.drift_ignore` into `render/<pkg>/.drift/.drift_ignore`, compiles deployable dotfiles from `src/<pkg>/` into `render/<pkg>/` (stripping engine suffixes like `dot-zshrc.envst` / `auth.envst.json` $\rightarrow$ `dot-zshrc` / `auth.json`, skipping hidden leading-dot files and `drift_hooks/`), and prunes obsolete rendered artifacts while recording SHA-256 proofs in `render/<pkg>/.drift/render_lock.json`.
+  * Copies static `.drift_ignore` into `render/<pkg>/.drift/.drift_ignore`, compiles deployable dotfiles from `src/<pkg>/` into `render/<pkg>/` (stripping engine suffixes like `dot-zshrc.envst` / `auth.envst.json` → `dot-zshrc` / `auth.json`, skipping hidden leading-dot files and `drift_hooks/`), and prunes obsolete rendered artifacts while recording SHA-256 proofs in `render/<pkg>/.drift/render_lock.json`.
   * Triggers the `post_render` lifecycle hook.
 
 ### 4. Variable Stitching & Environment Resolution
-Template engines receive a rich, cohesive variable context stitched together across multiple layers. The help page `drift help package_config` provides detailed configuration.  
+Template engines receive a rich, cohesive variable context stitched together across multiple layers (see `drift help env` for the full 6-tier model, render/hook scoping, secret masking, and Windows vs. Unix rules, and `drift help package_config` for TOML syntax).
 
 * **Unified 6-Tier Environment Precedence**:
   1. Package & Workspace Overrides (`[env.override]`)

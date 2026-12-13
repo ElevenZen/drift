@@ -79,7 +79,7 @@ drift uninstall <pkg> --force --no-hooks
 **Situation**: You have a daemon or system service (e.g., `systemd` user service, application with active `inotify` file watchers) that monitors a config file. You need your `pre_update` hook script to shut down the service *before* the configuration file content changes.  
 **Solution**: Use **`install_method = "copy"`** in `drift_package.toml`:
 *   **Why**: With `install_method = "symlink"`, the host file is a symlink directly pointing into `install/<pkg>/`. When Drift stages compiled templates to `install/` during Primitive 4, the host system immediately sees the updated file contents **before** `pre_update` runs in Primitive 5.
-*   **With `copy`**: The host target file remains completely untouched at the old version while `pre_update` runs. Physical files are updated only during host delivery in Primitive 5, providing **strict and predictable event ordering** (`staging` $\rightarrow$ `pre_update` $\rightarrow$ `file copy` $\rightarrow$ `post_update`).
+*   **With `copy`**: The host target file remains completely untouched at the old version while `pre_update` runs. Physical files are updated only during host delivery in Primitive 5, providing **strict and predictable event ordering** (`staging` → `pre_update` → `file copy` → `post_update`).
 *   **Rule of Thumb**:
     *   Use **`symlink`** for interactive user configs (shell, tmux, vim, git) for instant reflection and lightweight symlinks.
     *   Use **`copy`** for services, daemons, or when exact lifecycle hook timing is essential.
@@ -186,6 +186,33 @@ Then run **`drift repair`** to apply the configuration locally to the `render/` 
 drift repair
 ```
 All subsequent Drift auto-commits (compiling templates, staging, adopting, and deployments) will use this identity without requiring a system-wide or global Git configuration.
+
+---
+
+### Q16: How does `drift help` render Markdown in the terminal, and how can I customize its theme, width, or pager?
+**Situation**: You want prettier terminal rendering for `drift help [topic]`, want to adjust light/dark colors or wrap width when using `glow`, or want raw Markdown for piping to another tool.  
+**How `drift help` chooses a renderer**:
+*   **Interactive TTY**: Drift automatically falls back in order:
+    1. **`glow -p <file>`** (when `glow` is installed on `PATH`), keeping TTY stdin open so your `glow` config and auto theme detection work cleanly.
+    2. **Rich `Markdown` + `Console.pager`** (when `rich` is installed; respects `$PAGER` / `less -r`, and automatically disables ANSI codes on Windows when neither `PAGER` nor `less` is available).
+    3. **`pydoc.pager`** (zero-dependency standard-library fallback).
+*   **Pipes & `--raw`**: Whenever output is piped or `--raw` is passed (`drift help env --raw`), Drift prints pure raw Markdown so you can pipe into any external viewer or filter:
+    ```bash
+    drift help env --raw
+    drift help env | bat -l md
+    drift help env | glow -s light -w 120 -p
+    ```
+*   **Customizing `glow` theme and width**: Run `glow config` (typically `~/.config/glow/glow.yml` on Linux/macOS, `%APPDATA%\glow\glow.yml` on Windows) to configure persistent defaults respected automatically by `drift help`:
+    ```yaml
+    # Light/dark theme: "auto" | "light" | "dark" | "dracula" | "pink" | custom JSON path
+    # (Also overridable via environment variable: export GLAMOUR_STYLE=light)
+    style: "light"
+
+    # Line wrap width: 0 = auto-fit terminal width; or an explicit column count like 120 (default: 80)
+    width: 0
+
+    pager: true
+    ```
 
 ---
 

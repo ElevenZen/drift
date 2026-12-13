@@ -2,10 +2,9 @@
 
 Drift includes a robust, Perl-Compatible Regular Expression (PCRE) file ignore engine whose syntax is derived from GNU Stow's ignore file specification (matching both relative path prefixes and basenames), with the sole architectural exception that Drift's internal control plane (`.drift/`) is always automatically ignored and never deployed to the host. It prevents transient files, backup dumps, system caches, build artifacts, and non-dotfile repository assets from being deployed to host targets.
 
-> [!IMPORTANT]
-> **Stage-Specific Ignore Invariant: User `.drift_ignore` Applies at Installation, Not Rendering**:
+> **Important — Stage-Specific Ignore Invariant (User `.drift_ignore` Applies at Installation, Not Rendering):**
 > User-defined `.drift_ignore` patterns (as well as deploy-policy defaults such as `^/README.*` and `^/LICENSE.*`) **do NOT skip rendering**: matching source files and templates under `src/<pkg>/` are still compiled into `render/<pkg>/` and staged into `install/<pkg>/`, and are filtered strictly at the **installation / FCD `reverse-sync` / `drift add`** boundaries so they never reach the host system.
-> *(Exception: Built-in machine-generated junk in `DEFAULT_DRIFT_IGNORE_JUNK_CONTENT`—such as `__pycache__`, `*.pyc`, VCS metadata, editor swap files, and `.DS_Store`—is filtered early during rendering via `ignore_junk_files=True` so ephemeral noise never enters `render/` or `install/`).*
+> *(Exception: Built-in machine-generated junk—such as `__pycache__`, `*.pyc`, VCS metadata, editor swap files, and `.DS_Store`—is filtered early during rendering so ephemeral noise never enters `render/` or `install/`).*
 
 ---
 

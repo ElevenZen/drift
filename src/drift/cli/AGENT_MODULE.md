@@ -39,7 +39,7 @@
 
 ### [`error_boundary.py`](error_boundary.py) & [`help_docs.py`](help_docs.py) — Error Handling & Built-in Manual
 * `cli_error_boundary(json_mode: bool = False, use_rich: bool = False, raw_errors: bool = False)`: Context manager catching `DriftError` subclasses, formatting structured error panels or JSON payloads, and raising `SystemExit(exc.exit_code)`.
-* `get_help_page(topic: Optional[str]) -> str` & `print_help_document(topic: Optional[str] = None) -> None`: Loads and renders markdown manuals from [`help_docs/`](help_docs/) (`overall.md`, `package.md`, `src.md`, `render.md`, `install.md`, `deploy.md`, `fcd.md`, `ignore.md`, `drift_package_toml.md`, `drift_workspace_toml.md`, `workspace.md`, `health.md`, `rollback.md`, `clone.md`, `faq.md`).
+* `resolve_help_topic(topic: Optional[str]) -> str`, `get_help_page(topic: Optional[str]) -> str` & `print_help_document(topic: Optional[str] = None, raw: bool = False) -> None`: Loads markdown manuals from [`help_docs/`](help_docs/) (`overall.md`, `package.md`, `src.md`, `render.md`, `env.md`, `install.md`, `deploy.md`, `fcd.md`, `ignore.md`, `drift_package_toml.md`, `drift_workspace_toml.md`, `workspace.md`, `health.md`, `rollback.md`, `clone.md`, `faq.md`), rendering on interactive TTYs via `glow -p` $\rightarrow$ Rich `Markdown` + `Console.pager` $\rightarrow$ `pydoc.pager` fallback, and printing raw Markdown on non-TTY pipes or `--raw`.
 
 ### [`completion/`](completion/) — Shell Tab-Completion Generators & Installer (`drift complete`)
 * [`completion/workspace_markers.py`](completion/workspace_markers.py): Single-source-of-truth shell snippet helpers derived from `core.constants` (workspace markers, config paths, `FORBIDDEN_PACKAGE_NAMES`, `.drift/drift_package.toml`, `state.toml`).

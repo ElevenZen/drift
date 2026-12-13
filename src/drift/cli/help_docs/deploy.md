@@ -104,7 +104,7 @@ Immediately after `render/` is up to date—and **before** `install/` or your ho
   2. Delivers relative symlinks (`install_method = "symlink"`) or physical copies (`install_method = "copy"`), recording every mutation to `backup/<pkg>/wal/actions.json`, backing up untracked colliding host files to `backup/<pkg>/overwritten/`, and sweeping removed orphans to `backup/<pkg>/deleted/`.
   3. Executes `post_install` or `post_update` hook.
   4. Updates `install/state.toml` (`state = "installed"`, `deployed_files`, `target_directory`, `install_method`, `sudo`).
-* **Automatic Rollback on Failure**: If file delivery or a fatal installation hook fails, Drift evaluates the 3-tier rollback policy (`--rollback` $\rightarrow$ `[settings] rollback` $\rightarrow$ `[package] auto_rollback`) and automatically rolls back the batch if enabled (see `drift help rollback`).
+* **Automatic Rollback on Failure**: If file delivery or a fatal installation hook fails, Drift evaluates the 3-tier rollback policy (`--rollback` → `[settings] rollback` → `[package] auto_rollback`) and automatically rolls back the batch if enabled (see `drift help rollback`).
 
 ### Step 5: State Database Commit (`Primitive 6: install-commit`)
 * Commits the updated `install/<pkg>/` files and `install/state.toml` into `install/.git` and clears completed `backup/<pkg>/wal/` logs.
@@ -119,12 +119,11 @@ Immediately after `render/` is up to date—and **before** `install/` or your ho
 
 | Command | What It Does | When to Use It |
 | :--- | :--- | :--- |
-| **`drift deploy [pkgs]`** | Runs the full **Render $\rightarrow$ Sentinel Audit $\rightarrow$ Stage $\rightarrow$ Apply $\rightarrow$ Commit** pipeline. | **99% of daily workflows**: after editing templates, variables, configs, or enabling packages. |
+| **`drift deploy [pkgs]`** | Runs the full **Render → Sentinel Audit → Stage → Apply → Commit** pipeline. | **99% of daily workflows**: after editing templates, variables, configs, or enabling packages. |
 | **`drift plan [pkgs]`** (or `drift deploy --dry-run`) | Refreshes `render/` (uncommitted) and previews the exact staging, host delivery, and hook plan without touching `install/` or the host. | Before deploying complex changes, new packages, or template refactors. |
-| **`drift apply [pkgs]`** | Low-level primitive: deploys files **already staged in `install/`** to the host without re-rendering `src/` or staging `render/`. | Advanced recovery or step-by-step manual pipeline debugging (`render` $\rightarrow$ `stage` $\rightarrow$ `apply`). |
+| **`drift apply [pkgs]`** | Low-level primitive: deploys files **already staged in `install/`** to the host without re-rendering `src/` or staging `render/`. | Advanced recovery or step-by-step manual pipeline debugging (`render` → `stage` → `apply`). |
 
-> [!TIP]
-> **Why `drift install` Is Not a Command**: In Drift, `install/` is the name of the Zone 3 state database directory. Use **`drift deploy`** for end-to-end installation and updates, or **`drift apply`** for low-level delivery from `install/`.
+> **Tip — Why `drift install` Is Not a Command:** In Drift, `install/` is the name of the Zone 3 state database directory. Use **`drift deploy`** for end-to-end installation and updates, or **`drift apply`** for low-level delivery from `install/`.
 
 ---
 

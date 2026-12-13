@@ -1,9 +1,37 @@
-"""Structured help documentation content loading and paging print helper for the drift help commands."""
+"""Structured help documentation loading and terminal Markdown rendering for `drift help`.
 
+===============================================================================
+Architecture & Call Chain Overview
+===============================================================================
+
+Pipeline Architecture:
+    print_help_document(topic, raw=False)
+      ├── get_help_page(topic) -> resolve_help_topic(topic) -> pkgutil / help_docs/<topic>.md
+      ├── Non-TTY or raw=True -> print(content) (pure raw Markdown for pipes / redirection)
+      └── Interactive TTY ->
+            1. _render_with_glow(content, file_path)  (if `glow` binary is on PATH; uses file path so TTY stdin stays attached)
+            2. _render_with_rich(content)             (if `rich` is installed; `Console.pager(styles=...)` + `Markdown`)
+            3. pydoc.pager(content)                   (zero-dependency stdlib fallback)
+
+Layers (ordered bottom-up by dependency):
+    Layer 1: Topic Resolution & Markdown Content Loading
+        - HELP_TOPIC_ALIASES, resolve_help_topic, _resolve_help_file_path, get_help_page
+
+    Layer 2: Interactive TTY Renderers & Entry Point
+        - _render_with_glow, _render_with_rich, print_help_document
+===============================================================================
+"""
+
+import os
+import pydoc
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
-import pydoc
+
+from ..utils.func_utils import choose
 
 
 HELP_TOPIC_ALIASES = {
@@ -35,6 +63,14 @@ HELP_TOPIC_ALIASES = {
     "engine": "render",
     "engines": "render",
     "sandbox": "render",
+
+    # environment variables, built-in facts, and execution scoping
+    "env": "env",
+    "envs": "env",
+    "environment": "env",
+    "variables": "env",
+    "vars": "env",
+    "facts": "env",
 
     # install state database & apply primitive
     "install": "install",
@@ -128,18 +164,28 @@ HELP_TOPIC_ALIASES = {
 }
 
 
+def resolve_help_topic(topic: Optional[str]) -> str:
+    """Resolves a user-supplied topic name or alias to its canonical markdown filename stem."""
+    if not topic:
+        return "overall"
+    topic_lower = topic.lower().strip()
+    topic_file_name = HELP_TOPIC_ALIASES.get(topic_lower)
+    if not topic_file_name:
+        raise ValueError(
+            f"Unknown help topic: '{topic}'.\n"
+            "Available topics are: 'overall', 'package', 'src', 'render', 'env', 'install', 'deploy', 'fcd', 'ignore', 'drift_package.toml' (or 'package_config'), 'drift_workspace.toml' (or 'workspace_config'), 'workspace', 'health', 'rollback', 'clone', 'faq'."
+        )
+    return topic_file_name
+
+
+def _resolve_help_file_path(topic_file_name: str) -> Path:
+    """Returns the on-disk path to a bundled markdown manual under `help_docs/`."""
+    return Path(__file__).resolve().parent / "help_docs" / f"{topic_file_name}.md"
+
+
 def get_help_page(topic: Optional[str]) -> str:
     """Returns the Markdown content matching the requested help topic dynamically from markdown files."""
-    if not topic:
-        topic_file_name = "overall"
-    else:
-        topic_lower = topic.lower().strip()
-        topic_file_name = HELP_TOPIC_ALIASES.get(topic_lower)
-        if not topic_file_name:
-            raise ValueError(
-                f"Unknown help topic: '{topic}'.\n"
-                "Available topics are: 'overall', 'package', 'src', 'render', 'install', 'deploy', 'fcd', 'ignore', 'drift_package.toml' (or 'package_config'), 'drift_workspace.toml' (or 'workspace_config'), 'workspace', 'health', 'rollback', 'clone', 'faq'."
-            )
+    topic_file_name = resolve_help_topic(topic)
 
     # Try pkgutil first (supports zipapp and installed packages)
     try:
@@ -150,24 +196,68 @@ def get_help_page(topic: Optional[str]) -> str:
     except (ImportError, OSError, LookupError):
         pass
 
-    help_dir = Path(__file__).resolve().parent / "help_docs"
-    md_file_path = help_dir / f"{topic_file_name}.md"
+    md_file_path = _resolve_help_file_path(topic_file_name)
     if not md_file_path.exists():
-        raise FileNotFoundError(f"Help file not found at: {md_file_path}")
+        raise FileNotFoundError(f"Help file not found at: {md_file_path.as_posix()}")
 
     return md_file_path.read_text(encoding="utf-8")
 
 
-def print_help_document(topic: Optional[str] = None) -> None:
-    """Retrieves and prints the requested help documentation with pager fallback support."""
+def _render_with_glow(content: str, file_path: Optional[Path] = None) -> bool:
+    """Renders help Markdown via `glow -p <file>` when available, keeping TTY stdin open for paging and theme detection."""
+    glow_bin = shutil.which("glow")
+    if not glow_bin:
+        return False
+
     try:
+        if file_path is not None and file_path.is_file():
+            res = subprocess.run([glow_bin, "-p", os.fspath(file_path)], check=False)
+            return res.returncode == 0
+        with tempfile.TemporaryDirectory(prefix="drift_help_") as tmp_dir:
+            tmp_md = Path(tmp_dir) / "help.md"
+            tmp_md.write_text(content, encoding="utf-8")
+            res = subprocess.run([glow_bin, "-p", os.fspath(tmp_md)], check=False)
+            return res.returncode == 0
+    except OSError:
+        return False
+
+
+def _render_with_rich(content: str) -> bool:
+    """Renders help Markdown via Rich's `Markdown` + `Console.pager`, returning False when Rich is unavailable."""
+    try:
+        from rich.console import Console
+        from rich.markdown import Markdown
+    except ImportError:
+        return False
+
+    use_styles = choose(
+        sys.platform == "win32",
+        bool(os.environ.get("PAGER") or shutil.which("less")),
+        True,
+    )
+    console = Console()
+    with console.pager(styles=use_styles):
+        console.print(Markdown(content))
+    return True
+
+
+def print_help_document(topic: Optional[str] = None, raw: bool = False) -> None:
+    """Retrieves and displays the requested help manual (glow -> Rich -> pydoc on TTY; raw Markdown on pipes or --raw)."""
+    try:
+        topic_file_name = resolve_help_topic(topic)
         content = get_help_page(topic)
     except Exception as e:
         print(f"❌ [ERROR] {e}", file=sys.stderr)
         sys.exit(1)
 
-    if sys.stdout.isatty():
-        pydoc.pager(content)
-    else:
+    if raw or not sys.stdout.isatty():
         print(content)
+        return
+
+    md_path = _resolve_help_file_path(topic_file_name)
+    if _render_with_glow(content, file_path=md_path):
+        return
+    if _render_with_rich(content):
+        return
+    pydoc.pager(content)
 

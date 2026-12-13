@@ -37,7 +37,7 @@ Without `--force`, `drift rollback` safely targets only packages in an incomplet
   * `"installing"`: Interrupted mid-flight during physical file delivery or lifecycle hook execution.
   * When a package is left in `"staging"` or `"installing"`, subsequent `drift deploy`, `drift stage`, or `drift apply` runs halt with a **Midway Transaction Interlock** until you run `drift rollback` (or pass `--force`).
 * **Uncommitted `"installed"` Batch Packages**:
-  * During a multi-package deployment (`pkg_a` $\rightarrow$ `pkg_b`), packages are installed sequentially in topological order, and the `install/` Git repository is committed only after the entire batch succeeds (`install-commit`).
+  * During a multi-package deployment (`pkg_a` → `pkg_b`), packages are installed sequentially in topological order, and the `install/` Git repository is committed only after the entire batch succeeds (`install-commit`).
   * If `pkg_a` finishes physical installation (`state = "installed"`) and `pkg_b` subsequently fails before the batch is committed, `pkg_a` has uncommitted modifications in `install/` relative to `HEAD` and is automatically eligible for rollback alongside `pkg_b`.
 
 ### 3. Safety Interlock & `--force` Hard Reset
@@ -48,15 +48,15 @@ Without `--force`, `drift rollback` safely targets only packages in an incomplet
 
 ## ⚙️ Part 2: Automatic Rollback & The 3-Tier Policy Ladder
 
-When `drift deploy` or `drift apply` encounters a fatal error during package installation, Drift evaluates a **3-tier precedence ladder** (`CLI --rollback` $\rightarrow$ `drift_workspace.toml [settings] rollback` $\rightarrow$ `drift_package.toml [package] auto_rollback`) to decide whether to automatically roll back the entire deployment batch.
+When `drift deploy` or `drift apply` encounters a fatal error during package installation, Drift evaluates a **3-tier precedence ladder** (`CLI --rollback` → `drift_workspace.toml [settings] rollback` → `drift_package.toml [package] auto_rollback`) to decide whether to automatically roll back the entire deployment batch.
 
 ### 1. Precedence Summary
 
 | Tier | Scope | Location / Flag | Allowed Values | Default |
 | :---: | :--- | :--- | :--- | :--- |
 | **Tier 1** | **CLI Invocation** | `drift deploy --rollback <val>` / `drift apply --rollback <val>` | `"auto"`, `"always"` (`"yes"`), `"never"` (`"no"`) | `None` (defers to Tier 2) |
-| **Tier 2** | **Workspace Global** | `config/drift_workspace.toml` $\rightarrow$ `[settings] rollback` | `"auto"`, `"always"` (`"yes"` / `true`), `"never"` (`"no"` / `false`) | `"auto"` (defers to Tier 3) |
-| **Tier 3** | **Package Level** | `src/<pkg>/drift_package.toml` $\rightarrow$ `[package] auto_rollback` | `true`, `false` | `false` |
+| **Tier 2** | **Workspace Global** | `config/drift_workspace.toml` → `[settings] rollback` | `"auto"`, `"always"` (`"yes"` / `true`), `"never"` (`"no"` / `false`) | `"auto"` (defers to Tier 3) |
+| **Tier 3** | **Package Level** | `src/<pkg>/drift_package.toml` → `[package] auto_rollback` | `true`, `false` | `false` |
 
 * **How Evaluation Works**:
   1. If Tier 1 (`--rollback`) or Tier 2 (`[settings] rollback`) resolves to **`"always"`** (`"yes"` / `true`), Drift **always** triggers automatic whole-batch rollback on any fatal installation failure, regardless of the package's `auto_rollback` setting.
@@ -85,8 +85,7 @@ post_update = "drift_hooks/start_service.sh"
 failure_is_fatal = true
 ```
 
-> [!NOTE]
-> **Interaction with `failure_is_fatal`**: Automatic rollback is only triggered by **fatal** installation failures (physical file delivery errors or installation hooks whose effective `failure_is_fatal` is `true`). If `[hooks] failure_is_fatal = false` (or `[hooks.<name>] failure_is_fatal = false` on that installation hook), the hook failure is logged as a non-fatal warning and does not abort or roll back the deployment.
+> **Note — Interaction with `failure_is_fatal`:** Automatic rollback is only triggered by **fatal** installation failures (physical file delivery errors or installation hooks whose effective `failure_is_fatal` is `true`). If `[hooks] failure_is_fatal = false` (or `[hooks.<name>] failure_is_fatal = false` on that installation hook), the hook failure is logged as a non-fatal warning and does not abort or roll back the deployment.
 
 ### 3. Configuring Workspace-Wide `rollback` (Tier 2)
 In `config/drift_workspace.toml` (or `config/drift_workspace.local.toml`), configure `[settings] rollback` to set the default policy across all packages in the workspace:

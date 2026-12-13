@@ -261,25 +261,20 @@ All lifecycle and custom hooks execute **in user space without `sudo`**, preserv
 | `post_uninstall` | After unlinking/deleting files (`uninstall`, `gc`, `deploy`) |
 | `health` | During `drift health` probe execution |
 
-> [!IMPORTANT]
-> **Hook Working Directory (`cwd`)**: For internal scripts inside `drift_hooks/`, the execution working directory defaults to `script_path.parent` across every hook (including `drift health`), allowing sibling helper scripts such as `. ./helper.sh` or `. ./lib/utils.sh` to be sourced naturally relative to the script regardless of tier. External scripts and `PATH` binaries default to the active tier's package directory (`src/<pkg>`, `render/<pkg>`, or `install/<pkg>`). The destination target directory is always accessible via `$drift_package_target_dir`.
+> **Important — Hook Working Directory (`cwd`):** For internal scripts inside `drift_hooks/`, the execution working directory defaults to `script_path.parent` across every hook (including `drift health`), allowing sibling helper scripts such as `. ./helper.sh` or `. ./lib/utils.sh` to be sourced naturally relative to the script regardless of tier. External scripts and `PATH` binaries default to the active tier's package directory (`src/<pkg>`, `render/<pkg>`, or `install/<pkg>`). The destination target directory is always accessible via `$drift_package_target_dir`.
 
-> [!TIP]
-> **Dedicated `drift_hooks/` Directory & `.drift/hooks/` Isolation**:
+> **Tip — Dedicated `drift_hooks/` Directory & `.drift/hooks/` Isolation:**
 > Place lifecycle scripts inside `src/<pkg>/drift_hooks/` (e.g., `drift_hooks/bootstrap.sh`). Drift automatically compiles them to `render/<pkg>/.drift/hooks/` and stages them into `install/<pkg>/.drift/hooks/`. Because `.drift/` is an internal Drift metadata directory, hook scripts and helper libraries are completely isolated from deployment and never deployed or symlinked to the host target directory.
 
-> [!IMPORTANT]
-> **Hook File Paths & Template Compilation**: All hook fields in `drift_package.toml` are defined using their **post-rendering paths** (without template engine suffixes like `.envst`). If your source repository contains a template script like `drift_hooks/health.sh.envst` or `drift_hooks/prepare_source.sh.envst`, configure `health = "drift_hooks/health.sh"` or `prepare_source = "drift_hooks/prepare_source.sh"`. Drift automatically detects, compiles, and stages matching templates into the render sandbox before executing the hook.
+> **Important — Hook File Paths & Template Compilation:** All hook fields in `drift_package.toml` are defined using their **post-rendering paths** (without template engine suffixes like `.envst`). If your source repository contains a template script like `drift_hooks/health.sh.envst` or `drift_hooks/prepare_source.sh.envst`, configure `health = "drift_hooks/health.sh"` or `prepare_source = "drift_hooks/prepare_source.sh"`. Drift automatically detects, compiles, and stages matching templates into the render sandbox before executing the hook.
 
-> [!NOTE]
-> Pass `--no-hooks` (or `--no-hook`) on relevant CLI commands (`render`, `stage`, `apply`, `deploy`, `plan`, `adopt`, `add`, `uninstall`, `rollback`, `gc`) to bypass hook execution entirely.
+> **Note:** Pass `--no-hooks` (or `--no-hook`) on relevant CLI commands (`render`, `stage`, `apply`, `deploy`, `plan`, `adopt`, `add`, `uninstall`, `rollback`, `gc`) to bypass hook execution entirely.
 
-> [!TIP]
-> **Triggering Hooks Directly**: You can trigger any individual lifecycle or custom hook script in isolation using the low-level command:
+> **Tip — Triggering Hooks Directly:** You can trigger any individual lifecycle or custom hook script in isolation using the low-level command:
 > ```bash
 > drift hook <package> <hook-name> [--from source|render|install] [--json]
 > ```
-> When `--from` is omitted, Drift resolves lifecycle hooks using their canonical default tiers (`probe` and `prepare_source` -> `source`, `post_render` -> `render`, and all remaining lifecycle hooks -> `install`) and custom `[hooks.custom]` hooks by inspecting `install` and dispatching to their configured `tier` (default `install`), executing with standard `cwd` rules (`script_path.parent` for `drift_hooks/*`, `pkg_tier_dir` for external/PATH commands) and full environment variable injections.
+> When `--from` is omitted, Drift resolves lifecycle hooks using their canonical default tiers (`probe` and `prepare_source` → `source`, `post_render` → `render`, and all remaining lifecycle hooks → `install`) and custom `[hooks.custom]` hooks by inspecting `install` and dispatching to their configured `tier` (default `install`), executing with standard `cwd` rules (`script_path.parent` for `drift_hooks/*`, `pkg_tier_dir` for external/PATH commands) and full environment variable injections.
 
 ## 🌐 Package Environment Variables & Preemption Order
  
@@ -302,7 +297,7 @@ When executing lifecycle hooks (such as `prepare_source`, `post_render`, `pre_in
 *   **`$drift_package_install_method`**: Resolved deployment method (`symlink` or `copy`).
  
 ### ⚡ Six-Tier Variable Preemption Order:
-When rendering package templates and running hook scripts, variables resolve in the following strict order (Package > Workspace within each macro tier, highest priority wins):
+When rendering package templates and running hook scripts, variables resolve in the following strict order (Package > Workspace within each macro tier, highest priority wins; run `drift help env` for full render/hook scoping, secret masking, and Windows vs. Unix semantics):
 1. **Tier 1 (Override)**: Package `[env.override]` > Workspace `[env.override]`
 2. **Tier 2 (Facts)**: Package Facts (`drift_package_*`) > System Facts (`drift_*`)
 3. **Tier 3 (CLI & Ambient Context)**: Ambient Process Environment (`os.environ`) & CLI Variables
@@ -315,8 +310,7 @@ When rendering package templates and running hook scripts, variables resolve in 
 
 For programmatic, procedural package configuration that exceeds static TOML or variable stitching capabilities, Drift supports **dynamic Python package hooks**.
 
-> [!TIP]
-> **Best Practice — Remote Secrets & Configs Fetching**:
+> **Tip — Best Practice (Remote Secrets & Configs Fetching):**
 > `drift_package.py` is the **recommended, canonical place** to fetch package-specific configuration files or secrets from remote servers (such as 1Password CLI, Bitwarden, HashiCorp Vault, AWS Secrets Manager, or remote HTTP endpoints) and inject them directly into `[env.default]`, `[env.secrets]`, or `[env.override]`. Because this hook runs as a preprocessor before variable stitching, any values injected into `context.config["env"]` participate seamlessly in topological DAG resolution and cross-section template interpolation!
 
 ### Automatic Discovery or Custom Path
@@ -398,7 +392,7 @@ When a package defines a `[render.<name>]` table for an engine already defined i
 
 ### 2. Multi-Phase Compilation Chain & Sandbox Isolation
 Drift evaluates compilation pipelines across three distinct phases:
-1. **Phase 1 (Package Config & Environment)**: Global workspace engines compile templated package configuration files (`src/<pkg>/drift_package.envst.toml` $\rightarrow$ intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), `drift_package.py` runs with untouched `os.environ`, and resolved static TOML is written to `render/<pkg>/.drift/drift_package.toml`. *(Only global workspace engines can compile package configuration templates).*
+1. **Phase 1 (Package Config & Environment)**: Global workspace engines compile templated package configuration files (`src/<pkg>/drift_package.envst.toml` → intermediate `render/<pkg>/.drift/render/package/drift_package.toml`), `drift_package.py` runs with untouched `os.environ`, and resolved static TOML is written to `render/<pkg>/.drift/drift_package.toml`. *(Only global workspace engines can compile package configuration templates).*
 2. **Phase 2 (Control-Plane Hooks, Requirements & `prepare_source`)**: Package engines are overlaid onto workspace engines, `src/<pkg>/drift_hooks/` compiles into `render/<pkg>/.drift/hooks/`, `[package.requirements]` and `probe` are evaluated, and `prepare_source` runs.
 3. **Phase 3 (Payload Dotfiles)**: Workspace and package-level input templates compile into `render/<pkg>/.drift/render/{workspace,package}/`, and package payload files/templates under `src/<pkg>/` compile into `render/<pkg>/` using the effective engine registry. *(Engines defined in `drift_package.toml` operate exclusively on package hooks and payload files).*
 
@@ -448,8 +442,7 @@ name = "nodejs"
 optional = true
 ```
 
-> [!NOTE]
-> Choose either inline list syntax (`dependencies = [...]`) or array-of-tables syntax (`[[package.dependencies]]`). In compliance with standard TOML parsing specifications, do not mix both syntaxes within the same configuration file.
+> **Note:** Choose either inline list syntax (`dependencies = [...]`) or array-of-tables syntax (`[[package.dependencies]]`). In compliance with standard TOML parsing specifications, do not mix both syntaxes within the same configuration file.
 
 ### 2. Required vs. Optional Dependencies
 
@@ -493,8 +486,7 @@ Packages can define declarative pre-flight criteria in `[package.requirements]` 
 
 ### 1. Pre-Payload Skipping (Evaluated in Phase 2)
 
-> [!IMPORTANT]
-> **Pre-Payload Evaluation**: Host requirements are evaluated in **Phase 2** of Primitive 2 (after `.drift/` control-plane config and hooks compile, and strictly before Phase 3 payload rendering begins). If any requirement is unmet:
+> **Important — Pre-Payload Evaluation:** Host requirements are evaluated in **Phase 2** of Primitive 2 (after `.drift/` control-plane config and hooks compile, and strictly before Phase 3 payload rendering begins). If any requirement is unmet:
 > * The package is marked as `SKIPPED` immediately.
 > * No payload template engines are invoked and no deployable payload files in `render/<pkg>/` are compiled or staged.
 > * The rest of the workspace proceeds normally without error.
