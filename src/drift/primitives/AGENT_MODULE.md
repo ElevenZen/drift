@@ -42,7 +42,7 @@
   * `resolve_target_package_order(target_metadata, state_registry, workspace_config, no_deps=False) -> List[str]`
 
 ### [`reverse_sync.py`](reverse_sync.py) — Primitive 1: Host $\rightarrow$ `install/` Reverse Sync
-* `prepare_reverse_sync(workspace_config, package_names=()) -> ReverseSyncPlan`: Pure read-only inspection of tracked files (`gather_tracked_reverse_sync_files`) and scoped FCDs (`gather_fcd_reverse_sync_files`).
+* `prepare_reverse_sync(workspace_config, package_names=()) -> ReverseSyncPlan`: Pure read-only inspection of tracked files (`gather_tracked_reverse_sync_files`) and scoped FCDs (`gather_fcd_reverse_sync_files`), skipping packages registered in `state.toml` with `state != "installed"` (including never-installed `"staged"` packages and re-staged/midway states) so `install/<pkg>/` is never deleted or clobbered against an undeployed/stale host baseline.
 * `execute_reverse_sync_plan(workspace_config, plan: ReverseSyncPlan) -> ReverseSyncResult`: Applies planned reverse-sync actions to `install/<pkg>/`.
 * `run_primitive_1_reverse_sync(workspace_config, package_names=()) -> ReverseSyncResult`: Composite `prepare_reverse_sync` $\rightarrow$ `execute_reverse_sync_plan`.
 
@@ -51,7 +51,7 @@
 * `run_primitive_3_commit_render_repo(workspace_config, commit_message, target_pkgs=()) -> bool`: Commits changes in `render/.git`.
 
 ### [`stage_repo.py`](stage_repo.py) — Primitive 4: `render/` $\rightarrow$ `install/` Staging
-* `plan_package_stage(pkg, install_base, render_base, drift_root) -> PackageStagePlan` & `prepare_stage_packages(workspace_config, target_pkgs=(), options=None) -> StagePlan`: Read-only readiness check (`assert_packages_stage_ready(packages, install_base, state_registry, force=...)`, filtering out packages with `enable_install = false` or unmet declarative `[package.requirements]`), topological ordering, single-pass diff compilation (`plan_package_stage`, mirroring payload and deployment control-plane metadata `.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/` 1:1 while excluding render-only cache/intermediate artifacts `.drift/render_lock.json` and `.drift/render/`), and post-diff `assert_packages_hooks_exist` scoped strictly to packages with substantive pending changes (skipped when `no_hooks=True`).
+* `plan_package_stage(pkg, install_base, render_base, drift_root) -> PackageStagePlan` & `prepare_stage_packages(workspace_config, target_pkgs=(), options=None) -> StagePlan`: Read-only readiness check (`assert_packages_stage_ready(packages, install_base, state_registry, force=...)`, exempting never-installed `"staged"` packages (`check_is_never_installed_staged`) from `assert_install_pkg_dirs_clean`, and filtering out packages with `enable_install = false` or unmet declarative `[package.requirements]`), topological ordering, single-pass diff compilation (`plan_package_stage`, mirroring payload and deployment control-plane metadata `.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/` 1:1 while excluding render-only cache/intermediate artifacts `.drift/render_lock.json` and `.drift/render/`), and post-diff `assert_packages_hooks_exist` scoped strictly to packages with substantive pending changes (skipped when `no_hooks=True`).
 * `execute_stage_packages(workspace_config, plan: StagePlan) -> StageResult`: Executes staging actions (`"staging"` $\rightarrow$ `"staged"`) or dry-run simulation.
 * `run_primitive_4_stage_render_to_install(workspace_config, target_pkgs=(), options=None) -> StageResult`.
 

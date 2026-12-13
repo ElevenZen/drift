@@ -96,8 +96,9 @@ from typing import Dict, Iterator, List, Optional, Tuple
 from ..config.package_config import PackageConfig
 from ..config.render_engine_config import RenderEngineRegistry, RenderSourceMatch
 from ..config.workspace_config import WorkspaceConfig
-from ..core.constants import DRIFT_KEEP_FILE_NAME
+from ..core.constants import DRIFT_KEEP_FILE_NAME, STATE_REGISTRY_FILE_NAME
 from ..core.exceptions import DirtySourceFileError, SafeguardError
+from ..core.state_registry import load_state_registry
 from ..models.adopt_models import (
     AdoptPatch,
     PackageAdoptPlan,
@@ -142,6 +143,13 @@ def get_drifted_packages(workspace_config: WorkspaceConfig) -> List[str]:
     source_packages = set(workspace_config.get_package_names_from_source_dir())
 
     drifted = (changed_names & installed_packages) & source_packages
+    state_file = workspace_config.install_path / STATE_REGISTRY_FILE_NAME
+    if state_file.exists():
+        state_registry = load_state_registry(state_file)
+        drifted = {
+            pkg for pkg in drifted
+            if (pkg_state := state_registry.packages.get(pkg)) is None or pkg_state.state == "installed"
+        }
     return sorted(drifted)
 
 

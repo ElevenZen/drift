@@ -127,8 +127,13 @@ def assert_packages_stage_ready(
     # 1. Collect all midway transaction state packages before raising
     assert_packages_not_in_midway_state(pkg_names, state_registry)
 
-    # 2. Collect all unclean package directories before raising
-    assert_install_pkg_dirs_clean(install_base, pkg_names)
+    # 2. Collect all unclean package directories before raising.
+    # Never-installed 'staged' packages (from a prior `drift stage` on a fresh machine)
+    # naturally hold untracked staged files in install/<pkg>/ with no deployed host baseline.
+    pkgs_requiring_clean_install: Tuple[str, ...] = tuple(
+        filter(lambda p: not state_registry.check_is_never_installed_staged(p), pkg_names)
+    )
+    assert_install_pkg_dirs_clean(install_base, pkgs_requiring_clean_install)
 
 
 # =====================================================================

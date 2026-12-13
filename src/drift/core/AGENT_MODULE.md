@@ -72,10 +72,10 @@
 * `plan_actions_from_folder_diff(diff: FolderDiff, src_dir: Path, dst_dir: Path) -> List[FileAction]`: Compiles staging actions from a `FolderDiff`.
 
 ### [`state_registry.py`](state_registry.py) — `install/state.toml` Database & Rollback Eligibility
-* `PackageState`: Per-package entry (`state`, `target_directory`, `last_deployed`, `install_method`, `deployed_files`, `sudo`).
+* `PackageState`: Per-package entry (`state`, `target_directory`, `last_deployed`, `install_method`, `deployed_files`, `sudo`) with read-only properties `.has_been_deployed` (`state == "installed"` or non-empty deployment metadata) and `.is_never_installed_staged` (`state == "staged" and not has_been_deployed`).
 * `StateRegistry`: Manages `install/state.toml`:
   * `load_state_registry(filepath: Path) -> StateRegistry`, `save_state_registry(registry: StateRegistry) -> None`, `load_head_state_registry(install_base: Path) -> StateRegistry` (parses `git show HEAD:state.toml`).
-  * `.set_package_state(pkg, state, last_deployed=None)`, `.sync_deployed_files(pkg, target_directory, install_method, deployable_files=(), sudo=False)`, `.remove_package(pkg)`.
+  * `.set_package_state(pkg, state, last_deployed=None)`, `.sync_deployed_files(pkg, target_directory, install_method, deployable_files=(), sudo=False)`, `.remove_package(pkg)`, `.check_has_been_deployed(pkg) -> bool`, `.check_is_never_installed_staged(pkg) -> bool`.
   * `.get_target_migrated_from(pkg, current_target) -> Optional[Path]`, `.build_destination_ownership_map(exclude_packages=None) -> Dict[Path, str]`.
   * `.get_rollback_eligible_packages(target_packages=None, install_base=None) -> List[Tuple[str, str]]`.
 * `check_is_package_uncommitted_in_install(pkg: str, state_registry: StateRegistry, install_base: Path, head_registry: Optional[StateRegistry] = None) -> bool`: Returns `True` iff `pkg` is `"installed"`, `install/<pkg>` exists on disk, and `install/<pkg>` has uncommitted Git changes or `pkg` is absent from `HEAD:state.toml`.

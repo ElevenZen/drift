@@ -1847,6 +1847,128 @@ target_directory = "{self.system_target_dir.as_posix()}"
         self.assertEqual([p.package for p in res3.deployed_packages], [pkg_name])
         self.assertEqual(marker.read_text(encoding="utf-8").splitlines(), ["run"])
 
+    def test_deploy_after_fresh_stage_without_install_succeeds_without_false_drift_or_pollution(self) -> None:
+        """Regression test: staging a never-installed package on a fresh machine then running deploy/plan/adopt must not trigger false system drift or wipe install/."""
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.adopt.adopt_plan import get_drifted_packages
+        from drift.core.exceptions import MidwayTransactionError
+        from drift.models import DeployOptions, NextActionType
+        from drift.primitives.deploy_repo import execute_deploy_pipeline
+        from drift.primitives.plan_repo import preview_deploy
+        from drift.primitives.render_repo import run_primitive_2_render_packages
+        from drift.primitives.stage_repo import run_primitive_4_stage_render_to_install
+
+        pkg_name = "pkg_fresh_stage"
+        pkg_direct = "pkg_fresh_direct"
+        target_dir = self.drift_root.parent / "fresh_target"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_direct = self.drift_root.parent / "fresh_direct_target"
+        target_direct.mkdir(parents=True, exist_ok=True)
+
+        pkg_src = self.source_dir / pkg_name
+        pkg_src.mkdir(parents=True, exist_ok=True)
+        (pkg_src / "drift_package.toml").write_text(
+            f'[package]\nname = "{pkg_name}"\ninstall_method = "copy"\n'
+            f'target_directory = "{target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (pkg_src / "dot-profile").write_text("export MODE=v1\n", encoding="utf-8")
+
+        pkg_direct_src = self.source_dir / pkg_direct
+        pkg_direct_src.mkdir(parents=True, exist_ok=True)
+        (pkg_direct_src / "drift_package.toml").write_text(
+            f'[package]\nname = "{pkg_direct}"\ninstall_method = "copy"\n'
+            f'target_directory = "{target_direct.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (pkg_direct_src / "dot-direct").write_text("export DIRECT=1\n", encoding="utf-8")
+
+        (self.config_dir / "drift_workspace.toml").write_text(
+            f'[workspace]\n[packages.enable]\n{pkg_name} = true\n{pkg_direct} = true\n',
+            encoding="utf-8",
+        )
+
+        ws = WorkspaceConfig.from_workspace_dir(self.drift_root)
+
+        # 1. Stage both packages on a fresh machine WITHOUT ever installing (state='staged', last_deployed=None)
+        run_primitive_2_render_packages(ws, target_pkgs=[pkg_name, pkg_direct])
+        stage_res = run_primitive_4_stage_render_to_install(ws, target_pkgs=[pkg_name, pkg_direct])
+        self.assertEqual(sorted(stage_res.packages_changed), sorted([pkg_name, pkg_direct]))
+
+        reg_staged = load_state_registry(self.state_file)
+        self.assertTrue(reg_staged.check_is_never_installed_staged(pkg_name))
+        self.assertTrue(reg_staged.check_is_never_installed_staged(pkg_direct))
+        self.assertTrue((self.install_dir / pkg_name / "dot-profile").is_file())
+        self.assertTrue((self.install_dir / pkg_direct / "dot-direct").is_file())
+        self.assertFalse((target_dir / ".profile").exists())
+        self.assertFalse((target_direct / ".direct").exists())
+
+        # 2. Neither `drift adopt` drift discovery nor `drift plan` reports false host drift or wipes install/<pkg>/
+        self.assertEqual(get_drifted_packages(ws), [])
+        prev = preview_deploy(ws, [pkg_name, pkg_direct])
+        self.assertEqual(prev.status, "SUCCESS")
+        for staged_pkg in (pkg_name, pkg_direct):
+            pkg_prev = prev.package_previews[staged_pkg]
+            assert pkg_prev.reverse_sync_plan is not None
+            self.assertEqual(pkg_prev.reverse_sync_plan.status, "SKIPPED")
+            self.assertIsNone(pkg_prev.drift_warning)
+        self.assertTrue((self.install_dir / pkg_name / "dot-profile").is_file())
+        self.assertTrue((self.install_dir / pkg_direct / "dot-direct").is_file())
+
+        # 3a. Direct deploy right after stage WITHOUT any src/ edit (0 stage delta, pure 'staged' -> 'installed')
+        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            res_direct = run_primitive_deploy_pipeline(ws, packages_to_deploy=[pkg_direct])
+        self.assertEqual(res_direct.status, "SUCCESS")
+        self.assertEqual([p.package for p in res_direct.deployed_packages], [pkg_direct])
+        self.assertEqual((target_direct / ".direct").read_text(encoding="utf-8"), "export DIRECT=1\n")
+        self.assertEqual(load_state_registry(self.state_file).get_package_state(pkg_direct), "installed")
+
+        # 3b. Pass 1 (Cold): edit src/ slightly then run `drift deploy` without --force -> succeeds cleanly!
+        (pkg_src / "dot-profile").write_text("export MODE=v2\n", encoding="utf-8")
+        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            res1 = run_primitive_deploy_pipeline(ws, packages_to_deploy=[pkg_name])
+        self.assertEqual(res1.status, "SUCCESS")
+        self.assertEqual([p.package for p in res1.deployed_packages], [pkg_name])
+        self.assertEqual((target_dir / ".profile").read_text(encoding="utf-8"), "export MODE=v2\n")
+        self.assertEqual((self.install_dir / pkg_name / "dot-profile").read_text(encoding="utf-8"), "export MODE=v2\n")
+
+        reg_installed = load_state_registry(self.state_file)
+        self.assertEqual(reg_installed.get_package_state(pkg_name), "installed")
+        self.assertTrue(reg_installed.check_has_been_deployed(pkg_name))
+
+        # 4. Pass 2 (Warm): re-running `drift deploy` is a clean idempotent no-op
+        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            res2 = run_primitive_deploy_pipeline(ws, packages_to_deploy=[pkg_name])
+        self.assertEqual(res2.status, "SUCCESS")
+        self.assertEqual(res2.deployed_packages, [])
+
+        # 5. Previously-installed package later re-staged via `drift stage` (uncommitted v3 in install/):
+        #    `drift deploy` without --force aborts cleanly with MidwayTransactionError (NOT false DriftDetectedError)
+        #    and does NOT clobber staged v3 in install/<pkg>/ back to host v2; `--force` completes deployment.
+        (pkg_src / "dot-profile").write_text("export MODE=v3\n", encoding="utf-8")
+        run_primitive_2_render_packages(ws, target_pkgs=[pkg_name])
+        run_primitive_4_stage_render_to_install(ws, target_pkgs=[pkg_name])
+        self.assertEqual((self.install_dir / pkg_name / "dot-profile").read_text(encoding="utf-8"), "export MODE=v3\n")
+
+        with self.assertRaises(MidwayTransactionError) as ctx_staged:
+            execute_deploy_pipeline(ws, packages_to_deploy=[pkg_name])
+        self.assertIn("uncommitted staged changes in install/", str(ctx_staged.exception))
+        res_staged_fail = run_primitive_deploy_pipeline(ws, packages_to_deploy=[pkg_name])
+        self.assertEqual(res_staged_fail.status, "FAILED")
+        assert res_staged_fail.failure is not None
+        self.assertEqual(res_staged_fail.failure.next_action_type, NextActionType.ROLLBACK)
+        # Staged v3 in install/ must remain intact (not overwritten back to host v2 by reverse-sync!)
+        self.assertEqual((self.install_dir / pkg_name / "dot-profile").read_text(encoding="utf-8"), "export MODE=v3\n")
+
+        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+            res_forced = run_primitive_deploy_pipeline(
+                ws, packages_to_deploy=[pkg_name], options=DeployOptions(force=True)
+            )
+        self.assertEqual(res_forced.status, "SUCCESS")
+        self.assertEqual((target_dir / ".profile").read_text(encoding="utf-8"), "export MODE=v3\n")
+        self.assertEqual(load_state_registry(self.state_file).get_package_state(pkg_name), "installed")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1285,9 +1285,9 @@ class TestStageRepo(unittest.TestCase):
         self.assertIn("pkg_a", str(ctx_midway.exception))
         self.assertIn("pkg_b", str(ctx_midway.exception))
 
-        # Reset states
-        registry.set_package_state("pkg_a", "staged")
-        registry.set_package_state("pkg_b", "staged")
+        # Reset states to installed (previously deployed packages with dirty install/ dirs must fail)
+        registry.set_package_state("pkg_a", "installed")
+        registry.set_package_state("pkg_b", "installed")
 
         # 3. Dirty install directories aggregated across all packages
         subprocess.run(["git", "init"], cwd=self.install_dir, check=True, capture_output=True)
@@ -1948,6 +1948,54 @@ pre_install = "{ext_hook_on_host.as_posix()}"
         (self.render_dir / pkg_sudo / "app.conf").write_text("v=2\n", encoding="utf-8")
         with self.assertRaises(HookMissingError):
             prepare_stage_packages(self.workspace_config, target_pkgs=[pkg_sudo])
+
+    def test_stage_never_installed_staged_package_is_idempotent_while_installed_dirty_blocks(self) -> None:
+        """Verifies never-installed 'staged' packages can be re-staged without DriftDetectedError, while previously-installed dirty packages still block."""
+        import subprocess
+        from drift.core.exceptions import DriftDetectedError
+        from drift.core.state_registry import load_state_registry
+
+        # Initialize install/ as a Git repository (matching a real initialized workspace)
+        subprocess.run(["git", "init"], cwd=self.install_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=self.install_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.install_dir, check=True, capture_output=True)
+
+        # 1. Cold stage on fresh machine -> state='staged', has_been_deployed=False, untracked install/pkg_fresh/
+        pkg_name = "pkg_fresh"
+        pkg_src = self.source_dir / pkg_name
+        pkg_src.mkdir(parents=True, exist_ok=True)
+        target_dir = Path(self.temp_dir.name).resolve() / "target_fresh"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_name}"\ninstall_method = "copy"\n'
+            f'target_directory = "{target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (pkg_src / "app.conf").write_text("v=1\n", encoding="utf-8")
+        render_package(self.workspace_config, pkg_src)
+        res1 = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_name])
+        self.assertEqual(res1.packages_changed, [pkg_name])
+
+        reg1 = load_state_registry(self.install_dir / "state.toml")
+        self.assertTrue(reg1.check_is_never_installed_staged(pkg_name))
+        self.assertFalse(reg1.check_has_been_deployed(pkg_name))
+
+        # 2. Warm re-stage without edits -> idempotent 0-change no-op (does NOT abort on untracked install/pkg_fresh/)
+        res2 = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_name])
+        self.assertEqual(res2.packages_changed, [])
+
+        # 3. Updating src/ and re-staging before first install smoothly refreshes install/pkg_fresh/
+        (pkg_src / "app.conf").write_text("v=2\n", encoding="utf-8")
+        render_package(self.workspace_config, pkg_src)
+        res3 = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_name])
+        self.assertEqual(res3.packages_changed, [pkg_name])
+        self.assertEqual((self.install_dir / pkg_name / "app.conf").read_text(encoding="utf-8"), "v=2\n")
+
+        # 4. Once marked as previously deployed (last_deployed set), dirty install/pkg_fresh/ MUST still raise DriftDetectedError
+        reg1.set_package_state(pkg_name, "staged", last_deployed="2026-01-01T00:00:00")
+        reg1.save()
+        with self.assertRaises(DriftDetectedError):
+            prepare_stage_packages(self.workspace_config, target_pkgs=[pkg_name])
 
 
 if __name__ == "__main__":

@@ -14,6 +14,8 @@ This document specifies how Drift detects live host configuration modifications 
 
 Implemented in [`src/drift/primitives/reverse_sync.py`](../../src/drift/primitives/reverse_sync.py) (`run_primitive_1_reverse_sync`).
 
+**Installed-State Gate**: Before scanning any files on the host, `plan_package_reverse_sync` inspects `install/state.toml`. Any package recorded with `state != "installed"` (including never-installed `"staged"` packages and uncommitted re-staged / `"staging"` / `"installing"` transactions) is skipped immediately (`status="SKIPPED"`). This prevents wiping newly staged files on a fresh host (where `deployed_files` is empty) and prevents an older host baseline from clobbering uncommitted staged changes in `install/<pkg>/`.
+
 Rather than scanning the entire target host directory (e.g. `$HOME`), Reverse Sync performs targeted $O(N_{\text{pkg}})$ inspection across two scopes:
 
 ### 1.1 Tracked Package Files (`gather_tracked_reverse_sync_files`)
@@ -38,7 +40,7 @@ Implemented in [`src/drift/primitives/deploy_repo.py`](../../src/drift/primitive
 
 During `drift deploy` (Stage 1):
 1. **Render First**: Drift compiles `src/` $\to$ `render/` (Primitive 2) and commits `render/` (Primitive 3).
-2. **Reverse Sync**: Drift runs Primitive 1 (`host` $\to$ `install/`).
+2. **Reverse Sync & Midway Staged Interlock**: Drift runs Primitive 1 (`host` $\to$ `install/`). Packages skipped by Reverse Sync (e.g. never-installed `"staged"` packages with `not has_been_deployed`) are excluded from drift detection so their untracked staged files in `install/<pkg>/` proceed directly to fresh installation. Conversely, if a **previously-installed** package (`has_been_deployed=True`) is in `state == "staged"` with uncommitted files in `install/<pkg>/` and `--force` is not set, `drift deploy` halts with [`MidwayTransactionError`](../../src/drift/core/exceptions.py) rather than misreporting staged payload as host drift.
 3. **Convergent Drift Auto-Resolution (`resolve_and_commit_converged_drifts`)**:
    * If a user edited both the host file and the source template in `src/` identically (or a tool updated both), [`check_is_drifted_path_converged(install_pkg_dir, render_pkg_dir, rel_path)`](../../src/drift/primitives/adopt_repo.py) detects that the uncommitted file in `install/<pkg>/` is byte-for-byte and permission-identical to the newly rendered file in `render/<pkg>/`.
    * Converged paths are automatically staged and committed in `install/` (`execute_converged_drifts`) without blocking deployment or modifying `src/`.

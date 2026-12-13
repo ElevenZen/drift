@@ -200,12 +200,44 @@ def check_and_prevent_system_drifts(
     # 0. Check if any targeted package is in a midway transaction state from a previous crash/failure
     assert_no_midway_deploy_state(workspace_config, target_pkgs, force=force)
 
+    state_file = workspace_config.install_path / STATE_REGISTRY_FILE_NAME
+    state_registry = load_state_registry(state_file) if state_file.exists() else None
+
+    # Guard previously-installed packages that currently hold uncommitted staged changes in install/:
+    # reverse-sync skips them so staged updates are not clobbered, and without --force we must not
+    # overwrite host files before the user either applies, rolls back, or forces deployment.
+    if not force and state_registry is not None:
+        dirty_staged_pkgs: Tuple[str, ...] = tuple(
+            filter(
+                lambda pkg: (
+                    (pkg_state := state_registry.packages.get(pkg)) is not None
+                    and pkg_state.state == "staged"
+                    and pkg_state.has_been_deployed
+                    and bool(get_git_status_porcelain(workspace_config.install_path, f"{pkg}/"))
+                ),
+                target_pkgs,
+            )
+        )
+        if dirty_staged_pkgs:
+            pkg_cmd_str = shlex.join(dirty_staged_pkgs)
+            details = ", ".join(f"'{p}'" for p in dirty_staged_pkgs)
+            err_msg = (
+                f"❌ [DEPLOY ABORTED] Previously installed package(s) {details} have uncommitted staged changes in install/!\n"
+                "Because install/ currently holds staged updates rather than the deployed baseline, live host drift cannot be audited safely.\n\n"
+                f"👉 Run 'drift apply {pkg_cmd_str} && drift install-commit' to finish applying the staged changes.\n"
+                f"👉 Run 'drift rollback {pkg_cmd_str}' to discard uncommitted staged changes and restore the last committed baseline.\n"
+                f"👉 Run 'drift deploy {pkg_cmd_str} --force' to bypass this safeguard and redeploy from src/."
+            )
+            raise MidwayTransactionError(err_msg, packages=list(dirty_staged_pkgs))
+
     logger.info("🔍 [STAGE 1] Triggering silent reverse synchronization audit...")
-    
+
     sync_res = run_primitive_1_reverse_sync(
         workspace_config, package_names=target_pkgs, missing_ok=True
     )
-    syncable_pkgs = [p.package for p in sync_res.packages] if sync_res.packages else []
+    syncable_pkgs: List[str] = [
+        p.package for p in (sync_res.packages or ()) if p.status != "SKIPPED"
+    ]
 
     if syncable_pkgs:
         resolve_and_commit_converged_drifts(

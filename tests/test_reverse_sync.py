@@ -1214,6 +1214,79 @@ class TestReverseSync(unittest.TestCase):
         self.assertTrue(user_file.is_file())
         self.assertEqual(user_file.read_text(encoding="utf-8"), "do not delete!")
 
+    def test_reverse_sync_skips_never_installed_and_restaged_non_installed_packages(self) -> None:
+        """Verifies reverse-sync skips packages in non-'installed' states (never-installed staged, re-staged, midway) without deleting or clobbering install/."""
+        from drift.core.constants import STATE_REGISTRY_FILE_NAME
+        from drift.core.state_registry import PackageState, StateRegistry, save_state_registry
+
+        # 1. Never-installed 'staged' package on a fresh machine (host has NO deployed files)
+        pkg_fresh = "pkg_fresh_staged"
+        fresh_install_dir = self.install_dir / pkg_fresh
+        (fresh_install_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (fresh_install_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_fresh}"\ninstall_method = "copy"\n'
+            f'target_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        fresh_staged_file = fresh_install_dir / "dot-zshrc"
+        fresh_staged_file.write_text("export FOO=staged\n", encoding="utf-8")
+
+        # 2. Previously-installed package later re-staged to v2 in install/ while host still has v1
+        pkg_restaged = "pkg_restaged"
+        restaged_install_dir = self.install_dir / pkg_restaged
+        (restaged_install_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (restaged_install_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_restaged}"\ninstall_method = "copy"\n'
+            f'target_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        restaged_file = restaged_install_dir / "app.conf"
+        restaged_file.write_text("version=2_staged\n", encoding="utf-8")
+        host_v1 = self.system_target_dir / "app.conf"
+        host_v1.write_text("version=1_installed\n", encoding="utf-8")
+
+        # 3. Midway 'staging' and 'installing' packages
+        pkg_midway = "pkg_midway"
+        midway_install_dir = self.install_dir / pkg_midway
+        (midway_install_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (midway_install_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_midway}"\ninstall_method = "copy"\n'
+            f'target_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        midway_file = midway_install_dir / "mid.conf"
+        midway_file.write_text("midway\n", encoding="utf-8")
+
+        reg = StateRegistry(
+            packages={
+                pkg_fresh: PackageState(state="staged"),
+                pkg_restaged: PackageState(
+                    state="staged",
+                    target_directory=self.system_target_dir,
+                    last_deployed="2026-01-01T00:00:00",
+                    install_method=InstallMethod.COPY,
+                    deployed_files=[Path("app.conf")],
+                ),
+                pkg_midway: PackageState(state="staging"),
+            },
+            state_file=self.install_dir / STATE_REGISTRY_FILE_NAME,
+        )
+        save_state_registry(reg)
+        self.assertTrue(reg.check_is_never_installed_staged(pkg_fresh))
+        self.assertFalse(reg.check_has_been_deployed(pkg_fresh))
+        self.assertTrue(reg.check_has_been_deployed(pkg_restaged))
+        self.assertFalse(reg.check_is_never_installed_staged(pkg_restaged))
+
+        res = run_primitive_1_reverse_sync(self.workspace_config, [pkg_fresh, pkg_restaged, pkg_midway])
+        self.assertEqual(res.status, "SUCCESS")
+        self.assertEqual([p.status for p in res.packages], ["SKIPPED", "SKIPPED", "SKIPPED"])
+
+        # Crucial invariants: NONE of the staged/midway files in install/ were deleted or overwritten!
+        self.assertTrue(fresh_staged_file.is_file())
+        self.assertEqual(fresh_staged_file.read_text(encoding="utf-8"), "export FOO=staged\n")
+        self.assertEqual(restaged_file.read_text(encoding="utf-8"), "version=2_staged\n")
+        self.assertEqual(midway_file.read_text(encoding="utf-8"), "midway\n")
+
 
 if __name__ == "__main__":
     unittest.main()

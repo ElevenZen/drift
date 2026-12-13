@@ -318,8 +318,23 @@ def plan_package_reverse_sync(
     assert check_is_absolute_path(target_dir_path), (
         f"Target directory '{target_dir_path.as_posix()}' for package '{pkg}' must be an absolute path."
     )
-    if not target_dir_path.exists():
-        logger.warning(f"Target directory '{target_dir_path}' for package '{pkg}' does not exist. Skipping reverse sync.")
+
+    # Load state registry first so packages that were never installed (e.g. fresh `drift stage`)
+    # or are in non-installed pending/midway states are never reverse-synced against the host.
+    state_file = workspace_config.install_path / STATE_REGISTRY_FILE_NAME
+    state_registry = load_state_registry(state_file)
+    pkg_state = state_registry.packages.get(pkg)
+    if pkg_state is not None and pkg_state.state != "installed":
+        if not pkg_state.has_been_deployed:
+            logger.info(
+                f"Package '{pkg}' is in '{pkg_state.state}' state and has never been installed. "
+                "Skipping reverse sync."
+            )
+        else:
+            logger.info(
+                f"Package '{pkg}' is in '{pkg_state.state}' state (not 'installed'). "
+                "Skipping reverse sync to preserve staged/pending files in install/."
+            )
         return PackageReverseSyncPlan(
             package=pkg,
             drift_root=workspace_config.drift_root,
@@ -327,10 +342,17 @@ def plan_package_reverse_sync(
             status="SKIPPED",
         )
 
-    # Load ignore patterns and state registry
+    if not target_dir_path.exists():
+        logger.warning(f"Target directory '{target_dir_path.as_posix()}' for package '{pkg}' does not exist. Skipping reverse sync.")
+        return PackageReverseSyncPlan(
+            package=pkg,
+            drift_root=workspace_config.drift_root,
+            target_directory=target_dir_path.as_posix(),
+            status="SKIPPED",
+        )
+
+    # Load ignore patterns
     ignore_handler = DriftIgnore.load_from_dir(install_pkg_dir, is_source=False)
-    state_file = workspace_config.install_path / STATE_REGISTRY_FILE_NAME
-    state_registry = load_state_registry(state_file)
 
     # 1. Gather tracked non-FCD files
     tracked_deployable, tracked_deployed = gather_tracked_reverse_sync_files(

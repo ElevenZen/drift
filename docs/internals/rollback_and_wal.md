@@ -29,11 +29,16 @@ sudo = false
 * **`install_method`**: `"symlink"` or `"copy"`.
 * **`deployed_files`**: Sorted list of relative paths deployed on the host (including empty directories as leaf nodes). Used during orphan reconciliation (`_inspect_orphans`) to prune removed files into `backup/<pkg>/deleted/`.
 * **`sudo`**: Persisted boolean recording whether root escalation was used, ensuring `drift uninstall`, `drift rollback`, and `drift gc` retain identical privileges even if package configs are altered or missing.
+* **Derived Deployment Predicates**:
+  * `has_been_deployed` (`PackageState.has_been_deployed` / `StateRegistry.check_has_been_deployed`): `True` when `state == "installed"` or any prior deployment evidence exists (`last_deployed is not None`, `bool(deployed_files)`, or `target_directory is not None`).
+  * `is_never_installed_staged` (`PackageState.is_never_installed_staged` / `StateRegistry.check_is_never_installed_staged`): `True` when `state == "staged" and not has_been_deployed`.
 
 ### 1.2 Transaction States & Crash Interlocks
 * **Stable States**:
   * `"installed"`: Package is fully applied to the host system.
   * `"staged"`: Package is synchronized from `render/` into `install/` (Primitive 4), awaiting host deployment.
+    * **Never-installed `"staged"`** (`is_never_installed_staged=True`): Has no deployed host baseline. `reverse-sync` and `adopt` (`get_drifted_packages`) skip it cleanly; `drift stage` exempts its untracked `install/<pkg>/` files from `assert_install_pkg_dirs_clean`; and `drift deploy` installs it cleanly as a first-time install without `--force`.
+    * **Previously-installed `"staged"`** (`has_been_deployed=True`) with dirty `install/<pkg>/`: Holds uncommitted re-staged changes atop a prior host deployment. `reverse-sync` and `adopt` skip it to avoid clobbering staged files, while `drift deploy` (without `--force`) halts with [`MidwayTransactionError`](../../src/drift/core/exceptions.py) guiding the user to `drift apply && drift install-commit`, `drift rollback`, or `drift deploy --force`.
 * **Transient Midway States (`MIDWAY_TRANSACTION_STATES = frozenset({"staging", "installing"})`)**:
   * `"staging"`: Package is currently undergoing `render/` $\to$ `install/` staging.
   * `"installing"`: Package is currently undergoing `install/` $\to$ host deployment.

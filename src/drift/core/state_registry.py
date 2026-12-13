@@ -13,9 +13,10 @@ Pipeline Architecture:
 
     2. State Querying, Ownership Mapping & Persistence
        - StateRegistry wraps Mapping[str, PackageState] with accessors/mutators
-         (get/set_package_state, sync_deployed_files, remove_package,
-         get_target_migrated_from, build_destination_ownership_map, get_file_owner,
-         filter_by_states, get_midway_packages).
+         (get/set_package_state, check_has_been_deployed, check_is_never_installed_staged,
+         sync_deployed_files, remove_package, get_target_migrated_from,
+         build_destination_ownership_map, get_file_owner, filter_by_states,
+         get_midway_packages).
        - StateRegistry.save() delegates to save_state_registry(registry) to write
          deterministically sorted TOML using POSIX paths.
 
@@ -66,6 +67,21 @@ class PackageState:
     deployed_files: List[Path] = field(default_factory=list)
     sudo: bool = False
 
+    @property
+    def has_been_deployed(self) -> bool:
+        """Returns True iff this package has previously been delivered to the host."""
+        return (
+            self.state == "installed"
+            or self.last_deployed is not None
+            or bool(self.deployed_files)
+            or self.target_directory is not None
+        )
+
+    @property
+    def is_never_installed_staged(self) -> bool:
+        """Returns True iff this package was staged on a fresh host and has never been installed."""
+        return self.state == "staged" and not self.has_been_deployed
+
 
 class StateRegistry:
     """Manages reading, updating, and saving install/state.toml with timestamps and metadata."""
@@ -81,6 +97,16 @@ class StateRegistry:
         if pkg_data:
             return pkg_data.state
         return None
+
+    def check_has_been_deployed(self, pkg: str) -> bool:
+        """Returns True iff `pkg` is registered in state.toml and has previously been deployed to the host."""
+        pkg_data = self.packages.get(pkg)
+        return pkg_data is not None and pkg_data.has_been_deployed
+
+    def check_is_never_installed_staged(self, pkg: str) -> bool:
+        """Returns True iff `pkg` is in 'staged' state and has never been deployed to the host."""
+        pkg_data = self.packages.get(pkg)
+        return pkg_data is not None and pkg_data.is_never_installed_staged
 
     def get_package_target_directory(self, pkg: str) -> Optional[Path]:
         pkg_data = self.packages.get(pkg)
