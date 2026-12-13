@@ -2652,6 +2652,144 @@ OVERRIDDEN_BY_PKG = "pkg_secret_val"
         self.assertIn("entry 'NESTED' must be a scalar value", err)
         self.assertIn("entry 'LIST_VAL' must be a scalar value", err)
 
+    def test_windows_case_insensitive_env_primitives_and_precedence_dedup(self) -> None:
+        """Verifies unified platform-aware canonical_env_key / merge_env_dicts / get_env_value / update_env_dict / full_env / python_envsubst."""
+        import sys
+        from drift.core.exceptions import ConfigError, RenderError
+        from drift.utils.env_utils import (
+            build_env_impact,
+            canonical_env_key,
+            get_env_path_value,
+            get_env_value,
+            merge_env_dicts,
+            normalize_env_dict,
+            python_envsubst,
+            resolve_env_references,
+            topological_sort_env,
+        )
+
+        # 1. canonical_env_key: exact on Unix; uniform key.upper() on Windows (zero drift_* special cases)
+        self.assertEqual(canonical_env_key("Path", case_insensitive=False), "Path")
+        self.assertEqual(canonical_env_key("DRIFT_OS", case_insensitive=False), "DRIFT_OS")
+        self.assertEqual(canonical_env_key("Path", case_insensitive=True), "PATH")
+        self.assertEqual(canonical_env_key("app_theme", case_insensitive=True), "APP_THEME")
+        self.assertEqual(canonical_env_key("DRIFT_OS", case_insensitive=True), "DRIFT_OS")
+        self.assertEqual(canonical_env_key("drift_os", case_insensitive=True), "DRIFT_OS")
+        self.assertEqual(canonical_env_key("Drift_Package_Name", case_insensitive=True), "DRIFT_PACKAGE_NAME")
+
+        # 2. get_env_value & get_env_path_value: exact on Unix, unified canonical lookup on Windows
+        mixed = {"Path": "C:/tools", "DRIFT_OS": "windows", "EMPTY_VAR": ""}
+        self.assertIsNone(get_env_value(mixed, "PATH", case_insensitive=False))
+        self.assertEqual(get_env_value(mixed, "PATH", case_insensitive=True), "C:/tools")
+        self.assertEqual(get_env_path_value(mixed, case_insensitive=True), "C:/tools")
+        self.assertEqual(get_env_value(mixed, "drift_os", case_insensitive=True), "windows")
+        self.assertEqual(get_env_value(mixed, "empty_var", case_insensitive=True), "")
+        self.assertEqual(get_env_value(mixed, "missing", "fallback", case_insensitive=True), "fallback")
+
+        # 3. update_env_dict on Windows preserves winning key casing, removes stale case-colliding keys,
+        #    protects env_keep case-insensitively, and deduplicates mixed-case sequence inputs
+        win_target = {"Path": "C:/old", "DRIFT_OS": "polluted", "KEEP_ME": "orig"}
+        update_env_dict(
+            win_target,
+            {"PATH": "C:/new", "drift_os": "windows", "keep_me": "blocked", "app_theme": "dark"},
+            overwrite=True,
+            env_keep={"Keep_Me"},
+            case_insensitive=True,
+        )
+        self.assertEqual(
+            win_target,
+            {"KEEP_ME": "orig", "PATH": "C:/new", "drift_os": "windows", "app_theme": "dark"},
+        )
+        self.assertNotIn("Path", win_target)
+        self.assertNotIn("DRIFT_OS", win_target)
+
+        win_no_ovr = {"Path": "C:/old"}
+        update_env_dict(
+            win_no_ovr,
+            [("PATH", "ignored"), ("app_theme", "first"), ("APP_THEME", "second")],
+            overwrite=False,
+            case_insensitive=True,
+        )
+        self.assertEqual(win_no_ovr, {"Path": "C:/old", "app_theme": "first"})
+
+        # 4. Simulated win32: build_env_impact, full_env, restricted_env, resolve_env_references, python_envsubst
+        with patch.object(sys, "platform", "win32"):
+            impact = build_env_impact(
+                EnvConfig(
+                    fallback={"app_theme": "fallback_theme"},
+                    default={"app_theme": "dark", "user_custom": "keep_lower"},
+                    secrets={"my_sec": "raw_s"},
+                    override={"Path": "C:/custom;C:/win", "MY_SEC": "ovr_s"},
+                ),
+                all_facts={"drift_os": "windows"},
+            )
+            # Case-colliding secret+override cleanly disjointed while preserving declared key casing
+            self.assertNotIn("MY_SEC", impact.defaults)
+            self.assertNotIn("my_sec", impact.defaults)
+            self.assertEqual(impact.defaults["user_custom"], "keep_lower")
+            self.assertEqual(impact.overrides["MY_SEC"], "ovr_s")
+            self.assertEqual(impact.overrides["Path"], "C:/custom;C:/win")
+            self.assertIn("my_sec", impact.secret_keys)
+
+            host_base = {
+                "PATH": "C:/win",
+                "APP_THEME": "light",
+                "DRIFT_OS": "polluted_host",
+                "DRIFT_TEST_ADDED": "keep_upper",
+                "SHLVL": "2",
+            }
+            full = impact.full_env(host_base)
+            # Single entry per case-insensitive key, preserving winning layer's key casing
+            self.assertEqual(full["Path"], "C:/custom;C:/win")
+            self.assertNotIn("PATH", full)
+            self.assertEqual(full["APP_THEME"], "light")  # Tier 3 beats Tier 5 lowercase default
+            self.assertNotIn("app_theme", full)
+            self.assertEqual(full["user_custom"], "keep_lower")  # Unoverridden user key keeps casing
+            self.assertEqual(full["drift_os"], "windows")  # Tier 2 fact beats polluted DRIFT_OS
+            self.assertNotIn("DRIFT_OS", full)
+            self.assertEqual(full["DRIFT_TEST_ADDED"], "keep_upper")  # Zero drift_* prefix mangling
+
+            # restricted_env keeps declared key casing invariant to host casing variations (stable Merkle hash)
+            restricted_host_upper = impact.restricted_env(host_base)
+            restricted_host_lower = impact.restricted_env({**host_base, "app_theme": "light"})
+            self.assertEqual(
+                restricted_host_upper,
+                {
+                    "app_theme": "light",
+                    "user_custom": "keep_lower",
+                    "MY_SEC": "ovr_s",
+                    "Path": "C:/custom;C:/win",
+                    "drift_os": "windows",
+                },
+            )
+            self.assertEqual(restricted_host_upper, restricted_host_lower)
+            self.assertNotIn("SHLVL", restricted_host_upper)
+
+            # python_envsubst resolves mixed-case variable names uniformly via prepare_env_lookup + canonical_env_key
+            rendered = python_envsubst(
+                "p=${PATH}|t=${app_theme}|u=${USER_CUSTOM}|o1=${DRIFT_OS}|o2=${drift_os}|s=${my_sec}",
+                error_cls=RenderError,
+                env=full,
+            )
+            self.assertEqual(rendered, "p=C:/custom;C:/win|t=light|u=keep_lower|o1=windows|o2=windows|s=ovr_s")
+
+            # topological_sort_env & resolve_env_references handle cross-case references & cycles on Windows
+            self.assertEqual(topological_sort_env({"foo": "1", "BAR": "${FOO}_2"}), ["foo", "BAR"])
+            resolved_refs = resolve_env_references({"foo": "hello", "BAR": "${FOO}_${drift_os}"}, base_env={"DRIFT_OS": "windows"})
+            self.assertEqual(resolved_refs, {"foo": "hello", "BAR": "hello_windows"})
+            with self.assertRaises(ConfigError):
+                topological_sort_env({"foo": "${FOO}"})
+
+            # merge_env_dicts & normalize_env_dict deduplicate case-insensitively while preserving winning casing
+            self.assertEqual(
+                merge_env_dicts({"Path": "a", "DRIFT_OS": "old"}, {"PATH": "b", "drift_os": "windows"}),
+                {"PATH": "b", "drift_os": "windows"},
+            )
+            self.assertEqual(
+                normalize_env_dict({"Path": Path("a/b"), "DRIFT_ARCH": "x86_64", "app_theme": "dark"}),
+                {"Path": "a/b", "DRIFT_ARCH": "x86_64", "app_theme": "dark"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

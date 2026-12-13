@@ -25,7 +25,7 @@ from typing import Any, Callable, ClassVar, Iterable, Mapping, Optional, Tuple
 from ..core.exceptions import ConfigError
 from ..core.mixins import AlwaysTruthy
 from ..utils.config_utils import load_known_table_fields, parse_string_or_list_field
-from ..utils.env_utils import get_env_path_value
+from ..utils.env_utils import get_env_path_value, get_env_value
 from ..utils.func_utils import branch, choose, star_filter, when_none
 from ..utils.host_facts import get_cached_system_facts
 
@@ -191,7 +191,7 @@ class PackageRequirements(AlwaysTruthy):
         if missing_binary is not None:
             return False, f"Required binary '{missing_binary}' not found in PATH"
 
-        missing_env = next(filter(lambda e: not resolved_env.get(e), self.env), None)
+        missing_env = next(filter(lambda e: not get_env_value(resolved_env, e), self.env), None)
         if missing_env is not None:
             return False, f"Required environment variable '{missing_env}' is unset or empty"
 

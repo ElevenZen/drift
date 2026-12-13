@@ -12,7 +12,6 @@ from drift.utils.process_utils import (
     has_admin_privileges,
     assert_can_escalate,
     run_command,
-    normalize_windows_drift_env,
     _resolve_windows_shell_executable,
 )
 from drift.core.constants import set_test_mode
@@ -214,25 +213,37 @@ class TestProcessUtils(unittest.TestCase):
         finally:
             set_test_mode(True, enable_logging=False)
 
-    def test_normalize_windows_drift_env(self) -> None:
+    def test_windows_run_command_case_preserving_env_dedup(self) -> None:
+        """Verifies run_command on Windows deduplicates case-colliding env keys while preserving winning casing."""
+        from unittest.mock import MagicMock
+
         raw_env = {
-            "DRIFT_OS": "windows",
-            "DRIFT_HOOK": "1",
-            "drift_arch": "x86_64",
-            "Drift_Package_Name": "my_pkg",
-            "PATH": "C:\\Windows\\System32",
-            "USER_VAR": "keep_case",
+            "Path": "C:/old",
+            "PATH": "C:/new",
+            "DRIFT_OS": "polluted",
+            "drift_os": "windows",
+            "DRIFT_CUSTOM_UPPER": "keep_upper",
+            "user_lower": "keep_lower",
         }
-        normalized = normalize_windows_drift_env(raw_env)
-        self.assertEqual(normalized["drift_os"], "windows")
-        self.assertEqual(normalized["drift_hook"], "1")
-        self.assertEqual(normalized["drift_arch"], "x86_64")
-        self.assertEqual(normalized["drift_package_name"], "my_pkg")
-        self.assertNotIn("DRIFT_OS", normalized)
-        self.assertNotIn("DRIFT_HOOK", normalized)
-        self.assertNotIn("Drift_Package_Name", normalized)
-        self.assertEqual(normalized["PATH"], "C:\\Windows\\System32")
-        self.assertEqual(normalized["USER_VAR"], "keep_case")
+        with patch.object(sys, "platform", "win32"), \
+             patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="", stderr="")) as mock_sub:
+            run_command(["echo", "ok"], env=raw_env)
+            passed_env = mock_sub.call_args.kwargs["env"]
+            self.assertEqual(
+                passed_env,
+                {
+                    "PATH": "C:/new",
+                    "drift_os": "windows",
+                    "DRIFT_CUSTOM_UPPER": "keep_upper",
+                    "user_lower": "keep_lower",
+                },
+            )
+            self.assertNotIn("Path", passed_env)
+            self.assertNotIn("DRIFT_OS", passed_env)
+
+            # When env is omitted, run_command leaves env unset rather than synthesizing a copy
+            run_command(["echo", "inherit"])
+            self.assertNotIn("env", mock_sub.call_args.kwargs)
 
     def test_resolve_windows_shell_executable(self) -> None:
         shell_paths = {
@@ -427,15 +438,14 @@ class TestProcessUtils(unittest.TestCase):
                         mask_env_keys=frozenset({"MY_TEST_SECRET"}),
                     )
                 combined = "\n".join(cm_logs.output)
-                expected_drift_key = "drift_test_fact" if sys.platform == "win32" else "DRIFT_TEST_FACT"
                 self.assertIn("[External] Env diff (+3 added):", combined)
                 self.assertIn("'MY_TEST_ADDED': 'abc'", combined)
                 self.assertIn("'MY_TEST_SECRET': '****'", combined)
-                self.assertIn(f"'{expected_drift_key}': 'fact_val'", combined)
+                self.assertIn("'DRIFT_TEST_FACT': 'fact_val'", combined)
                 self.assertNotIn("raw_hidden_xyz", combined)
                 self.assertNotIn("mask_env_keys", mock_sub.call_args.kwargs)
 
-                # On Windows, normalize_windows_drift_env lowercases drift_* keys before logging and masking
+                # On Windows, case-preserving dedup keeps winning key casing while masking case-insensitively
                 with patch.object(sys, "platform", "win32"):
                     win_child_env = {
                         **os.environ,
@@ -446,11 +456,11 @@ class TestProcessUtils(unittest.TestCase):
                         run_command(
                             ["echo", "win"],
                             env=win_child_env,
-                            mask_env_keys=frozenset({"DRIFT_WIN_SEC"}),
+                            mask_env_keys=frozenset({"drift_win_sec"}),
                         )
                     win_combined = "\n".join(cm_win.output)
-                    self.assertIn("'drift_win_pub': 'ok'", win_combined)
-                    self.assertIn("'drift_win_sec': '****'", win_combined)
+                    self.assertIn("'DRIFT_WIN_PUB': 'ok'", win_combined)
+                    self.assertIn("'DRIFT_WIN_SEC': '****'", win_combined)
                     self.assertNotIn("win_hidden_val", win_combined)
 
                 # Identical env emits zero [External] Env diff lines

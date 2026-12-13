@@ -3240,6 +3240,59 @@ post_render = "drift_hooks/dyn_post.sh"
             )
             self.assertEqual(resolved_explicit.resolve(), probe_bin_path.resolve())
 
+    def test_windows_hook_override_case_insensitive_pager_and_context_get_env(self) -> None:
+        """Verifies Windows case-insensitive Tier 2.5 PAGER filtering, exec_env merge, and hook context get_env()."""
+        from unittest.mock import patch
+        from drift.hooks.lifecycle_hooks import _build_base_hook_env, _build_hook_runtime_envs
+        from drift.hooks.package_config_hook import PackageHookContext
+        from drift.hooks.workspace_config_hook import WorkspaceHookContext
+        from drift.utils.env_utils import get_env_value, merge_env_dicts
+
+        pkg_src = self.drift_root / "src" / "pkg_win_pager"
+        pkg_src.mkdir(parents=True, exist_ok=True)
+        (pkg_src / "drift_package.toml").write_text(
+            '[package]\nname = "pkg_win_pager"\n'
+            '[env.override]\npager = "custom_win_pager"\n'
+            '[hooks]\npost_install = "echo ok"\n',
+            encoding="utf-8",
+        )
+        with patch.object(sys, "platform", "win32"):
+            pkg_cfg = PackageConfig.from_source_dir(pkg_src, self.workspace_config)
+            spec = pkg_cfg.hooks.specs["post_install"]
+            flags = HookExecFlags(load_envs=True, inject_non_interactive_envs=True)
+            base_env, _ = _build_base_hook_env(spec, flags)
+            runtime_envs = _build_hook_runtime_envs(spec, flags)
+            self.assertNotIn("PAGER", runtime_envs)
+            exec_env = merge_env_dicts(base_env, runtime_envs)
+            self.assertEqual(exec_env["pager"], "custom_win_pager")
+            self.assertNotIn("PAGER", exec_env)
+            self.assertEqual(get_env_value(exec_env, "PAGER"), "custom_win_pager")
+
+            ws_ctx = WorkspaceHookContext(
+                config={},
+                drift_root=self.drift_root,
+                env={"APP_THEME": "dark", "drift_os": "windows"},
+            )
+            pkg_ctx = PackageHookContext(
+                config={},
+                package_name="pkg_win_pager",
+                package_dir=pkg_src,
+                env={"APP_THEME": "dark", "drift_os": "windows"},
+            )
+            self.assertEqual(ws_ctx.get_env("app_theme"), "dark")
+            self.assertEqual(ws_ctx.get_env("DRIFT_OS"), "windows")
+            self.assertEqual(pkg_ctx.get_env("app_theme"), "dark")
+            self.assertEqual(pkg_ctx.get_env("missing", "fb"), "fb")
+
+        with patch.object(sys, "platform", "linux"):
+            ws_ctx_unix = WorkspaceHookContext(
+                config={},
+                drift_root=self.drift_root,
+                env={"APP_THEME": "dark"},
+            )
+            self.assertIsNone(ws_ctx_unix.get_env("app_theme"))
+            self.assertEqual(ws_ctx_unix.get_env("APP_THEME"), "dark")
+
 
 if __name__ == "__main__":
     unittest.main()

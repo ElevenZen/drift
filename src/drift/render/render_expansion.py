@@ -74,7 +74,7 @@ from ..core.constants import (
     DRIFT_INTERNAL_PACKAGE_INPUT_DIR_NAME,
 )
 from ..core.exceptions import RenderCollisionError, ConfigError, CyclicDependencyError
-from ..utils.env_utils import extract_var_refs
+from ..utils.env_utils import canonical_env_key, extract_var_refs, prepare_env_lookup
 from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.path_utils import encode_dot_prefix, to_relative_posix
 from .render_cache import RenderCache
@@ -153,12 +153,15 @@ class ExpansionContext:
             except (OSError, UnicodeDecodeError):
                 return self.env_node
             referenced_vars = extract_var_refs(template_text)
-            full_env: Mapping[str, Any] = when_none(
+            raw_env: Mapping[str, Any] = when_none(
                 when_not_none(self.env_impact, lambda imp: imp.full_env()),
                 lambda: choose(isinstance(self.env_node.data, Mapping), self.env_node.data, {}),
             )
+            lookup_env: Mapping[str, Any] = prepare_env_lookup(raw_env)
             sorted_vars = sorted(referenced_vars)
-            projected: Dict[str, Any] = dict(zip(sorted_vars, map(full_env.get, sorted_vars)))
+            projected: Dict[str, Any] = dict(
+                map(lambda v: (v, lookup_env.get(canonical_env_key(v))), sorted_vars)
+            )
             return JsonNode(projected)
         if not engine.use_env:
             return None

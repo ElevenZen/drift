@@ -824,6 +824,28 @@ dependencies = ["skip_pkg"]
         finally:
             shutil.rmtree(target_dir, ignore_errors=True)
 
+    def test_check_requirements_env_case_insensitivity_on_windows_vs_unix(self) -> None:
+        """Verifies [package.requirements] env lookup uses platform-aware get_env_value (case-insensitive on Windows, exact on Unix)."""
+        import sys
+        from unittest.mock import patch
+        from drift.config.package_requirements import PackageRequirements
+
+        reqs = PackageRequirements(env=("app_token",))
+        with patch.object(sys, "platform", "win32"):
+            ok_win, reason_win = reqs.check_requirements(env={"APP_TOKEN": "present"})
+            self.assertTrue(ok_win)
+            self.assertIsNone(reason_win)
+            bad_win, bad_reason = reqs.check_requirements(env={"APP_TOKEN": ""})
+            self.assertFalse(bad_win)
+            self.assertIsNotNone(bad_reason)
+
+        with patch.object(sys, "platform", "linux"):
+            ok_unix, reason_unix = reqs.check_requirements(env={"APP_TOKEN": "present"})
+            self.assertFalse(ok_unix)
+            self.assertIsNotNone(reason_unix)
+            ok_exact, _ = reqs.check_requirements(env={"app_token": "present"})
+            self.assertTrue(ok_exact)
+
 
 if __name__ == "__main__":
     unittest.main()

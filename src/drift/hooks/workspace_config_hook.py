@@ -30,8 +30,8 @@ from ..core.constants import (
 from ..core.exceptions import ConfigError
 from ..utils.python_hook_utils import execute_python_hook
 from ..utils.config_utils import get_nested_from
+from ..utils.env_utils import get_env_value, merge_env_dicts
 from ..utils.func_utils import when_none
-from ..utils.path_utils import as_posix
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +141,10 @@ class WorkspaceHookContext:
         """Current login user name."""
         return self.facts.get("drift_user", "")
 
+    def get_env(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Retrieves an environment variable from `context.env` with platform-aware key matching."""
+        return get_env_value(self.env, key, default)
+
 
 def execute_workspace_hook(hook_path: Path, context: WorkspaceHookContext) -> Dict[str, Any]:
     """Executes the configure_workspace() function from the hook module."""
@@ -194,11 +198,9 @@ def apply_workspace_hook(
         ),
     )
     raw_secrets = get_nested_from(config_dict, "env.secrets", default={})
-    ws_secrets = {str(k): as_posix(v) for k, v in raw_secrets.items()}
     raw_overrides = get_nested_from(config_dict, "env.override", default={})
-    ws_overrides = {str(k): as_posix(v) for k, v in raw_overrides.items()}
     # 6-Tier Precedence: Tier 1 overrides > Tier 2 facts > Tier 3 ambient os.environ > Tier 4 secrets
-    real_env = {**resolved_secrets, **ws_secrets, **os.environ, **system_facts, **ws_overrides}
+    real_env = merge_env_dicts(resolved_secrets, raw_secrets, os.environ, system_facts, raw_overrides)
 
     source_dir_name = get_nested_from(config_dict, "workspace.source_directory", default="src")
     source_path = drift_root / source_dir_name

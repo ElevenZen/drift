@@ -40,19 +40,18 @@ Layers (ordered bottom-up by dependency):
 """
 
 import os
-import sys
 import shutil
 import logging
 import subprocess
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Type
+from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Type
 
 from ..config.render_engine_config import RenderEngineConfig
 from ..core.constants import CONFIG_DIR_NAME
 from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.process_utils import run_command
 from ..core.exceptions import DriftError, RenderError
-from ..utils.env_utils import extract_var_refs, python_envsubst
+from ..utils.env_utils import canonical_env_key, extract_var_refs, prepare_env_lookup, python_envsubst
 
 logger = logging.getLogger(__name__)
 
@@ -116,14 +115,15 @@ def _format_internal_template_env_log(
 ) -> str:
     """Formats a single masked debug summary of variables referenced by an internal python_envsubst template."""
     used_vars: List[str] = sorted(extract_var_refs(template_content))
-    effective_env: Mapping[str, str] = when_none(env, lambda: os.environ)
-    canon: Callable[[str], str] = choose(sys.platform == "win32", str.upper, lambda k: k)
-    mask_canon: FrozenSet[str] = frozenset(map(canon, mask_env_keys))
+    raw_env: Mapping[str, str] = when_none(env, lambda: os.environ)
+    lookup_env: Mapping[str, str] = prepare_env_lookup(raw_env)
+    mask_canon: FrozenSet[str] = frozenset(map(canonical_env_key, mask_env_keys))
 
     def _display_var(var_name: str) -> Tuple[str, str]:
-        if var_name not in effective_env:
+        lookup_key = canonical_env_key(var_name)
+        if lookup_key not in lookup_env:
             return (var_name, "<UNSET>")
-        return (var_name, choose(canon(var_name) in mask_canon, "****", str(effective_env[var_name])))
+        return (var_name, choose(lookup_key in mask_canon, "****", str(lookup_env[lookup_key])))
 
     used_map: Dict[str, str] = dict(map(_display_var, used_vars))
     return f"[Internal] Template vars ({len(used_vars)} used) for '{template_file_path.as_posix()}': {used_map}"

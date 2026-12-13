@@ -108,13 +108,14 @@ def expand_path(path_input: Union[str, Path]) -> Path:
 
     # 1. Expand %VAR% syntax ONLY on Windows
     if sys.platform == "win32" and "%" in raw:
+        from .env_utils import get_env_value
+
         def replace_win_env(match: re.Match) -> str:
             var_name = match.group(1)
+            resolved = get_env_value(os.environ, var_name, case_insensitive=True)
+            if resolved is not None:
+                return resolved
             var_upper = var_name.upper()
-            if var_name in os.environ:
-                return os.environ[var_name]
-            if var_upper in os.environ:
-                return os.environ[var_upper]
             if var_upper in COMMON_WINDOWS_PATH_ENVS:
                 return COMMON_WINDOWS_PATH_ENVS[var_upper]()
             return f"%{var_name}%"

@@ -17,9 +17,11 @@ Layer 3: Configuration Resolution & Interpolation Pipeline
   │   - resolve_env_configs(): Kahn's DAG topological sort across 6 tiers
   │   - interpolate_config_dict(): Full-environment string interpolation
   │
-Layer 2: In-Memory Dictionary Primitives
+Layer 2: Platform-Aware In-Memory Dictionary Primitives
+  │   - canonical_env_key(): Unix exact casing; Windows uniform `key.upper()` comparison key
+  │   - merge_env_dicts() / normalize_env_dict(): Case-preserving, case-insensitive deduplicated builders
+  │   - prepare_env_lookup() / get_env_value() / get_env_path_value(): Uniform platform-aware lookups
   │   - update_env_dict(): In-memory mapping updater (explicitly raises ValueError on os.environ)
-  │   - get_env_path_value(): Case-aware PATH extraction for explicit subprocess lookup
   │
 Layer 1: Pure Data Containers & Zero-Dependency Probes
       - SystemFacts: Low-level OS, CPU arch, distro, hostname, user, IP detection
@@ -118,7 +120,7 @@ The lifecycle spans 6 operational phases:
 
 ### Phase 2: Workspace Configuration Resolution
 1. **Secrets Provider Fetch**: [`fetch_workspace_secrets()`](../../src/drift/config/secrets_config.py) parses `[secrets]` (`decrypt_command` with `%i`/`%s`, `secrets_file`, `key_file`) or falls back to `config/secrets.env` via [`read_plain_secrets_file()`](../../src/drift/utils/env_utils.py).
-2. **Dynamic Workspace Hook**: [`apply_workspace_hook()`](../../src/drift/hooks/workspace_config_hook.py) compiles `real_env = {**resolved_secrets, **ws_secrets, **os.environ, **system_facts, **ws_overrides}` and passes it to [`WorkspaceHookContext`](../../src/drift/hooks/workspace_config_hook.py).
+2. **Dynamic Workspace Hook**: [`apply_workspace_hook()`](../../src/drift/hooks/workspace_config_hook.py) compiles `real_env = merge_env_dicts(resolved_secrets, raw_secrets, os.environ, system_facts, raw_overrides)` and passes it to [`WorkspaceHookContext`](../../src/drift/hooks/workspace_config_hook.py) (which also exposes `context.get_env(key, default=None)`).
 3. **Workspace Env Parsing**: [`workspace_loader.py`](../../src/drift/config/workspace_loader.py) parses `[env]` into an `EnvConfig`.
 4. **DAG Resolution**: Calls [`resolve_env_configs()`](../../src/drift/utils/env_utils.py) with lower layer secrets from `[secrets]` / `config/secrets.env`.
 5. **Workspace Interpolation**: Calls [`interpolate_config_dict()`](../../src/drift/utils/env_utils.py) using `resolved_env.impact.full_env()`.
@@ -139,25 +141,42 @@ The lifecycle spans 6 operational phases:
 2. **Zero-Mutation Template Expansion & Masked Debug Logs**: [`EngineOutputFileNode.digest()`](../../src/drift/render/render_dag.py) derives a local read-only `context.env_impact.full_env()` dict and `context.env_impact.secret_keys` and passes them explicitly into [`render_template_to_file(..., env=..., mask_env_keys=...)`](../../src/drift/render/render_core.py) when `engine_config.use_env` is `True` (or `env=None` when `False`), keeping process-global `os.environ` completely untouched. In `DEBUG` mode, built-in `internal` renders emit one masked `[Internal] Template vars (N used)` summary and external renders emit one masked `[External] Env diff` summary in [`run_command()`](../../src/drift/utils/process_utils.py).
 
 ### Phase 6: Stage, Install & Lifecycle Hooks
-1. **Explicit Subprocess Environment Passing (Zero `os.environ` Mutation)**: [`execute_hook_spec()`](../../src/drift/hooks/lifecycle_hooks.py) and [`execute_source_hook_spec()`](../../src/drift/hooks/lifecycle_hooks.py) assemble `(base_env, secret_keys)` purely in memory via `_build_base_hook_env()` (using `spec.ctx.env_resolve.impact.full_env(os.environ)` when `HookExecFlags.load_envs` is `True`, or `dict(os.environ)` when `False`), resolving `SYSTEM_BINARY` commands against `get_env_path_value(env)` without ever modifying process-global `os.environ`.
-2. **Lifecycle Hook Injections**: `_build_hook_runtime_envs()` overlays runtime metadata (`drift_hook="1"`, `drift_non_interactive="1"`, `drift_hook_name`, `drift_hook_tier`) plus non-interactive tool flags filtered against `spec.ctx.override_env_keys` into `exec_env = {**base_env, **env_injections}`.
-3. **Consolidated Masked Debug Logging**: [`run_command()`](../../src/drift/utils/process_utils.py) invokes [`format_subprocess_env_diff()`](../../src/drift/utils/process_utils.py) when `DEBUG` logging is active, emitting a single sorted `[External] Env diff (...)` delta relative to host `os.environ` with every key in `mask_env_keys` (`secret_keys`) redacted to `****`.
+1. **Explicit Subprocess Environment Passing (Zero `os.environ` Mutation)**: [`execute_hook_spec()`](../../src/drift/hooks/lifecycle_hooks.py) and [`execute_source_hook_spec()`](../../src/drift/hooks/lifecycle_hooks.py) assemble `(base_env, secret_keys)` purely in memory via `_build_base_hook_env()` (using `spec.ctx.env_resolve.impact.full_env(os.environ)` when `HookExecFlags.load_envs` is `True`, or `normalize_env_dict(os.environ)` when `False`), resolving `SYSTEM_BINARY` commands against `get_env_path_value(env)` without ever modifying process-global `os.environ`.
+2. **Lifecycle Hook Injections**: `_build_hook_runtime_envs()` overlays runtime metadata (`drift_hook="1"`, `drift_non_interactive="1"`, `drift_hook_name`, `drift_hook_tier`) plus non-interactive tool flags filtered via `canonical_env_key` against `spec.ctx.override_env_keys` into `exec_env = merge_env_dicts(base_env, env_injections)`.
+3. **Consolidated Masked Debug Logging**: [`run_command()`](../../src/drift/utils/process_utils.py) invokes [`format_subprocess_env_diff()`](../../src/drift/utils/process_utils.py) when `DEBUG` logging is active, emitting a single sorted `[External] Env diff (...)` delta relative to host `os.environ` (comparing keys via `canonical_env_key`) with every key in `mask_env_keys` (`secret_keys`) redacted to `****`.
 4. **Process Isolation**: Because Drift never mutates `os.environ` across config loading, template rendering, or lifecycle hook execution, no environment rollback is needed and ambient parent process state stays 100% pure even on errors or concurrent invocations.
 
 ---
 
-## 6. Architectural Guarantees & Invariants
+## 6. Windows vs. Unix Platform Case Semantics
+
+Because Unix process environments are strictly case-sensitive while Windows environments (`CreateProcessW` and Python's Win32 `os.environ`) are case-insensitive (and reject duplicate case-colliding keys in child environment blocks), Drift centralizes all platform environment casing logic in [`src/drift/utils/env_utils.py`](../../src/drift/utils/env_utils.py) using **case-preserving, case-insensitive deduplication** with zero `drift_*` prefix special cases:
+
+* **Uniform Matching Key (`canonical_env_key`) + Case-Preserving Storage**:
+  * **Unix (`case_insensitive=False`)**: Exact key casing is used for both matching and storage (`APP_THEME` and `app_theme` are distinct keys).
+  * **Windows (`case_insensitive=True`)**: All comparisons, deduplication, lookup tables, and secret masking fold keys uniformly via `key.upper()` (no prefix exceptions). Merged dictionaries **preserve the highest-precedence layer's original key casing** and drop stale case-colliding keys — so Tier 2 built-in facts (`drift_os`, `drift_package_name`, `drift_hook`) naturally overwrite any ambient `DRIFT_OS` and stay lowercase for POSIX subshells (Git Bash / MSYS2) without special-case lowercasing, while user-defined keys keep their declared casing unless overridden by a higher-precedence layer.
+* **Unified Layering, Lookups & Merkle Stability**:
+  * All multi-tier merges (`EnvImpact.full_env`, `EnvImpact.restricted_env`, `build_env_impact`, `resolve_env_configs`, `apply_workspace_hook`, `execute_hook_spec`) route through `merge_env_dicts()` / `normalize_env_dict()` / `update_env_dict()`, ensuring higher-tier keys overwrite case-variant lower-tier keys cleanly on Windows (e.g., ambient `APP_THEME` beats lowercase `[env.default] app_theme`, and `[env.override] pager` suppresses Tier 2.5 `PAGER=cat`).
+  * `EnvImpact.restricted_env()` projects values via `prepare_env_lookup()` while keying the output dictionary by the package/workspace's **declared key names**, keeping Render DAG Merkle hashes invariant to host casing variations on Windows.
+  * All variable lookups (`python_envsubst`, `topological_sort_env`, `ExpansionContext.resolve_env_node_for_engine`, `_format_internal_template_env_log`, `PackageRequirements.check_requirements`, `WorkspaceHookContext.get_env`, `PackageHookContext.get_env`, `get_env_path_value`, and Windows `%VAR%` expansion in `expand_path`) route through `prepare_env_lookup()` + `canonical_env_key()` (or `get_env_value()`).
+* **Windows Subprocess `PATH` & Shell Resolution**:
+  * [`run_command()`](../../src/drift/utils/process_utils.py) passes `normalize_env_dict(env, case_insensitive=True)` when an explicit `env` dict is provided on Windows (preventing duplicate case-colliding keys in `CreateProcessW` while preserving key casing) and resolves bare shell names (`bash`, `zsh`, `fish`, `nu`, `pwsh`, `powershell`) against `get_env_path_value(env, case_insensitive=True)` before spawning, working around `CreateProcessW` searching the parent process's `PATH` instead of the child `env` dict.
+* **Cross-Platform Authoring Recommendation**: Built-in Drift facts are lowercase (`drift_*`) across all OSes. For user variables passed from an external Windows shell (`os.environ`), prefer `UPPER_SNAKE_CASE` so external POSIX subshells see consistent names on both Unix and Windows, and prefer `context.get_env("...")` inside Python hooks for platform-aware lookup.
+
+---
+
+## 7. Architectural Guarantees & Invariants
 
 * **Process State Purity**: Neither host fact probing, config loading, template rendering, nor lifecycle hook execution mutates process-global `os.environ` — every subprocess receives an explicit `env=` dict, and `update_env_dict()` explicitly raises `ValueError` if given `os.environ` as its target.
 * **Sticky Secret-Key Masking Scope**: Every key declared in `effective.secrets` (`secrets_file`, workspace `[env.secrets]`, or package `[env.secrets]`) remains in `EnvImpact.secret_keys` and is redacted to `****` in `[Internal] Template vars` and `[External] Env diff` debug logs even when its runtime value is overridden by `[env.override]` (Tier 1), Tier 2.5 hook defaults, or ambient `os.environ` (Tier 3) — including across compiled `render/` $\to$ `install/` reloads. Non-secret keys that merely interpolate a secret value (e.g., `[env.override] AUTH = "Bearer ${SECRET}"`) are not automatically added to `secret_keys`.
 * **Zero Ambient Leakage in Tests**: Test runs execute with pristine dots-only stdout (`python3 -m unittest discover -s tests`).
 * **Authoritative Package Precedence**: Within Tier 2, package facts (`drift_package_*`) take precedence over system facts (`drift_*`).
 * **Cache Immunity**: Terminal session variables and unrelated declared variables cannot invalidate the render cache unnecessarily because `PackageConfigNode` omits bulk env coupling, built-in `internal` templates project strictly to `extract_var_refs()`, external engines with `use_env = false` omit env hashing, and external engines with `use_env = true` bind strictly to `restricted_env()`.
-* **No Legacy Compatibility Burden**: Outdated functions, compatibility shims, and `os.environ` mutation wrappers (`inject_system_facts`, `INITIAL_ENV`, `DRIFT_SYSTEM_FACT_KEYS`, `effective_dict`, `extra_facts`, `build_effective_env_dict`, `PackageContext.package_envs`, `PackageConfig.package_envs`, `EnvImpact.scope`, `env_scope`, `load_env_settings`, `unload_env_settings`, `restore_env_dict`) have been deleted.
+* **No Legacy Compatibility Burden**: Outdated functions, compatibility shims, and `os.environ` mutation wrappers (`inject_system_facts`, `INITIAL_ENV`, `DRIFT_SYSTEM_FACT_KEYS`, `effective_dict`, `extra_facts`, `build_effective_env_dict`, `PackageContext.package_envs`, `PackageConfig.package_envs`, `EnvImpact.scope`, `env_scope`, `load_env_settings`, `unload_env_settings`, `restore_env_dict`, `normalize_windows_drift_env`) have been deleted.
 
 ---
 
-## 7. Reference File Map
+## 8. Reference File Map
 
 * Host Facts Detection & In-Memory Store: [`src/drift/utils/host_facts.py`](../../src/drift/utils/host_facts.py)
 * Environment Parsing, Resolution & Kahn's DAG: [`src/drift/utils/env_utils.py`](../../src/drift/utils/env_utils.py)

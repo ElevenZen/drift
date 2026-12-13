@@ -222,6 +222,7 @@ The `context` object passed into `configure_workspace(context)` is an instance o
 * `context.drift_root`: Absolute `Path` to the active Drift workspace root directory.
 * `context.discovered_packages`: List of all package directory names found under `src/` (`List[str]`).
 * `context.env`: Full in-memory environment snapshot including workspace secrets and host facts (`Dict[str, str]`). The hook executes without mutating ambient `os.environ`.
+* `context.get_env(key, default=None)`: Platform-aware lookup into `context.env` (exact on Unix; case-insensitive on Windows).
 * `context.facts`: Detected system facts (`drift_os`, `drift_arch`, `drift_distro`, `drift_hostname`, `drift_user`, `drift_ip_addresses`).
 * Helper properties: `context.os`, `context.arch`, `context.distro`, `context.hostname`, `context.user`.
 

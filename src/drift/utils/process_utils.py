@@ -23,7 +23,7 @@ Pipeline Architecture:
           3. Windows process normalization (win32 only):
                - _resolve_windows_shell_executable(cmd, env)
                    -> _find_windows_shell_executable(shell_stem, path_env) via get_env_path_value
-               - normalize_windows_drift_env(base_env) -> lowercase `drift_*` keys
+               - normalize_env_dict(env, case_insensitive=True) -> case-preserving key dedup when env is passed
           4. Consolidated env-diff debug logging (when env is provided and DEBUG enabled):
                - format_subprocess_env_diff(effective_env, base_env, mask_keys)
           5. Execution mode:
@@ -47,13 +47,11 @@ Layers (ordered bottom-up by dependency):
         - Privilege Checks:
             * has_admin_privileges() -> bool (IsUserAnAdmin on Windows, euid == 0 on POSIX)
             * assert_can_escalate(packages=(), operation=None) -> None (pre-flight Admin/sudo authentication probe)
-        - Windows Shell & Environment Normalization:
+        - Windows Shell Lookup & Env-Diff Formatting:
             * _WINDOWS_SHELL_STEMS: Bare shell stems resolved via effective PATH
               (bash, zsh, fish, nu, pwsh, powershell)
             * _find_windows_shell_executable(shell_stem, path_env) -> Optional[str]
             * _resolve_windows_shell_executable(cmd, env) -> List[str]
-            * normalize_windows_drift_env(base_env) -> Dict[str, str]:
-              Lowercases all `drift_*` keys into a case-preserving dict for child processes
             * format_subprocess_env_diff(effective_env, base_env, mask_keys) -> Optional[str]:
               Computes a single masked summary of env additions/updates/removals relative to base_env
 
@@ -72,9 +70,9 @@ import logging
 import subprocess
 import shutil
 from itertools import starmap
-from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .env_utils import get_env_path_value
+from .env_utils import canonical_env_key, get_env_path_value, normalize_env_dict
 from .func_utils import branch, choose, star_filter, when_none, when_not_none
 
 logger = logging.getLogger(__name__)
@@ -250,29 +248,6 @@ def _resolve_windows_shell_executable(
     )
 
 
-def normalize_windows_drift_env(
-    base_env: Optional[Mapping[str, str]] = None,
-) -> Dict[str, str]:
-    """Normalizes all 'drift_*' environment variable keys to lowercase for Windows child processes.
-
-    On Windows, Python's os.environ is backed by a case-insensitive mapping that automatically
-    uppercases all environment variable keys upon insertion (e.g., os.environ['drift_os'] is
-    stored internally as 'DRIFT_OS'). When spawning POSIX-emulated child processes on Windows
-    (such as Git Bash / MSYS2 hook scripts or template engines like envsubst), they inherit
-    the raw environment block and treat variable names case-sensitively, seeing '$DRIFT_OS'
-    instead of Drift's canonical lowercase '$drift_os'.
-
-    Converting the environment into a plain case-preserving Python dict with all 'drift_*'
-    keys explicitly lowercased ensures CreateProcessW passes exact lowercase 'drift_*' names
-    to the child process.
-    """
-    source_env = branch(base_env is not None, lambda: base_env, lambda: os.environ)  # type: ignore[return-value]
-    return dict(map(
-            lambda kv: (choose(kv[0].lower().startswith("drift_"), kv[0].lower(), kv[0]), kv[1]),
-            source_env.items(),  # type: ignore[union-attr]
-        ))
-
-
 def format_subprocess_env_diff(
     effective_env: Mapping[str, str],
     base_env: Optional[Mapping[str, str]] = None,
@@ -281,22 +256,21 @@ def format_subprocess_env_diff(
     """Formats a single masked summary of environment additions, updates, and removals relative to base_env.
 
     Returns None when effective_env introduces no changes relative to base_env (comparing keys
-    case-insensitively on Windows so pure casing normalization is ignored). Values for keys in
+    via `canonical_env_key` so pure casing normalization on Windows is ignored). Values for keys in
     `mask_keys` are replaced with `'****'`.
     """
     base: Mapping[str, str] = when_none(base_env, lambda: os.environ)
-    canon: Callable[[str], str] = choose(sys.platform == "win32", str.upper, lambda k: k)
 
     base_by_canon: Dict[str, Tuple[str, str]] = dict(
-        starmap(lambda k, v: (canon(k), (k, str(v))), base.items())
+        starmap(lambda k, v: (canonical_env_key(k), (k, str(v))), base.items())
     )
     eff_by_canon: Dict[str, Tuple[str, str]] = dict(
-        starmap(lambda k, v: (canon(k), (k, str(v))), effective_env.items())
+        starmap(lambda k, v: (canonical_env_key(k), (k, str(v))), effective_env.items())
     )
-    mask_canon: FrozenSet[str] = frozenset(map(canon, mask_keys))
+    mask_canon: FrozenSet[str] = frozenset(map(canonical_env_key, mask_keys))
 
     def _display(key: str, val: str) -> str:
-        return choose(canon(key) in mask_canon, "****", val)
+        return choose(canonical_env_key(key) in mask_canon, "****", val)
 
     added: Dict[str, str] = dict(sorted(starmap(
                 lambda _ck, kv: (kv[0], _display(kv[0], kv[1])),
@@ -377,9 +351,11 @@ def run_command(
     kwargs["shell"] = False
 
     if sys.platform == "win32":
-        # Resolve bare shell stems against effective PATH and lowercase drift_* keys for Windows child processes.
+        # Resolve bare shell stems against effective PATH and deduplicate case-colliding keys
+        # in explicit child env dicts (preserving winning key casing for CreateProcessW).
         cmd = _resolve_windows_shell_executable(cmd, env=kwargs.get("env"))
-        kwargs["env"] = normalize_windows_drift_env(kwargs.get("env"))
+        if kwargs.get("env") is not None:
+            kwargs["env"] = normalize_env_dict(kwargs["env"], case_insensitive=True)
 
     cmd_str = shlex.join(cmd)
     logger.debug(f"[External]  {cmd_str}")

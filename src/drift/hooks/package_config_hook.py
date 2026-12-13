@@ -31,6 +31,7 @@ from ..core.constants import (
     PACKAGE_HOOK_FUNCTION_NAME,
 )
 from ..core.exceptions import ConfigError
+from ..utils.env_utils import get_env_value
 from ..utils.func_utils import choose, star_filter
 from ..utils.path_utils import resolve_hybrid_path
 from ..utils.python_hook_utils import execute_python_hook
@@ -160,6 +161,10 @@ class PackageHookContext:
     def user(self) -> str:
         """Current login user name."""
         return self.facts.get("drift_user", "")
+
+    def get_env(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Retrieves an environment variable from `context.env` with platform-aware key matching."""
+        return get_env_value(self.env, key, default)
 
 
 def execute_package_hook(hook_path: Path, context: PackageHookContext) -> Dict[str, Any]:

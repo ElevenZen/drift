@@ -338,6 +338,7 @@ The `context` object passed into `configure_package(context)` is an instance of 
 * `context.package_dir`: Absolute path to the package's source directory (`Path`).
 * `context.workspace_config`: The parent `WorkspaceConfig` object (`Optional[WorkspaceConfig]`).
 * `context.env`: Full in-memory environment snapshot including workspace secrets, host facts, and package facts (`Dict[str, str]`). The hook executes without mutating ambient `os.environ`.
+* `context.get_env(key, default=None)`: Platform-aware lookup into `context.env` (exact on Unix; case-insensitive on Windows).
 * `context.facts`: Detected system facts (`drift_os`, `drift_arch`, `drift_distro`, `drift_hostname`, `drift_user`, `drift_ip_addresses`).
 * `context.package_facts`: Detected package facts (`drift_package_name`, `drift_package_source_dir`, `drift_package_src_dir`, `drift_package_render_dir`, `drift_package_install_dir`, `drift_package_target_dir`, `drift_package_install_method`).
 * Helper properties: `context.os`, `context.arch`, `context.distro`, `context.hostname`, `context.user`.

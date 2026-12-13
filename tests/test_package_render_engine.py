@@ -448,8 +448,8 @@ class TestPackageRenderEngine(unittest.TestCase):
         # Templated hook script
         hook_script = scripts_dir / "setup.custom.sh"
         hook_script.write_text("""
-echo "EXECUTED" >> "$drift_hook_out"
-grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
+echo "EXECUTED" >> "$DRIFT_HOOK_OUT"
+grep "HOOK_CHAINED_SUCCESS" "$0" >> "$DRIFT_HOOK_OUT"
 """, encoding="utf-8")
         hook_script.chmod(0o755)
 
@@ -471,7 +471,7 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
         pkg_config = PackageConfig.from_source_dir(pkg_dir, workspace_config)
 
         output_log = self.drift_root / "hook_output.log"
-        with patch.dict(os.environ, {"drift_hook_out": output_log.as_posix()}):
+        with patch.dict(os.environ, {"DRIFT_HOOK_OUT": output_log.as_posix()}):
             res = pkg_config.hooks.trigger_prepare_source(
                 render_cache=workspace_config.render_cache,
                 flags=HookExecFlags(load_envs=True),
@@ -1080,6 +1080,86 @@ grep "HOOK_CHAINED_SUCCESS" "$0" >> "$drift_hook_out"
                     "override_wins_555",
                 ):
                     self.assertNotIn(forbidden, log_text)
+        finally:
+            set_test_mode(True, enable_logging=False)
+
+    def test_windows_internal_render_cache_projection_and_masked_debug_log_case_insensitivity(self) -> None:
+        """Verifies internal render substitution, masked debug logs, and Render DAG projection share unified Windows case-insensitivity."""
+        import sys
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.core.constants import set_test_mode
+        from drift.render.render_core import render_template_internal
+        from drift.render.render_dag import JsonNode
+        from drift.render.render_expansion import ExpansionContext
+        from drift.utils.env_utils import EnvConfig, build_env_impact
+
+        tmpl = self.src_dir / "win_case.envst.conf"
+        tmpl.parent.mkdir(parents=True, exist_ok=True)
+        tmpl.write_text("t=${app_theme}|s=${my_sec}|o=${DRIFT_OS}\n", encoding="utf-8")
+
+        engine = RenderEngineConfig(name="envsubst", suffix="envst", render_command=("internal",))
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch.object(sys, "platform", "win32"), \
+                 patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                canonical_env = {
+                    "APP_THEME": "light",
+                    "MY_SEC": "secret_val",
+                    "drift_os": "windows",
+                }
+                with self.assertLogs("drift.render.render_core", level="DEBUG") as cm_logs:
+                    rendered = render_template_internal(
+                        tmpl,
+                        env=canonical_env,
+                        mask_env_keys={"my_sec"},
+                    )
+                self.assertEqual(rendered, "t=light|s=secret_val|o=windows\n")
+                log_line = "\n".join(cm_logs.output)
+                self.assertIn("[Internal] Template vars (3 used) for", log_line)
+                self.assertIn("'app_theme': 'light'", log_line)
+                self.assertIn("'my_sec': '****'", log_line)
+                self.assertIn("'DRIFT_OS': 'windows'", log_line)
+                self.assertNotIn("secret_val", log_line)
+
+                # Render DAG projection uses the same canonical lookup so host APP_THEME changes invalidate cache
+                from drift.render.render_cache import RenderCache
+                impact_v1 = build_env_impact(
+                    EnvConfig(default={"app_theme": "dark"}, secrets={"my_sec": "secret_val"}),
+                    all_facts={"drift_os": "windows"},
+                )
+                with patch.dict("os.environ", {"APP_THEME": "light"}, clear=False):
+                    ctx1 = ExpansionContext(
+                        package_name="win_pkg",
+                        enable_render=True,
+                        env_node=JsonNode(impact_v1.restricted_env()),
+                        render_engines=RenderEngineRegistry([engine]),
+                        env_impact=impact_v1,
+                        drift_root=self.drift_root,
+                        package_render_dir=self.drift_root / "render" / "win_pkg",
+                        package_src_dir=self.src_dir,
+                        cache=RenderCache(),
+                    )
+                    node1 = ctx1.resolve_env_node_for_engine(engine, tmpl)
+                with patch.dict("os.environ", {"APP_THEME": "solarized"}, clear=False):
+                    ctx2 = ExpansionContext(
+                        package_name="win_pkg",
+                        enable_render=True,
+                        env_node=JsonNode(impact_v1.restricted_env()),
+                        render_engines=RenderEngineRegistry([engine]),
+                        env_impact=impact_v1,
+                        drift_root=self.drift_root,
+                        package_render_dir=self.drift_root / "render" / "win_pkg",
+                        package_src_dir=self.src_dir,
+                        cache=RenderCache(),
+                    )
+                    node2 = ctx2.resolve_env_node_for_engine(engine, tmpl)
+                assert node1 is not None and node2 is not None
+                self.assertEqual(node1.data["app_theme"], "light")
+                self.assertEqual(node1.data["DRIFT_OS"], "windows")
+                self.assertEqual(node2.data["app_theme"], "solarized")
+                self.assertNotEqual(node1.merkle_hash, node2.merkle_hash)
         finally:
             set_test_mode(True, enable_logging=False)
 

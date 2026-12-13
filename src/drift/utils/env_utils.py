@@ -22,13 +22,20 @@ Pipeline Architecture:
                 -> recursive python_envsubst() over dicts, lists, tuples, and strings
 
 Layers (ordered bottom-up by dependency):
-    Layer 1: Mapping Manipulation, Parsing, Reference DAG & Substitution Primitives
+    Layer 1: Platform-Aware Env Primitives, Parsing, Reference DAG & Substitution
         - Constants:
             * ENV_SUBTABLE_NAMES, ENV_VAR_PATTERN
-        - In-Memory Mapping Manipulation (explicitly forbids mutating os.environ):
-            * update_env_dict(target, source, overwrite, env_keep) -> target
-            * merge_kvpairs(mappings) -> Dict[str, str]
+        - Platform-Aware Env Primitives (Unix: exact casing; Windows: case-insensitive matching
+          via `key.upper()` while preserving winning key casing on merge; explicitly forbids
+          mutating process-global `os.environ`):
+            * canonical_env_key(key, *, case_insensitive=None) -> str
+            * merge_env_dicts(*mappings, case_insensitive=None) -> Dict[str, str]
+            * normalize_env_dict(env_map, *, case_insensitive=None) -> Dict[str, str]
+            * prepare_env_lookup(env_map, *, case_insensitive=None) -> Mapping[str, Any]
+            * get_env_value(env_map, key, default=None, *, case_insensitive=None) -> Optional[str]
             * get_env_path_value(env_map, *, case_insensitive=None) -> str
+            * update_env_dict(target, source, overwrite, env_keep, *, case_insensitive=None) -> target
+            * merge_kvpairs(mappings) -> Dict[str, str]
         - Parsing & Plaintext Secret Readers:
             * _extract_env_subtable(table_name, table_data, context_desc) -> (Dict[str, str], Tuple[str, ...])
             * parse_env_text(content, strict, source_desc) -> Dict[str, str]
@@ -37,14 +44,14 @@ Layers (ordered bottom-up by dependency):
         - Reference Extraction, Kahn's DAG Sort & Substitution:
             * extract_var_refs(value) -> FrozenSet[str]
             * topological_sort(graph, error_cls, cycle_msg_prefix) -> List[T]
-            * topological_sort_env(raw_env, error_cls) -> List[str]
-            * python_envsubst(template_content, error_cls, env) -> str
-            * resolve_env_references(raw_env, base_env, error_cls) -> Dict[str, str]
+            * topological_sort_env(raw_env, error_cls, *, case_insensitive=None) -> List[str]
+            * python_envsubst(template_content, error_cls, env, *, case_insensitive=None) -> str
+            * resolve_env_references(raw_env, base_env, error_cls, *, case_insensitive=None) -> Dict[str, str]
 
     Layer 2: Environment Data Models & Builders
         - EnvConfig(override, secrets, default, fallback) -- to_env_dict()
         - EnvImpact(overrides, defaults, secret_keys) -- declared_keys, full_env(), restricted_env()
-        - build_env_impact(effective, all_facts) -> EnvImpact
+        - build_env_impact(effective, all_facts, *, case_insensitive=None) -> EnvImpact
         - EnvResolve(current, effective, all_facts) -- create(), cached impact,
           build_impact(), secret_keys
         - parse_env_dict(env_data, context_desc) -> EnvConfig
@@ -65,7 +72,9 @@ from itertools import chain, starmap
 from pathlib import Path
 from types import MappingProxyType
 from typing import (
+    Callable,
     Dict,
+    Iterator,
     List,
     Mapping,
     MutableMapping,
@@ -78,14 +87,126 @@ from typing import (
     Any,
     Type,
     TypeVar,
+    overload,
 )
 
 from ..core.exceptions import ConfigError, DriftError
 from ..core.mixins import AlwaysTruthy
-from .func_utils import branch, choose, star_filter
+from .func_utils import branch, choose, star_filter, when_none
 from .host_facts import get_cached_system_facts
 
 logger = logging.getLogger(__name__)
+
+
+def _should_ignore_env_case(case_insensitive: Optional[bool] = None) -> bool:
+    """Returns True when env key operations should ignore case (default: Windows)."""
+    return choose(case_insensitive is None, sys.platform == "win32", bool(case_insensitive))
+
+
+def canonical_env_key(
+    key: str,
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> str:
+    """Returns the platform-canonical lookup/comparison key for an environment variable.
+
+    - On Unix (`case_insensitive=False`): preserves exact key casing (`key`).
+    - On Windows (`case_insensitive=True`): folds uniformly to `key.upper()` for all keys
+      (used for case-insensitive matching, deduplication, and masking without renaming stored keys).
+    """
+    return choose(_should_ignore_env_case(case_insensitive), key.upper(), key)
+
+
+def merge_env_dicts(
+    *mappings: Optional[Mapping[str, Any]],
+    case_insensitive: Optional[bool] = None,
+) -> Dict[str, str]:
+    """Merges environment mappings from lowest to highest precedence with platform-aware deduplication.
+
+    - On Unix (`case_insensitive=False`): exact key matching.
+    - On Windows (`case_insensitive=True`): case-insensitive deduplication preserving the winning
+      (highest-precedence) key's original casing so no case-colliding duplicates are ever produced.
+    """
+    from .path_utils import as_posix
+
+    ignore_case = _should_ignore_env_case(case_insensitive)
+    all_items: Iterator[Tuple[Any, Any]] = chain.from_iterable(
+        map(lambda m: m.items(), filter(None, mappings))
+    )
+    if not ignore_case:
+        return dict(starmap(lambda k, v: (str(k), as_posix(v)), all_items))
+    by_canon: Dict[str, Tuple[str, str]] = dict(
+        starmap(lambda k, v: (str(k).upper(), (str(k), as_posix(v))), all_items)
+    )
+    return dict(by_canon.values())
+
+
+def normalize_env_dict(
+    env_map: Mapping[str, Any],
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> Dict[str, str]:
+    """Returns a plain `Dict[str, str]` deduplicated for the active platform while preserving key casing."""
+    return merge_env_dicts(env_map, case_insensitive=case_insensitive)
+
+
+def prepare_env_lookup(
+    env_map: Mapping[str, Any],
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> Mapping[str, Any]:
+    """Returns a read-only mapping keyed by `canonical_env_key` (zero-copy on Unix; upper-keyed dict on Windows)."""
+    if not _should_ignore_env_case(case_insensitive):
+        return env_map
+    return dict(starmap(lambda k, v: (str(k).upper(), v), env_map.items()))
+
+
+@overload
+def get_env_value(
+    env_map: Mapping[str, str],
+    key: str,
+    default: str,
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> str: ...
+
+
+@overload
+def get_env_value(
+    env_map: Mapping[str, str],
+    key: str,
+    default: None = None,
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> Optional[str]: ...
+
+
+def get_env_value(
+    env_map: Mapping[str, str],
+    key: str,
+    default: Optional[str] = None,
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> Optional[str]:
+    """Retrieves an environment variable value from `env_map` using platform-aware key matching.
+
+    - On Unix (`case_insensitive=False`): exact key lookup (`env_map.get(key, default)`).
+    - On Windows (`case_insensitive=True`): canonicalizes both `env_map` keys and `key` via
+      `canonical_env_key` so casing differences (`Path`/`PATH`, `app_theme`/`APP_THEME`,
+      `DRIFT_OS`/`drift_os`) resolve uniformly without exact-then-fallback branching.
+    """
+    ignore_case = _should_ignore_env_case(case_insensitive)
+    lookup_env = prepare_env_lookup(env_map, case_insensitive=ignore_case)
+    return lookup_env.get(canonical_env_key(key, case_insensitive=ignore_case), default)
+
+
+def get_env_path_value(
+    env_map: Mapping[str, str],
+    *,
+    case_insensitive: Optional[bool] = None,
+) -> str:
+    """Returns the `PATH` value from `env_map` (case-insensitively on Windows or when `case_insensitive=True`), defaulting to `""`."""
+    return get_env_value(env_map, "PATH", "", case_insensitive=case_insensitive)
 
 
 @dataclass(frozen=True)
@@ -119,38 +240,73 @@ class EnvImpact(AlwaysTruthy):
         """Returns the closed set of variable names declared across defaults and overrides."""
         return set(self.defaults.keys()) | set(self.overrides.keys())
 
-    def full_env(self, base_env: Mapping[str, str] = os.environ) -> Dict[str, str]:
+    def full_env(
+        self,
+        base_env: Mapping[str, str] = os.environ,
+        *,
+        case_insensitive: Optional[bool] = None,
+    ) -> Dict[str, str]:
         """Computes the full environment dictionary overlaying defaults and forced overrides.
 
         Precedence: Tier 1/2 overrides > Tier 3 base_env > Tier 4/5/6 defaults.
+        On Windows (`case_insensitive=True`), case-colliding keys deduplicate cleanly while
+        preserving the highest-precedence layer's key casing.
         """
-        return {**self.defaults, **base_env, **self.overrides}
+        return merge_env_dicts(
+            self.defaults,
+            base_env,
+            self.overrides,
+            case_insensitive=case_insensitive,
+        )
 
-    def restricted_env(self, base_env: Mapping[str, str] = os.environ) -> Dict[str, str]:
+    def restricted_env(
+        self,
+        base_env: Mapping[str, str] = os.environ,
+        *,
+        case_insensitive: Optional[bool] = None,
+    ) -> Dict[str, str]:
         """Derives the projected runtime dictionary strictly bounded to declared keys.
 
         Guarantees zero ambient session noise leakage (no SHLVL, SSH_AUTH_SOCK, etc.),
-        while faithfully projecting ambient CLI values that override defaults.
+        while faithfully projecting ambient CLI values that override defaults and keeping
+        declared key names stable across host casing variations on Windows.
         """
-        full = self.full_env(base_env)
-        return {k: full[k] for k in self.declared_keys}
+        ignore_case = _should_ignore_env_case(case_insensitive)
+        canon: Callable[[str], str] = lambda k: canonical_env_key(k, case_insensitive=ignore_case)
+        full = self.full_env(base_env, case_insensitive=ignore_case)
+        lookup = prepare_env_lookup(full, case_insensitive=ignore_case)
+        ordered_declared: Dict[str, str] = merge_env_dicts(
+            self.defaults,
+            self.overrides,
+            case_insensitive=ignore_case,
+        )
+        return dict(map(lambda k: (k, lookup[canon(k)]), ordered_declared.keys()))
 
 
 def build_env_impact(
     effective: EnvConfig,
     all_facts: Optional[Mapping[str, str]] = None,
+    *,
+    case_insensitive: Optional[bool] = None,
 ) -> EnvImpact:
     """Constructs an EnvImpact from effective tables and authoritative facts following 6-Tier Precedence."""
-    defaults: Dict[str, str] = {
-        **effective.fallback,
-        **effective.default,
-        **effective.secrets,
-    }
-    overrides: Dict[str, str] = {
-        **(all_facts or {}),
-        **effective.override,
-    }
-    disjoint_defaults = {k: v for k, v in defaults.items() if k not in overrides}
+    ignore_case = _should_ignore_env_case(case_insensitive)
+    canon: Callable[[str], str] = lambda k: canonical_env_key(k, case_insensitive=ignore_case)
+    defaults: Dict[str, str] = merge_env_dicts(
+        effective.fallback,
+        effective.default,
+        effective.secrets,
+        case_insensitive=ignore_case,
+    )
+    overrides: Dict[str, str] = merge_env_dicts(
+        all_facts,
+        effective.override,
+        case_insensitive=ignore_case,
+    )
+    override_canon: FrozenSet[str] = frozenset(map(canon, overrides.keys()))
+    disjoint_defaults: Dict[str, str] = dict(
+        star_filter(lambda k, _v: canon(k) not in override_canon, defaults.items())
+    )
     return EnvImpact(
         overrides=overrides,
         defaults=disjoint_defaults,
@@ -198,21 +354,6 @@ class EnvResolve(AlwaysTruthy):
     def secret_keys(self) -> Set[str]:
         """Returns the set of all effective secret variable names."""
         return set(self.impact.secret_keys)
-
-
-def get_env_path_value(
-    env_map: Mapping[str, str],
-    *,
-    case_insensitive: Optional[bool] = None,
-) -> str:
-    """Returns the `PATH` value from `env_map` (case-insensitively on Windows or when `case_insensitive=True`), defaulting to `""`."""
-    ignore_case = choose(case_insensitive is None, sys.platform == "win32", bool(case_insensitive))
-    if ignore_case:
-        return next(
-            map(lambda kv: kv[1], star_filter(lambda k, _v: k.upper() == "PATH", env_map.items())),
-            "",
-        )
-    return env_map.get("PATH", "")
 
 
 ENV_SUBTABLE_NAMES: Tuple[str, ...] = ("override", "secrets", "default", "fallback")
@@ -324,38 +465,38 @@ def resolve_env_configs(
     """
     lower = lower_layer or EnvConfig()
     system_facts = get_cached_system_facts()
-    all_facts = {**system_facts, **(package_facts or {})}
+    all_facts: Dict[str, str] = merge_env_dicts(system_facts, package_facts)
     protected_facts = frozenset(all_facts.keys())
 
     # Seed resolution base from host os.environ, with Tier 2 facts taking precedence over Tier 3 ambient context
-    base_env: Dict[str, str] = {**os.environ, **all_facts}
+    base_env: Dict[str, str] = merge_env_dicts(os.environ, all_facts)
 
     # 1. Tier 4 (Secrets): Target secrets > Lower secrets
     secrets_base = dict(base_env)
     update_env_dict(secrets_base, lower.secrets, overwrite=True, env_keep=protected_facts)
     resolved_secrets = resolve_env_references(current_layer.secrets, base_env=secrets_base, error_cls=ConfigError) if current_layer.secrets else {}
-    effective_secrets = {**lower.secrets, **resolved_secrets}
+    effective_secrets = merge_env_dicts(lower.secrets, resolved_secrets)
 
     # 2. Tier 6 (Fallback): Target fallback > Lower fallback (can reference secrets)
     fallback_base = dict(secrets_base)
     update_env_dict(fallback_base, effective_secrets, overwrite=True, env_keep=protected_facts)
     update_env_dict(fallback_base, lower.fallback, overwrite=False)
     resolved_fallback = resolve_env_references(current_layer.fallback, base_env=fallback_base, error_cls=ConfigError) if current_layer.fallback else {}
-    effective_fallback = {**lower.fallback, **resolved_fallback}
+    effective_fallback = merge_env_dicts(lower.fallback, resolved_fallback)
 
     # 3. Tier 5 (Default): Target default > Lower default (can reference secrets + fallback)
     default_base = dict(fallback_base)
     update_env_dict(default_base, effective_fallback, overwrite=True, env_keep=protected_facts)
     update_env_dict(default_base, lower.default, overwrite=True, env_keep=protected_facts)
     resolved_default = resolve_env_references(current_layer.default, base_env=default_base, error_cls=ConfigError) if current_layer.default else {}
-    effective_default = {**lower.default, **resolved_default}
+    effective_default = merge_env_dicts(lower.default, resolved_default)
 
     # 4. Tier 1 (Override): Target override > Lower override (can reference all)
     override_base = dict(default_base)
     update_env_dict(override_base, effective_default, overwrite=True, env_keep=protected_facts)
     update_env_dict(override_base, lower.override, overwrite=True)
     resolved_override = resolve_env_references(current_layer.override, base_env=override_base, error_cls=ConfigError) if current_layer.override else {}
-    effective_override = {**lower.override, **resolved_override}
+    effective_override = merge_env_dicts(lower.override, resolved_override)
 
     current = EnvConfig(
         override=resolved_override,
@@ -440,10 +581,15 @@ def update_env_dict(
     source: Optional[Union[Mapping[str, Any], Iterable[Tuple[str, Any]]]],
     overwrite: bool = True,
     env_keep: Optional[Iterable[str]] = None,
+    *,
+    case_insensitive: Optional[bool] = None,
 ) -> MutableMapping[str, str]:
     """Updates an in-memory environment mapping with stringified key-value pairs from `source`.
 
     Explicitly forbids mutating process-global `os.environ` (raises ValueError).
+    On Windows (`case_insensitive=True`), keys and `env_keep` are matched case-insensitively via
+    `canonical_env_key`, winning key casing from `source` is preserved, and stale case-colliding
+    keys in `target` are removed when overwritten so duplicate entries are never produced.
 
     Args:
         target: The mutable in-memory mapping (must not be `os.environ`) to update in-place.
@@ -452,6 +598,7 @@ def update_env_dict(
                    If False, only sets keys that are currently unset in `target`.
         env_keep: Optional set/iterable of variable names protected from being overwritten
                   when already present in `target`.
+        case_insensitive: Optional override for platform case-folding (defaults to `sys.platform == "win32"`).
 
     Returns:
         The updated `target` mapping.
@@ -469,34 +616,48 @@ def update_env_dict(
 
     from .path_utils import as_posix
 
+    ignore_case = _should_ignore_env_case(case_insensitive)
+    canon: Callable[[str], str] = lambda k: canonical_env_key(k, case_insensitive=ignore_case)
+
     raw_items: Iterable[Tuple[Any, Any]] = branch(
         isinstance(source, Mapping),
         lambda: source.items(),  # type: ignore[union-attr]
         lambda: source,
     )
-    keep_set: FrozenSet[str] = branch(
+    existing_canon_keys: FrozenSet[str] = frozenset(map(canon, target.keys()))
+    keep_canon: FrozenSet[str] = branch(
         env_keep is None,
         frozenset,
-        lambda: frozenset(env_keep),  # type: ignore[arg-type]
+        lambda: frozenset(map(canon, env_keep)),  # type: ignore[arg-type]
     )
-    # Normalize path values to POSIX-style strings for cross-platform consistency.
+    # Preserve source key casing and normalize Path values to POSIX strings.
     normalized: Tuple[Tuple[str, str], ...] = tuple(
         starmap(lambda k, v: (str(k), as_posix(v)), raw_items)
     )
     eligible: Tuple[Tuple[str, str], ...] = tuple(
         star_filter(
-            lambda k, _v: k not in target or (overwrite and k not in keep_set),
+            lambda k, _v: canon(k) not in existing_canon_keys or (overwrite and canon(k) not in keep_canon),
             normalized,
         )
     )
-    # Resolve duplicate keys in sequence/iterable `source` inputs:
-    # - overwrite=True:  last-wins  -> `dict(eligible)`
-    # - overwrite=False: first-wins -> `dict(reversed(eligible))` so earlier entries take precedence
-    applicable: Dict[str, str] = branch(
+    # Resolve duplicate keys (including case-colliding keys on Windows) in sequence/iterable inputs:
+    # - overwrite=True:  last-wins  -> iterate eligible forward
+    # - overwrite=False: first-wins -> iterate eligible reversed so earlier entries take precedence
+    ordered_eligible: Iterable[Tuple[str, str]] = branch(
         overwrite,
-        lambda: dict(eligible),
-        lambda: dict(reversed(eligible)),
+        lambda: eligible,
+        lambda: reversed(eligible),
     )
+    by_canon: Dict[str, Tuple[str, str]] = dict(
+        starmap(lambda k, v: (canon(k), (k, v)), ordered_eligible)
+    )
+    applicable: Dict[str, str] = dict(by_canon.values())
+    if ignore_case and applicable:
+        applicable_canon: FrozenSet[str] = frozenset(by_canon.keys())
+        stale_keys: Tuple[str, ...] = tuple(
+            filter(lambda old_k: old_k not in applicable and canon(old_k) in applicable_canon, tuple(target.keys()))
+        )
+        tuple(map(target.pop, stale_keys))
     target.update(applicable)
     return target
 
@@ -505,16 +666,20 @@ def python_envsubst(
     template_content: str,
     error_cls: Type[DriftError],
     env: Optional[Mapping[str, str]] = None,
+    *,
+    case_insensitive: Optional[bool] = None,
 ) -> str:
     """Pure-Python envsubst equivalent for platforms without GNU gettext or as fallback.
 
     Supports escaping with backslash (e.g. \\$VAR or \\${VAR}) to output literal $VAR or ${VAR}
-    without variable substitution.
+    without variable substitution. On Windows (`case_insensitive=True`), matches variables
+    uniformly via `prepare_env_lookup` + `canonical_env_key`.
 
     Args:
         template_content: Raw template string containing $VAR or ${VAR}.
         error_cls: Exception class to raise on missing variable (e.g. RenderError or ConfigError).
         env: Optional dictionary of environment variables (defaults to os.environ).
+        case_insensitive: Optional override for platform case-folding (defaults to `sys.platform == "win32"`).
 
     Returns:
         The rendered template content as a string.
@@ -522,7 +687,9 @@ def python_envsubst(
     Raises:
         error_cls: If any unescaped referenced variable is not defined in the environment.
     """
-    environ = env if env is not None else os.environ
+    ignore_case = _should_ignore_env_case(case_insensitive)
+    raw_env: Mapping[str, str] = when_none(env, lambda: os.environ)
+    lookup_env: Mapping[str, str] = prepare_env_lookup(raw_env, case_insensitive=ignore_case)
 
     def replace_var(match: re.Match) -> str:
         escaped, braced_var, plain_var = match.group(1), match.group(2), match.group(3)
@@ -534,12 +701,13 @@ def python_envsubst(
                 return f"${{{braced_var}}}"
             return f"${plain_var}"
 
-        if var_name not in environ:
+        lookup_key = canonical_env_key(var_name, case_insensitive=ignore_case)
+        if lookup_key not in lookup_env:
             raise error_cls(
                 f"Environment variable '${var_name}' referenced in template "
                 f"was not found in environment tables, secrets.env, or process environment."
             )
-        return str(environ[var_name])
+        return str(lookup_env[lookup_key])
 
     return ENV_VAR_PATTERN.sub(replace_var, template_content)
 
@@ -660,15 +828,19 @@ def topological_sort(
 def topological_sort_env(
     raw_env: Mapping[str, str],
     error_cls: Type[DriftError] = ConfigError,
+    *,
+    case_insensitive: Optional[bool] = None,
 ) -> List[str]:
     """Computes a topologically sorted evaluation order for environment variables using Kahn's algorithm.
 
     Identifies variable references within raw_env keys (e.g. $VAR, ${VAR}), ignoring escaped
-    variables (e.g. \\$VAR), and returns a list of keys in valid evaluation order.
+    variables (e.g. \\$VAR), and returns a list of keys in valid evaluation order. On Windows
+    (`case_insensitive=True`), references match keys via `canonical_env_key`.
 
     Args:
         raw_env: Mapping of environment variable names to string values.
         error_cls: Exception class to raise on cyclic dependencies or immediate self-references.
+        case_insensitive: Optional override for platform case-folding (defaults to `sys.platform == "win32"`).
 
     Returns:
         List of environment variable keys in topological evaluation order.
@@ -676,12 +848,21 @@ def topological_sort_env(
     Raises:
         error_cls: If an immediate self-reference or cyclic dependency is detected.
     """
-    raw_keys = set(raw_env.keys())
+    ignore_case = _should_ignore_env_case(case_insensitive)
+    canon: Callable[[str], str] = lambda k: canonical_env_key(k, case_insensitive=ignore_case)
+    canon_to_raw: Dict[str, str] = dict(map(lambda k: (canon(k), k), raw_env.keys()))
+
+    def _deps_for(raw_key: str, raw_val: str) -> Set[str]:
+        ref_canons: FrozenSet[str] = frozenset(map(canon, extract_var_refs(raw_val)))
+        return set(
+            map(
+                lambda rc: choose(rc == canon(raw_key), raw_key, canon_to_raw[rc]),
+                filter(canon_to_raw.__contains__, ref_canons),
+            )
+        )
 
     # Build dependency graph: each key maps to internal dependencies within raw_env
-    graph: Dict[str, Set[str]] = dict(starmap(
-            lambda k, v: (k, set(extract_var_refs(v) & raw_keys)),
-            raw_env.items()))
+    graph: Dict[str, Set[str]] = dict(starmap(lambda k, v: (k, _deps_for(k, v)), raw_env.items()))
 
     return topological_sort(
         graph,
@@ -694,6 +875,8 @@ def resolve_env_references(
     raw_env: Mapping[str, str],
     base_env: Mapping[str, str],
     error_cls: Type[DriftError] = ConfigError,
+    *,
+    case_insensitive: Optional[bool] = None,
 ) -> Dict[str, str]:
     """Resolves inter-variable references in an environment dictionary using topological sorting.
 
@@ -705,6 +888,7 @@ def resolve_env_references(
         raw_env: Mapping of raw environment variable definitions to strings.
         base_env: Required base environment mapping.
         error_cls: Exception class to raise on error (defaults to ConfigError).
+        case_insensitive: Optional override for platform case-folding (defaults to `sys.platform == "win32"`).
 
     Returns:
         A dictionary of fully resolved, string-valued environment variables.
@@ -712,14 +896,20 @@ def resolve_env_references(
     Raises:
         error_cls: If any referenced variable is missing or if a cyclic dependency is detected.
     """
-    eval_order = topological_sort_env(raw_env, error_cls=error_cls)
+    ignore_case = _should_ignore_env_case(case_insensitive)
+    eval_order = topological_sort_env(raw_env, error_cls=error_cls, case_insensitive=ignore_case)
 
     # Gradual evaluation in topological order
-    resolved: Dict[str, str] = dict(base_env)
+    resolved: Dict[str, str] = normalize_env_dict(base_env, case_insensitive=ignore_case)
     result: Dict[str, str] = {}
     for k in eval_order:
-        rendered_val = python_envsubst(raw_env[k], env=resolved, error_cls=error_cls)
-        resolved[k] = rendered_val
+        rendered_val = python_envsubst(
+            raw_env[k],
+            env=resolved,
+            error_cls=error_cls,
+            case_insensitive=ignore_case,
+        )
+        update_env_dict(resolved, {k: rendered_val}, overwrite=True, case_insensitive=ignore_case)
         result[k] = rendered_val
 
     return result

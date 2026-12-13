@@ -25,7 +25,7 @@ Pipeline Architecture:
        ├─ Stage 2: Builds Tier 2.5 (filtered non-interactive defaults) & Tier 2
        │           (`drift_hook`, `drift_non_interactive`, `drift_hook_name`,
        │           `drift_hook_tier`) runtime envs via `_build_hook_runtime_envs`,
-       │           merging `exec_env = {**base_env, **env_injections}`.
+       │           merging `exec_env = merge_env_dicts(base_env, env_injections)`.
        ├─ Stage 3: Executes HookCommands sequentially under a shared timeout countdown
        │           passing explicit `env=exec_env` and `mask_env_keys=secret_keys`
        │           (_execute_single_hook_command -> resolve_execution_command -> execute_hook_command).
@@ -85,7 +85,7 @@ from ..core.exceptions import (
     mark_logged,
 )
 from ..models import CommandStepResult, HookResult
-from ..utils.env_utils import get_env_path_value
+from ..utils.env_utils import canonical_env_key, get_env_path_value, merge_env_dicts, normalize_env_dict
 from ..utils.func_utils import branch, choose, star_filter, when_none, when_not_none
 from ..utils.path_utils import as_posix, as_windows
 from ..utils.process_utils import decode_process_stream, run_command
@@ -548,17 +548,18 @@ def _build_base_hook_env(
     if exec_flags.load_envs:
         impact = spec.ctx.env_resolve.impact
         return impact.full_env(os.environ), impact.secret_keys
-    return dict(os.environ), frozenset()
+    return normalize_env_dict(os.environ), frozenset()
 
 
 def _build_hook_runtime_envs(spec: HookSpec, exec_flags: HookExecFlags) -> Dict[str, str]:
     """Constructs Tier 2.5 (filtered non-interactive defaults) and Tier 2 (runtime hook facts) env vars."""
     # Filter out Tier 2.5 external non-interactive defaults overridden by effective [env.override] keys
     # (DEFAULT_HOOK_COMMON_ENVS are always injected unconditionally below).
+    override_canon: FrozenSet[str] = frozenset(map(canonical_env_key, spec.ctx.override_env_keys))
     ext_envs = branch(
         exec_flags.inject_non_interactive_envs,
         lambda: dict(star_filter(
-                lambda k, _v: k not in spec.ctx.override_env_keys,
+                lambda k, _v: canonical_env_key(k) not in override_canon,
                 DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS.items(),
             )),
         dict,
@@ -568,7 +569,7 @@ def _build_hook_runtime_envs(spec: HookSpec, exec_flags: HookExecFlags) -> Dict[
         "drift_hook_name": spec.hook_name,
         "drift_hook_tier": spec.tier.value,
     }
-    return {**ext_envs, **runtime_facts}
+    return merge_env_dicts(ext_envs, runtime_facts)
 
 
 def _execute_single_hook_command(
@@ -723,7 +724,7 @@ def execute_hook_spec(
     # Stage 2: Sequential execution with explicit subprocess env dict and shared timeout countdown
     logger.info(f"🪝  Triggering hook: {spec.hook_name} ({spec.ctx.package_name})")
     env_injections = _build_hook_runtime_envs(spec, exec_flags)
-    exec_env: Dict[str, str] = {**base_env, **env_injections}
+    exec_env: Dict[str, str] = merge_env_dicts(base_env, env_injections)
     start_time = time.perf_counter()
     steps: List[CommandStepResult] = []
 
