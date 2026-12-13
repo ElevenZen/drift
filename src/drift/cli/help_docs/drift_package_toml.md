@@ -246,19 +246,19 @@ use_env = false  # Default when omitted is true; false skips env injection & env
 
 ## 🪝 Lifecycle Hooks Execution Matrix
 
-All lifecycle and custom hooks execute **in user space without `sudo`**, preserving all 6 tiers of environment variables (`$drift_package_*`, `$drift_*`, `[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`). For package-internal scripts (`drift_hooks/...`), the working directory (`cwd`) defaults to `script_path.parent`; for external host scripts and bare `PATH` commands, `cwd` defaults to the active tier's package directory (`src/<pkg>`, `render/<pkg>`, or `install/<pkg>`). The target directory is always accessible via `$drift_package_target_dir`. If elevated root privileges are required for a specific command (e.g., restarting a service), write `sudo` explicitly within the hook script.
+All lifecycle and custom hooks execute **in user space without `sudo`**, preserving all 6 tiers of environment variables (`$drift_package_*`, `$drift_*`, `[env.override]`, `[env.secrets]`, `[env.default]`, `[env.fallback]`). Run `drift help hooks` for the dedicated hooks guide (syntax, `[hooks.custom]`, `[hooks.windows]`, `cwd`, and timeouts).
 
-| Hook Name | Lifecycle Trigger Stage |
+| Hook | Trigger Stage |
 | :--- | :--- |
-| `probe` | Pre-flight requirement validation (`deploy`, `render`, `status`) |
-| `prepare_source` | Before reading/writing templates (`render`, `adopt`, `add`, `deploy`) |
+| `probe` | Pre-flight requirement check (`render`, `deploy`, `status`) |
+| `prepare_source` | Before reading templates (`render`, `adopt`, `add`, `deploy`) |
 | `post_render` | After sandbox compilation (`render`, `deploy`) |
-| `pre_install` | Before first-time deployment (`apply`, `deploy`, `rollback`) |
-| `post_install` | After first-time deployment (`apply`, `deploy`, `rollback`) |
-| `pre_update` | Before updating an installed package (`apply`, `deploy`, `rollback`) |
-| `post_update` | After updating an installed package (`apply`, `deploy`, `rollback`) |
-| `pre_uninstall` | Before unlinking/deleting files (`uninstall`, `gc`, `deploy`) |
-| `post_uninstall` | After unlinking/deleting files (`uninstall`, `gc`, `deploy`) |
+| `pre_install` | Before first-time host delivery (`apply`, `deploy`, `rollback`) |
+| `post_install` | After first-time host delivery (`apply`, `deploy`, `rollback`) |
+| `pre_update` | Before updating installed pkg (`apply`, `deploy`, `rollback`) |
+| `post_update` | After updating installed pkg (`apply`, `deploy`, `rollback`) |
+| `pre_uninstall` | Before removing host files (`uninstall`, `gc`, `deploy`) |
+| `post_uninstall` | After removing host files (`uninstall`, `gc`, `deploy`) |
 | `health` | During `drift health` probe execution |
 
 > **Important — Hook Working Directory (`cwd`):** For internal scripts inside `drift_hooks/`, the execution working directory defaults to `script_path.parent` across every hook (including `drift health`), allowing sibling helper scripts such as `. ./helper.sh` or `. ./lib/utils.sh` to be sourced naturally relative to the script regardless of tier. External scripts and `PATH` binaries default to the active tier's package directory (`src/<pkg>`, `render/<pkg>`, or `install/<pkg>`). The destination target directory is always accessible via `$drift_package_target_dir`.
@@ -465,9 +465,9 @@ During uninstallation (`drift uninstall`) and rollback recovery:
 ### 5. Dependency Safeguards & Guardrails
 
 Drift enforces strict guardrails to prevent broken environments:
-* **Missing Prerequisite Guard**: When staging or deploying, `assert_required_package_dependencies_exist` ensures all required dependencies exist in the package universe.
-* **Broken Reverse Dependency Guard**: When uninstalling, `assert_no_broken_dependencies_on_uninstall` scans the active state database (`install/`) to ensure no remaining installed packages still depend on the packages being uninstalled. If package `A` is scheduled for removal but installed package `B` requires `A`, uninstallation is blocked.
-* **Ghost Package Recovery**: If a package entry exists in the state database (`state.toml`) but its physical folder in `install/` is missing, Drift gracefully logs a warning, cleans the registry entry, and continues without raising an unhandled exception.
+* **Missing Prerequisite Guard**: During `drift stage` and `drift deploy`, Drift verifies that every required dependency exists and is enabled before modifying `install/` or the host.
+* **Broken Reverse Dependency Guard**: During `drift uninstall`, Drift scans `install/` to ensure no remaining installed package still requires a package being uninstalled. If package `A` is scheduled for removal while installed package `B` requires `A`, uninstallation is blocked.
+* **Ghost Package Recovery**: If a package entry exists in `install/state.toml` but its folder in `install/` is missing, Drift logs a warning, cleans the registry entry, and continues gracefully.
 
 ### 6. CLI Bypass Flags & Overrides
 
@@ -486,21 +486,27 @@ Packages can define declarative pre-flight criteria in `[package.requirements]` 
 
 ### 1. Pre-Payload Skipping (Evaluated in Phase 2)
 
-> **Important — Pre-Payload Evaluation:** Host requirements are evaluated in **Phase 2** of Primitive 2 (after `.drift/` control-plane config and hooks compile, and strictly before Phase 3 payload rendering begins). If any requirement is unmet:
+> **Important — Pre-Payload Evaluation:** Host requirements are evaluated after `.drift/` config and hooks compile, and strictly **before** payload template rendering begins. If any requirement is unmet:
 > * The package is marked as `SKIPPED` immediately.
 > * No payload template engines are invoked and no deployable payload files in `render/<pkg>/` are compiled or staged.
 > * The rest of the workspace proceeds normally without error.
 
 ### 2. Supported Requirement Criteria
 
-| Field | Type | Description & Matching Rules |
+All fields accept either a single string (`"linux"`) or a list of strings (`["linux", "darwin"]`):
+
+| Field | Matches Against | Examples |
 | :--- | :--- | :--- |
-| **`os`** | `str \| list[str]` | Target OS family: `"linux"`, `"darwin"`, `"windows"`, `"freebsd"`. |
-| **`arch`** | `str \| list[str]` | CPU architecture: `"x86_64"`, `"arm64"`, `"aarch64"`, `"x86"`. |
-| **`distro`** | `str \| list[str]` | Linux distribution IDs from `/etc/os-release` (matches `ID` or `ID_LIKE`), e.g. `"arch"`, `"ubuntu"`, `"debian"`, `"fedora"`. On macOS/Windows, matches `"macos"` or `"windows"`. |
-| **`binary`** | `str \| list[str]` | Names of executable binaries that must exist in host startup `$PATH` (e.g. `["sway", "waybar"]`). |
-| **`env`** | `str \| list[str]` | Environment variable names that must be present and non-empty in the host startup environment (e.g. `["WAYLAND_DISPLAY"]`). |
-| **`ip`** | `str \| list[str]` | Host non-loopback IPv4/IPv6 addresses or subnets. Supports exact IP (`"192.168.1.100"`, `"fe80::1"`), CIDR subnet (`"10.0.0.0/8"`, `"fd00::/8"`), or wildcard (`"192.168.1.*"`). |
+| **`os`** | Normalized OS family | `"linux"`, `"darwin"`, `"windows"`, `"freebsd"` |
+| **`arch`** | CPU architecture | `"x86_64"`, `"arm64"`, `"aarch64"`, `"x86"` |
+| **`distro`** | OS / Linux distro ID | `"arch"`, `"ubuntu"`, `"fedora"`, `"macos"`, `"windows"` |
+| **`binary`** | Executables in host `$PATH` | `["sway", "waybar"]` |
+| **`env`** | Non-empty host startup vars | `["WAYLAND_DISPLAY"]` |
+| **`ip`** | Host non-loopback IP / CIDR | `"10.0.0.0/8"`, `"192.168.1.*"`, `"fe80::1"` |
+
+* **`distro`**: On Linux, matches both `ID` and `ID_LIKE` from `/etc/os-release`; on macOS/Windows matches `"macos"` or `"windows"`.
+* **`binary` & `env`**: Evaluated strictly against unmutated host startup `os.environ` (isolated from `[env.*]` defaults and overrides).
+* **`ip`**: Supports exact IPv4/IPv6 addresses, CIDR subnets, and glob wildcards (`*`).
 
 ### 3. Pre-Flight Dynamic Probe Hook (`probe`)
 In addition to static TOML fields, packages can configure a dynamic verification script via `[hooks] probe = "drift_hooks/check.sh"`.

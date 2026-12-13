@@ -52,11 +52,15 @@ When `drift deploy` or `drift apply` encounters a fatal error during package ins
 
 ### 1. Precedence Summary
 
-| Tier | Scope | Location / Flag | Allowed Values | Default |
-| :---: | :--- | :--- | :--- | :--- |
-| **Tier 1** | **CLI Invocation** | `drift deploy --rollback <val>` / `drift apply --rollback <val>` | `"auto"`, `"always"` (`"yes"`), `"never"` (`"no"`) | `None` (defers to Tier 2) |
-| **Tier 2** | **Workspace Global** | `config/drift_workspace.toml` → `[settings] rollback` | `"auto"`, `"always"` (`"yes"` / `true`), `"never"` (`"no"` / `false`) | `"auto"` (defers to Tier 3) |
-| **Tier 3** | **Package Level** | `src/<pkg>/drift_package.toml` → `[package] auto_rollback` | `true`, `false` | `false` |
+| Tier | Where It Lives | Values | Default |
+| :---: | :--- | :--- | :--- |
+| **1** | CLI `--rollback <val>` | `auto`, `always`/`yes`, `never`/`no` | Defer |
+| **2** | `[settings] rollback` | `auto`, `always`/`yes`/`true`, `never`/`no`/`false` | `"auto"` |
+| **3** | `[package] auto_rollback` | `true`, `false` | `false` |
+
+* **Tier 1 (`deploy` / `apply`)**: Overrides workspace and package settings for a single run.
+* **Tier 2 (`config/drift_workspace.toml`)**: Sets the workspace-wide default policy (`"auto"` defers to each package).
+* **Tier 3 (`src/<pkg>/drift_package.toml`)**: Controls whether a failing package triggers rollback when effective policy is `"auto"`.
 
 * **How Evaluation Works**:
   1. If Tier 1 (`--rollback`) or Tier 2 (`[settings] rollback`) resolves to **`"always"`** (`"yes"` / `true`), Drift **always** triggers automatic whole-batch rollback on any fatal installation failure, regardless of the package's `auto_rollback` setting.

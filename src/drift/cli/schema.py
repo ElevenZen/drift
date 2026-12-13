@@ -91,10 +91,12 @@ LIFECYCLE_HOOKS: List[Choice] = [
 
 HELP_TOPICS: List[Choice] = [
     Choice("overall", "High-level architectural model and loop overview"),
+    Choice("quickstart", "5-minute walkthrough from init to deploy and adopt"),
     Choice("package", "Package structure, directory layouts, and configuration"),
     Choice("src", "Declarative source templates and dot-prefix rules"),
     Choice("render", "Sandbox rendering zone, compilers, and DAG pipelines"),
     Choice("env", "6-tier environment model, built-in facts, render/hook scoping, and OS rules"),
+    Choice("hooks", "Lifecycle hooks, custom hooks, Windows overrides, cwd, and timeout rules"),
     Choice("install", "State database mechanics, delta staging, and collision guards"),
     Choice("deploy", "End-to-end composite deployment pipeline, flags, and safeguards"),
     Choice("fcd", "Fully-Controlled Directories, wild file tracking, and adoption"),
@@ -102,7 +104,7 @@ HELP_TOPICS: List[Choice] = [
     Choice("drift_package.toml", "Package-level configuration reference"),
     Choice("drift_workspace.toml", "Workspace-level configuration reference"),
     Choice("workspace", "Multi-machine workflows, host profiling, and local overrides"),
-    Choice("health", "Package runtime health check probes and hooks"),
+    Choice("health", "Package runtime health check probes (drift health)"),
     Choice("rollback", "Transactional WAL rollback recovery and auto-rollback configuration"),
     Choice("clone", "Workspace cloning, bootstrap self-healing, and legacy migration"),
     Choice("faq", "Frequently asked questions and troubleshooting guides"),
@@ -697,7 +699,7 @@ def build_completion_schema() -> CompletionSchema:
                 positionals=[
                     PositionalSpec(
                         name="topic",
-                        description="Specific topic to display (package, src, render, env, install, deploy, drift_package.toml, drift_workspace.toml, workspace, health, rollback, clone)",
+                        description="Specific topic to display (use `drift help --list` to browse all topics)",
                         source_type=SourceType.FIXED_CHOICES,
                         choices=HELP_TOPICS,
                         nargs="?",
@@ -706,10 +708,16 @@ def build_completion_schema() -> CompletionSchema:
                 ],
                 options=[
                     OptionSpec(
+                        flags=["-l", "--list"],
+                        description="List all available help topics grouped by category",
+                        action="store_true",
+                        dest="list_topics",
+                    ),
+                    OptionSpec(
                         flags=["--raw"],
                         description="Print raw Markdown without terminal rendering or paging",
                         action="store_true",
-                    )
+                    ),
                 ]
             ),
             "complete": CommandSpec(

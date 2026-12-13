@@ -106,34 +106,35 @@ Maintain a clean, pristine environment over time:
 
 ## 🔄 How the Workspace Orchestrates the Drift Pipeline
 
-The workspace coordinates the four core Drift primitives across all packages:
+The workspace coordinates the four core pipeline stages across all packages:
 
-```
+```text
 [Host Edits]
     │
-    ▼ (Primitive 1: Reverse-Sync / drift adopt)
+    ▼  drift adopt (reverse-sync)
 [Declarative Source: src/]
     │
-    ▼ (Primitive 2: Render via [render.<name>] & [env])
+    ▼  drift render (via [render.<name>] & [env])
 [Sandbox Render Zone: render/]
     │
-    ▼ (Primitive 4: Stage with dependency DAG ordering)
+    ▼  drift stage (dependency-ordered delta sync)
 [Local State Database: install/]
     │
-    ▼ (Primitive 5: Apply via relative symlinks or physical copy)
+    ▼  drift apply (relative symlinks or physical copy)
 [Active Host System: target directories]
 ```
 
-1.  **Reverse-Sync (Primitive 1)**: Inspects live host modifications and imports untracked or edited files back into `src/` (`drift adopt`).
-2.  **Render (Primitive 2)**: Stitches 6-tier variables and compiles source templates into `render/`.
-3.  **Stage (Primitive 4)**: Calculates deltas, orders packages by dependency DAG, and stages changes into `install/` (committed via `install-commit` / `deploy`).
-4.  **Apply (Primitive 5)**: Projects relative symlinks (`symlink`) or writes physical copies (`copy`) to target host directories with collision checks.
+1. **Reverse-Sync (`drift adopt`)**: Inspects live host modifications and imports untracked or edited files back into `src/`.
+2. **Render (`drift render`)**: Resolves 6-tier variables and compiles source templates into `render/`.
+3. **Stage (`drift stage`)**: Calculates deltas, orders packages by dependencies, and stages changes into `install/` (committed via `drift install-commit` / `drift deploy`).
+4. **Apply (`drift apply`)**: Projects relative symlinks (`symlink`) or writes physical copies (`copy`) to target host directories with collision checks.
 
 ---
 
 ## 📚 Where to Go Next
 
-*   **Complete TOML Configuration Reference**: Run `drift help drift_workspace.toml` (or `drift help workspace_config`) for detailed syntax rules, table structures, and complete configuration options.
-*   **Package Architecture & Anatomy**: Run `drift help package` to explore package directory layout, 10 core capabilities, and mental framework.
-*   **Package TOML Reference**: Run `drift help drift_package.toml` (or `drift help package_config`) for package-level settings, lifecycle hooks, and requirements.
-*   **Health Checks & Hooks**: Run `drift help health` to learn about runtime verification probes.
+* `drift help drift_workspace.toml` (or `workspace_config`) — Complete workspace TOML reference.
+* `drift help env` — 6-tier environment variables, built-in facts, secrets, and OS rules.
+* `drift help package` — Package layout, `symlink` vs `copy`, and core capabilities.
+* `drift help hooks` — Lifecycle hooks, custom hooks, and `drift hook`.
+* `drift help drift_package.toml` (or `package_config`) — Complete package TOML reference.

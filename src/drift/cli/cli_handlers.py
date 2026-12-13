@@ -80,7 +80,7 @@ Layers (ordered bottom-up by dependency):
             * handle_gc(ctx, dry_run, no_hooks)
             * handle_repair(ctx, dry_run)
         - Static Docs, Completion & Guidance Stub (no workspace discovery):
-            * handle_help(ctx, topic, raw) -- forces json_mode=False in error boundary
+            * handle_help(ctx, topic, raw, list_topics) -- forces json_mode=False in error boundary
             * handle_complete(ctx, shell, install)
             * handle_install(ctx, packages, force, dry_run) -- didactic stub
         - Low-Level Primitive Handlers:
@@ -607,11 +607,12 @@ def handle_help(
     ctx: Optional[Any] = None,
     topic: Optional[str] = None,
     raw: bool = False,
+    list_topics: bool = False,
 ) -> None:
     """Show overall model of drift and its detailed manual pages."""
     cli_ctx = _extract_cli_context(ctx)
     with cli_error_boundary(json_mode=False, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
-        execute_help(topic, raw=raw)
+        execute_help(topic, raw=raw, list_topics=list_topics)
 
 
 def handle_complete(

@@ -30,7 +30,7 @@ drift clone https://github.com/username/dotfiles.git --json
 ### Case A: Cloning an Existing Drift Workspace
 When cloning an existing Drift repository:
 1. Drift runs `git clone` with real-time output streaming to fetch your declarative source repository (streaming is cleanly suppressed when `--json` is supplied to ensure valid JSON output).
-2. Drift automatically executes a non-destructive repair (`repair_drift_workspace`) to reconstruct runtime state databases that are intentionally omitted from version control:
+2. Drift automatically runs a non-destructive workspace repair (`drift repair`) to reconstruct runtime state databases that are intentionally omitted from version control:
    - Initializes the isolated `render/` sandbox Git repository and `.gitignore`.
    - Initializes the `install/` local state Git repository, `install/.gitignore`, and `install/state.toml`.
    - Restores root `.gitignore` isolation rules.

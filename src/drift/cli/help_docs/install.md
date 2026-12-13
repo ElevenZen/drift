@@ -36,7 +36,7 @@ Drift supports two distinct deployment strategies configured at the workspace le
   * In both `symlink` and `copy` deployment modes, Drift automatically translates repository `dot-` prefixes (e.g. `dot-config/` → `.config/`, `dot-zshrc` → `.zshrc`) during deployment, keeping source repositories clean and tool-friendly.
 
 ### 4. Update Hook Trigger Order for Different Install Methods
-Because Drift separates template staging (Primitive 4: `render/` → `install/`) from host delivery (Primitive 5: `install/` → host), the timing of file content updates relative to lifecycle hooks depends on the package's `install_method`:
+Because Drift separates staging (`drift stage`: `render/` → `install/`) from host delivery (`drift apply`: `install/` → host), the timing of file content updates relative to lifecycle hooks depends on the package's `install_method`:
 
 * **`copy` Method (Strict Event Ordering)**:
   1. **Staging (`render/` → `install/`)**: Updates `install/<pkg>/` while host files remain 100% untouched.

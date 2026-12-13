@@ -5,7 +5,8 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Pipeline Architecture:
-    print_help_document(topic, raw=False)
+    print_help_document(topic, raw=False, list_topics=False)
+      ├── list_topics=True -> print(format_help_topics_list())
       ├── get_help_page(topic) -> resolve_help_topic(topic) -> pkgutil / help_docs/<topic>.md
       ├── Non-TTY or raw=True -> print(content) (pure raw Markdown for pipes / redirection)
       └── Interactive TTY ->
@@ -14,14 +15,16 @@ Pipeline Architecture:
             3. pydoc.pager(content)                   (zero-dependency stdlib fallback)
 
 Layers (ordered bottom-up by dependency):
-    Layer 1: Topic Resolution & Markdown Content Loading
-        - HELP_TOPIC_ALIASES, resolve_help_topic, _resolve_help_file_path, get_help_page
+    Layer 1: Topic Registry, Grouping, Resolution & Markdown Content Loading
+        - HELP_TOPIC_GROUPS, HELP_TOPIC_ALIASES, format_help_topics_list,
+          resolve_help_topic, _resolve_help_file_path, get_help_page
 
     Layer 2: Interactive TTY Renderers & Entry Point
         - _render_with_glow, _render_with_rich, print_help_document
 ===============================================================================
 """
 
+from itertools import chain, starmap
 import os
 import pydoc
 import shutil
@@ -29,9 +32,50 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 from ..utils.func_utils import choose
+
+HELP_TOPIC_GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
+    (
+        "Getting Started",
+        (
+            ("overall", "High-level 4-zone model and daily command overview"),
+            ("quickstart", "5-minute walkthrough from init to deploy and adopt"),
+            ("clone", "Workspace cloning, bootstrapping, and legacy migration"),
+            ("package", "Package layout, symlink vs copy, and core capabilities"),
+            ("workspace", "Multi-machine layout, local overrides, and secrets"),
+        ),
+    ),
+    (
+        "Core Workflow",
+        (
+            ("src", "Declarative source files, dot- prefixes, and templates"),
+            ("render", "Sandbox compilation, custom engines, and caching"),
+            ("install", "State database mechanics, staging, and drift apply"),
+            ("deploy", "End-to-end drift deploy pipeline, flags, and guards"),
+        ),
+    ),
+    (
+        "Configuration & Scripting",
+        (
+            ("env", "6-tier environment model, built-in facts, and OS rules"),
+            ("hooks", "Lifecycle hooks, custom hooks, cwd, and timeouts"),
+            ("drift_package.toml", "Package-level configuration reference"),
+            ("drift_workspace.toml", "Workspace-level configuration reference"),
+            ("fcd", "Fully-Controlled Directories and untracked file tracking"),
+            ("ignore", ".drift_ignore PCRE syntax and filtering rules"),
+        ),
+    ),
+    (
+        "Safety & Troubleshooting",
+        (
+            ("health", "Runtime health check probes (drift health)"),
+            ("rollback", "Transactional rollback and auto-rollback policy"),
+            ("faq", "Troubleshooting recipes and terminal rendering tips"),
+        ),
+    ),
+)
 
 
 HELP_TOPIC_ALIASES = {
@@ -42,6 +86,15 @@ HELP_TOPIC_ALIASES = {
     "intro": "overall",
     "architecture": "overall",
     "arch": "overall",
+
+    # 5-minute quickstart tutorial
+    "quickstart": "quickstart",
+    "start": "quickstart",
+    "getting-started": "quickstart",
+    "getting_started": "quickstart",
+    "tutorial": "quickstart",
+    "guide": "quickstart",
+    "newbie": "quickstart",
 
     # package concept
     "package": "package",
@@ -131,15 +184,21 @@ HELP_TOPIC_ALIASES = {
     "secrets": "workspace",
     "secrets.env": "workspace",
 
-    # health checks and lifecycle hooks
+    # lifecycle and custom hooks
+    "hooks": "hooks",
+    "hook": "hooks",
+    "lifecycle": "hooks",
+    "lifecycle_hooks": "hooks",
+    "lifecycle-hooks": "hooks",
+    "custom_hooks": "hooks",
+    "custom-hooks": "hooks",
+
+    # runtime health checks
     "health": "health",
     "check": "health",
     "checks": "health",
     "probe": "health",
     "probes": "health",
-    "hook": "health",
-    "hooks": "health",
-    "lifecycle": "health",
 
     # transactional rollback recovery and auto-rollback policy
     "rollback": "rollback",
@@ -164,6 +223,25 @@ HELP_TOPIC_ALIASES = {
 }
 
 
+def format_help_topics_list() -> str:
+    """Formats the categorized directory of all built-in `drift help` topics."""
+    def _format_group(title: str, entries: Tuple[Tuple[str, str], ...]) -> Tuple[str, ...]:
+        rows: Tuple[str, ...] = tuple(
+            starmap(lambda name, desc: f"  {name:<22} {desc}", entries)
+        )
+        return (f"{title}:", *rows, "")
+
+    sections: Tuple[str, ...] = tuple(
+        chain.from_iterable(starmap(_format_group, HELP_TOPIC_GROUPS))
+    )
+    return "\n".join((
+        "Drift Offline Manual Topics (run `drift help <topic>`):",
+        "",
+        *sections,
+        "Tip: pass `--raw` (or pipe stdout) to print unrendered Markdown.",
+    ))
+
+
 def resolve_help_topic(topic: Optional[str]) -> str:
     """Resolves a user-supplied topic name or alias to its canonical markdown filename stem."""
     if not topic:
@@ -173,7 +251,8 @@ def resolve_help_topic(topic: Optional[str]) -> str:
     if not topic_file_name:
         raise ValueError(
             f"Unknown help topic: '{topic}'.\n"
-            "Available topics are: 'overall', 'package', 'src', 'render', 'env', 'install', 'deploy', 'fcd', 'ignore', 'drift_package.toml' (or 'package_config'), 'drift_workspace.toml' (or 'workspace_config'), 'workspace', 'health', 'rollback', 'clone', 'faq'."
+            "Available topics are: 'overall', 'quickstart', 'package', 'src', 'render', 'env', 'hooks', 'install', 'deploy', 'fcd', 'ignore', 'drift_package.toml' (or 'package_config'), 'drift_workspace.toml' (or 'workspace_config'), 'workspace', 'health', 'rollback', 'clone', 'faq'.\n"
+            "Run 'drift help --list' to browse topics by category."
         )
     return topic_file_name
 
@@ -241,8 +320,16 @@ def _render_with_rich(content: str) -> bool:
     return True
 
 
-def print_help_document(topic: Optional[str] = None, raw: bool = False) -> None:
-    """Retrieves and displays the requested help manual (glow -> Rich -> pydoc on TTY; raw Markdown on pipes or --raw)."""
+def print_help_document(
+    topic: Optional[str] = None,
+    raw: bool = False,
+    list_topics: bool = False,
+) -> None:
+    """Retrieves and displays the requested help manual (or categorized topic directory when `list_topics=True`)."""
+    if list_topics:
+        print(format_help_topics_list())
+        return
+
     try:
         topic_file_name = resolve_help_topic(topic)
         content = get_help_page(topic)

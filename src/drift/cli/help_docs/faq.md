@@ -78,8 +78,8 @@ drift uninstall <pkg> --force --no-hooks
 ### Q8: When should I choose `install_method = "copy"` instead of `"symlink"`? (Event Ordering & Daemons)
 **Situation**: You have a daemon or system service (e.g., `systemd` user service, application with active `inotify` file watchers) that monitors a config file. You need your `pre_update` hook script to shut down the service *before* the configuration file content changes.  
 **Solution**: Use **`install_method = "copy"`** in `drift_package.toml`:
-*   **Why**: With `install_method = "symlink"`, the host file is a symlink directly pointing into `install/<pkg>/`. When Drift stages compiled templates to `install/` during Primitive 4, the host system immediately sees the updated file contents **before** `pre_update` runs in Primitive 5.
-*   **With `copy`**: The host target file remains completely untouched at the old version while `pre_update` runs. Physical files are updated only during host delivery in Primitive 5, providing **strict and predictable event ordering** (`staging` → `pre_update` → `file copy` → `post_update`).
+*   **Why**: With `install_method = "symlink"`, the host file is a symlink directly pointing into `install/<pkg>/`. When Drift stages compiled templates to `install/` during `drift stage`, the host system immediately sees the updated file contents **before** `pre_update` runs in `drift apply`.
+*   **With `copy`**: The host target file remains completely untouched at the old version while `pre_update` runs. Physical files are updated only during host delivery (`drift apply`), providing **strict and predictable event ordering** (`staging` → `pre_update` → `file copy` → `post_update`).
 *   **Rule of Thumb**:
     *   Use **`symlink`** for interactive user configs (shell, tmux, vim, git) for instant reflection and lightweight symlinks.
     *   Use **`copy`** for services, daemons, or when exact lifecycle hook timing is essential.

@@ -39,7 +39,7 @@ Imagine you open your qBittorrent application, and download a custom dark theme.
 automatically writes a brand-new file onto your system:
 `~/.config/qBittorrent/themes/dark.qbtheme`
 
-### Step B: Tracking via Reverse-Sync (F1)
+### Step B: Tracking via `drift reverse-sync`
 When you run `drift status` or `drift reverse-sync`, Drift detects that `themes/` is a 
 Fully-Controlled Directory:
 *   It identifies that `themes/dark.qbtheme` does not exist in your source repository but 
@@ -47,7 +47,7 @@ Fully-Controlled Directory:
 *   **Reverse-Sync action**: It automatically reverse-copies `dark.qbtheme` back to your 
     local state base `install/qbittorrent/themes/dark.qbtheme` as an uncommitted change!
 
-### Step C: Interactive Adoption (F12)
+### Step C: Interactive Adoption (`drift adopt -i`)
 When you run `drift adopt qbittorrent --interactive` or `-i`, Drift presents you with 
 an interactive reconciliation prompt:
 ```bash

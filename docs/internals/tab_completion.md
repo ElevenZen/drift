@@ -113,7 +113,7 @@ class PositionalSpec:
 * `LIFECYCLE_HOOKS`: `probe`, `prepare_source`, `post_render`, `pre_install`, `post_install`, `pre_update`, `post_update`, `pre_uninstall`, `post_uninstall`, `health`.
 * `PACKAGE_TIERS`: `install`, `render`, `source`.
 * `ROLLBACK_POLICIES`: `auto`, `always`, `yes`, `never`, `no`.
-* `HELP_TOPICS`: `overall`, `package`, `src`, `render`, `env`, `install`, `deploy`, `fcd`, `ignore`, `drift_package.toml`, `drift_workspace.toml`, `workspace`, `health`, `rollback`, `clone`, `faq`.
+* `HELP_TOPICS`: `overall`, `quickstart`, `package`, `src`, `render`, `env`, `hooks`, `install`, `deploy`, `fcd`, `ignore`, `drift_package.toml`, `drift_workspace.toml`, `workspace`, `health`, `rollback`, `clone`, `faq`.
 * `INSTALL_METHODS`: `symlink`, `copy`.
 * `SHELLS`: `bash`, `zsh`, `fish`, `nu`, `nushell`.
 * `GLOBAL_OPTIONS`: `-C/--directory`, `-v/--verbose`, `--json`, `--raw-errors`, `--trace`.

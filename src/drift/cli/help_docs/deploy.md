@@ -51,18 +51,15 @@ drift deploy --json
 ```
 
 ### Summary of `drift deploy` Options
-
-| Flag | Description |
-| :--- | :--- |
-| `-n`, `--dry-run` | Compiles templates into `render/` (uncommitted) and previews `stage → apply` without mutating `install/`, `state.toml`, or host files (equivalent to `drift plan`). |
-| `-f`, `--force` | Bypasses all pre-flight safeguards (`--adhoc`, `--no-deps`, host drift sentinel, and midway transaction locks), snapshots any host drift into `install/` Git history, and overwrites drifted host files. |
-| `--adhoc`, `--ad-hoc` | Allows deploying explicitly named package(s) that are currently disabled in `[packages.enable]` without modifying `drift_workspace.toml`. |
-| `--gc` | Runs workspace garbage collection (`drift gc`) after deployment to automatically uninstall packages that were disabled or removed from `src/`. |
-| `-r`, `--reinstall` | Forces physical re-delivery and lifecycle hook execution (`pre/post_update`) even if staging detected zero file changes between `render/` and `install/`. |
-| `-c`, `--clean`, `--no-cache` | Bypasses incremental Merkle-DAG render caching (`render_lock.json`) and recompiles all templates from scratch. |
-| `--no-hooks`, `--no-hook` | Skips all package lifecycle hooks across rendering and installation. |
-| `--no-deps` | Proceeds even if a required prerequisite in `[package] dependencies` is disabled or missing. |
-| `--rollback <policy>` | Overrides the automatic rollback policy on fatal failure (`auto`, `always`/`yes`, `never`/`no`). |
+* **`-n`, `--dry-run`**: Compiles templates into `render/` (uncommitted) and previews `stage → apply` without touching `install/`, `state.toml`, or host files (equivalent to `drift plan`).
+* **`-f`, `--force`**: Bypasses pre-flight guards (`--adhoc`, `--no-deps`, live drift check, midway locks), snapshots live host edits into `install/` Git history, and overwrites drifted host files.
+* **`--adhoc`, `--ad-hoc`**: Deploys explicitly named disabled package(s) without editing `drift_workspace.toml`.
+* **`--gc`**: Runs `drift gc` after deployment to uninstall packages disabled or removed from `src/`.
+* **`-r`, `--reinstall`**: Forces host re-delivery and update hooks (`pre_update`/`post_update`) even when staged files did not change.
+* **`-c`, `--clean`, `--no-cache`**: Bypasses incremental render caching (`render_lock.json`) and recompiles all templates from scratch.
+* **`--no-hooks`, `--no-hook`**: Skips all package lifecycle hooks across rendering and installation.
+* **`--no-deps`**: Proceeds even if a required dependency in `[package] dependencies` is disabled or missing.
+* **`--rollback <policy>`**: Overrides the automatic rollback policy on fatal failure (`auto`, `always`/`yes`, `never`/`no`).
 
 ---
 
@@ -76,52 +73,55 @@ When you run `drift deploy [pkgs]`, Drift executes the following sequence:
 3. **Midway Transaction Interlock**: Checks `install/state.toml` to ensure no targeted package is stuck in `"staging"` or `"installing"` from a previously interrupted run (instructing you to run `drift rollback` if so).
 4. **WAL Hygiene**: Cleans up any leftover `backup/<pkg>/wal/` folders for packages that are already cleanly committed.
 
-### Step 1: Sandbox Template Compilation (`Primitive 2: render`)
+### Step 1: Sandbox Template Compilation (`drift render`)
 * Evaluates `[package.requirements]` (OS, CPU arch, Linux distro, required binaries in `$PATH`, environment variables, LAN IP/subnet, and `probe` hooks). Unmet packages are gracefully skipped before compilation.
 * Runs `prepare_source` hooks and `drift_package.py` dynamic preprocessors.
-* Stitches the 6-tier environment variable DAG and compiles templates in topological engine order into the isolated `render/<pkg>/` sandbox (skipping unchanged files via `render_lock.json` unless `--clean` / `--no-cache` is passed).
+* Resolves 6-tier environment variables and compiles templates in dependency order into the isolated `render/<pkg>/` sandbox (skipping unchanged files via `render_lock.json` unless `--clean` / `--no-cache` is passed).
 * Runs `post_render` hooks.
 
-### Step 2: Sandbox History Commit (`Primitive 3: render-commit`)
+### Step 2: Sandbox History Commit (`drift render-commit`)
 * Commits all newly compiled template outputs into the isolated `render/.git` repository.
 
-### Sentinel Audit: Live System Drift Protection
-Immediately after `render/` is up to date—and **before** `install/` or your host filesystem is modified—Drift runs a silent reverse-sync audit (`Primitive 1: reverse-sync`):
+### Live System Drift Audit (`drift reverse-sync`)
+Immediately after `render/` is up to date—and **before** `install/` or your host filesystem is modified—Drift runs a silent reverse-sync audit:
 * **Convergent Drift Auto-Resolution**: If you made an edit on the host that already matches the freshly rendered output in `render/<pkg>/`, Drift automatically resolves and commits the convergence without interrupting deployment.
 * **Divergent Drift Protection**: If any targeted package has uncommitted host edits that differ from `render/<pkg>/`:
   * **Default (Safe Stop)**: `drift deploy` aborts immediately (`ExitCode 3: DRIFT_DETECTED`) before overwriting your work, prompting you to inspect (`drift diff -s <pkg>`), backport (`drift adopt <pkg>`), or force-overwrite (`drift deploy <pkg> --force`).
   * **With `--force` (Snapshot & Overwrite)**: Drift first commits a `"Drift Snapshot"` of your live host edits into the `install/.git` history (and backs up overwritten files during delivery) so your discarded host edits remain recoverable in Git history, then proceeds with deployment.
 
-### Step 3: Delta Staging (`Primitive 4: stage`)
-* Sequences targeted packages in **topological dependency order** (Kahn's algorithm) so prerequisites always stage and deploy before dependents.
+### Step 3: Delta Staging (`drift stage`)
+* Sequences targeted packages in dependency order so prerequisites always stage and deploy before dependents.
 * Computes file deltas between `render/<pkg>/` and `install/<pkg>/`, mirroring updated payload and deployment control-plane metadata (`.drift/drift_package.toml`, `.drift/.drift_ignore`, `.drift/hooks/`) 1:1 into `install/<pkg>/` while excluding render-only cache and intermediate artifacts (`.drift/render_lock.json`, `.drift/render/`). Only packages with substantive changes are marked `"staged"` in `install/state.toml` and require hook validation or host delivery.
 
-### Step 4: Physical Host Delivery (`Primitive 5: apply`)
+### Step 4: Physical Host Delivery (`drift apply`)
 * Identifies packages requiring host delivery (packages with staged file/hook/config changes, packages not yet in `"installed"` state, or all targeted packages when `--reinstall` is passed).
 * Runs pre-flight collision, permission, cross-package ownership, and `sudo` escalation checks **before** touching the host.
-* For each package in topological order:
+* For each package in dependency order:
   1. Executes `pre_install` (first-time) or `pre_update` (update) hook.
   2. Delivers relative symlinks (`install_method = "symlink"`) or physical copies (`install_method = "copy"`), recording every mutation to `backup/<pkg>/wal/actions.json`, backing up untracked colliding host files to `backup/<pkg>/overwritten/`, and sweeping removed orphans to `backup/<pkg>/deleted/`.
   3. Executes `post_install` or `post_update` hook.
   4. Updates `install/state.toml` (`state = "installed"`, `deployed_files`, `target_directory`, `install_method`, `sudo`).
 * **Automatic Rollback on Failure**: If file delivery or a fatal installation hook fails, Drift evaluates the 3-tier rollback policy (`--rollback` → `[settings] rollback` → `[package] auto_rollback`) and automatically rolls back the batch if enabled (see `drift help rollback`).
 
-### Step 5: State Database Commit (`Primitive 6: install-commit`)
+### Step 5: State Database Commit (`drift install-commit`)
 * Commits the updated `install/<pkg>/` files and `install/state.toml` into `install/.git` and clears completed `backup/<pkg>/wal/` logs.
 
 ### Optional Post-Step: Garbage Collection (`--gc`)
-* If `--gc` is passed, Drift runs `Primitive 9: gc` to automatically uninstall any previously installed packages that are now disabled in `drift_workspace.toml`, deleted from `src/`, or configured with `enable_install = false`.
+* If `--gc` is passed, Drift runs `drift gc` to automatically uninstall any previously installed packages that are now disabled in `drift_workspace.toml`, deleted from `src/`, or configured with `enable_install = false`.
 * If `--gc` is omitted and disabled packages are still installed on the host, Drift prints a non-destructive reminder hint at the end of deployment.
 
 ---
 
 ## 🧭 `drift deploy` vs. `drift apply` vs. `drift plan`
 
-| Command | What It Does | When to Use It |
+| Command | Pipeline Scope | Best For |
 | :--- | :--- | :--- |
-| **`drift deploy [pkgs]`** | Runs the full **Render → Sentinel Audit → Stage → Apply → Commit** pipeline. | **99% of daily workflows**: after editing templates, variables, configs, or enabling packages. |
-| **`drift plan [pkgs]`** (or `drift deploy --dry-run`) | Refreshes `render/` (uncommitted) and previews the exact staging, host delivery, and hook plan without touching `install/` or the host. | Before deploying complex changes, new packages, or template refactors. |
-| **`drift apply [pkgs]`** | Low-level primitive: deploys files **already staged in `install/`** to the host without re-rendering `src/` or staging `render/`. | Advanced recovery or step-by-step manual pipeline debugging (`render` → `stage` → `apply`). |
+| **`drift deploy`** | `render → audit → stage → apply → commit` | Daily updates |
+| **`drift plan`** | `render → preview stage & apply` | Safe dry-run preview |
+| **`drift apply`** | `apply` already-staged `install/` | Step-by-step recovery |
+
+* **`drift plan [pkgs]`** (same as `drift deploy --dry-run`): Leaves `install/` and host files untouched.
+* **`drift apply [pkgs]`**: Does **not** re-render `src/` or stage `render/`. Use `drift deploy` after editing templates or configs.
 
 > **Tip — Why `drift install` Is Not a Command:** In Drift, `install/` is the name of the Zone 3 state database directory. Use **`drift deploy`** for end-to-end installation and updates, or **`drift apply`** for low-level delivery from `install/`.
 

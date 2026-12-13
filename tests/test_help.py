@@ -21,6 +21,19 @@ class TestHelpDocs(unittest.TestCase):
         self.assertEqual(get_help_page("overall"), overall)
         self.assertEqual(get_help_page("overview"), overall)
 
+        # quickstart
+        quickstart = get_help_page("quickstart")
+        self.assertIn("Drift 5-Minute Quickstart (`drift help quickstart`)", quickstart)
+        self.assertIn("drift init", quickstart)
+        self.assertIn("drift add zsh ~/.zshrc", quickstart)
+        self.assertIn("drift adopt zsh", quickstart)
+
+        # hooks
+        hooks_doc = get_help_page("hooks")
+        self.assertIn("Package Lifecycle & Custom Hooks (`drift help hooks`)", hooks_doc)
+        self.assertIn("[hooks.custom.reload]", hooks_doc)
+        self.assertIn("[hooks.windows]", hooks_doc)
+
         # package
         pkg = get_help_page("package")
         self.assertIn("The 'Package' Concept in Drift", pkg)
@@ -114,6 +127,8 @@ class TestHelpDocs(unittest.TestCase):
         fcd = get_help_page("fcd")
         ignore = get_help_page("ignore")
         env_doc = get_help_page("env")
+        quickstart = get_help_page("quickstart")
+        hooks_doc = get_help_page("hooks")
 
         # package config aliases
         for alias in ("package_config", "pkg_config", "package-config", "pkg-config", "drift_package", "drift_package_toml", "package.toml", "pkg.toml"):
@@ -126,13 +141,17 @@ class TestHelpDocs(unittest.TestCase):
         # other topic aliases
         self.assertEqual(get_help_page("arch"), overall)
         self.assertEqual(get_help_page("intro"), overall)
+        for alias in ("start", "getting-started", "getting_started", "tutorial", "guide", "newbie"):
+            self.assertEqual(get_help_page(alias), quickstart, f"Alias '{alias}' failed to resolve to quickstart")
         self.assertEqual(get_help_page("apply"), install)
         self.assertEqual(get_help_page("staging"), install)
         self.assertEqual(get_help_page("deployment"), deploy)
         self.assertEqual(get_help_page("ws"), workspace)
         self.assertEqual(get_help_page("secrets"), workspace)
         self.assertEqual(get_help_page("check"), health)
-        self.assertEqual(get_help_page("hooks"), health)
+        self.assertEqual(get_help_page("probe"), health)
+        for alias in ("hook", "hooks", "lifecycle", "lifecycle_hooks", "lifecycle-hooks", "custom_hooks", "custom-hooks"):
+            self.assertEqual(get_help_page(alias), hooks_doc, f"Alias '{alias}' failed to resolve to hooks")
         for alias in ("auto_rollback", "auto-rollback", "wal", "recovery"):
             self.assertEqual(get_help_page(alias), rollback, f"Alias '{alias}' failed to resolve to rollback")
         self.assertEqual(get_help_page("migrate"), clone)
@@ -147,12 +166,15 @@ class TestHelpDocs(unittest.TestCase):
         with self.assertRaises(ValueError) as context:
             get_help_page("invalid_topic")
         self.assertIn("Unknown help topic: 'invalid_topic'", str(context.exception))
+        self.assertIn("'quickstart'", str(context.exception))
+        self.assertIn("'hooks'", str(context.exception))
         self.assertIn("'fcd'", str(context.exception))
         self.assertIn("'ignore'", str(context.exception))
         self.assertIn("'workspace'", str(context.exception))
         self.assertIn("'deploy'", str(context.exception))
         self.assertIn("'rollback'", str(context.exception))
         self.assertIn("'env'", str(context.exception))
+        self.assertIn("drift help --list", str(context.exception))
 
     @patch("sys.stdout.isatty")
     def test_print_help_document_falls_back_to_print_when_not_tty(self, mock_isatty) -> None:
@@ -301,13 +323,50 @@ class TestHelpDocs(unittest.TestCase):
             mock_pager.assert_called_once()
             self.assertIn("Environment Variables, Facts & Execution Scoping", mock_pager.call_args.args[0])
 
+    def test_cli_help_list_and_new_topics_dual_backends(self) -> None:
+        """Verifies `drift help --list` / `-l`, `quickstart`, and `hooks` across both Typer and Argparse backends."""
+        from drift.cli.help_docs import HELP_TOPIC_GROUPS
+        from drift.cli.schema import HELP_TOPICS
+
+        # Schema HELP_TOPICS and categorized HELP_TOPIC_GROUPS stay strictly synchronized
+        schema_names = {c.value for c in HELP_TOPICS}
+        grouped_names = {name for _cat, entries in HELP_TOPIC_GROUPS for name, _desc in entries}
+        self.assertEqual(schema_names, grouped_names)
+
+        with patch("sys.stdout", StringIO()) as out_typer:
+            main(["help", "--list"])
+            typer_text = out_typer.getvalue()
+            self.assertIn("Getting Started:", typer_text)
+            self.assertIn("quickstart", typer_text)
+            self.assertIn("hooks", typer_text)
+
+        with patch("sys.stdout", StringIO()) as out_argparse:
+            run_argparse_cli(["help", "-l"])
+            self.assertEqual(out_argparse.getvalue(), typer_text)
+
+        with patch("sys.stdout.isatty", return_value=False):
+            for topic, expected in (
+                ("quickstart", "Drift 5-Minute Quickstart"),
+                ("hooks", "Package Lifecycle & Custom Hooks"),
+            ):
+                with patch("sys.stdout", StringIO()) as out_t:
+                    main(["help", topic])
+                    self.assertIn(expected, out_t.getvalue())
+                with patch("sys.stdout", StringIO()) as out_a:
+                    run_argparse_cli(["help", topic])
+                    self.assertIn(expected, out_a.getvalue())
+
     def test_all_help_docs_are_terminal_friendly_markdown(self) -> None:
-        """Guards against raw LaTeX arrows and GitHub-only alert markers across all help_docs/*.md manuals."""
+        """Guards against raw LaTeX arrows, GitHub alerts, leaked internal symbols, and overly wide tables across help_docs/*.md."""
         import re
         from pathlib import Path
         from drift.cli.help_docs import HELP_TOPIC_ALIASES
 
-        bad_pattern = re.compile(r"\\rightarrow|\\leftarrow|\[!(?:NOTE|TIP|WARNING|IMPORTANT|CAUTION)\]")
+        bad_pattern = re.compile(
+            r"\\rightarrow|\\leftarrow|\[!(?:NOTE|TIP|WARNING|IMPORTANT|CAUTION)\]"
+            r"|\(F\d+\)|repair_drift_workspace|assert_required_package_dependencies_exist"
+            r"|assert_no_broken_dependencies_on_uninstall"
+        )
         help_dir = Path(__file__).resolve().parent.parent / "src" / "drift" / "cli" / "help_docs"
         md_files = sorted(help_dir.glob("*.md"))
         self.assertTrue(md_files)
@@ -315,8 +374,15 @@ class TestHelpDocs(unittest.TestCase):
             text = md_file.read_text(encoding="utf-8")
             self.assertIsNone(
                 bad_pattern.search(text),
-                f"{md_file.name} contains terminal-unfriendly LaTeX or GitHub Alert syntax",
+                f"{md_file.name} contains terminal-unfriendly syntax or leaked internal identifiers",
             )
+            for idx, line in enumerate(text.splitlines(), start=1):
+                if line.strip().startswith("|"):
+                    self.assertLessEqual(
+                        len(line),
+                        100,
+                        f"{md_file.name}:{idx} Markdown table row is too wide ({len(line)} chars) for 80-col terminals",
+                    )
         # Every canonical topic in HELP_TOPIC_ALIASES loads cleanly
         for stem in sorted(set(HELP_TOPIC_ALIASES.values())):
             self.assertTrue(get_help_page(stem).strip())

@@ -299,16 +299,16 @@ AWS_PROFILE="production"
 ```
 
 ### 2. Six-Tier Variable Precedence Model
-During variable stitching, template rendering, and lifecycle hook execution, variables resolve according to a strict 6-tier precedence order (highest priority wins):
+During variable resolution, template rendering, and hook execution, highest tier wins (within each tier, **Package** beats **Workspace**; run `drift help env` for full details):
 
-| Tier | Level | Scope & Description |
-| :---: | :--- | :--- |
-| **Tier 1** | **Override** | Forced override variables: Package `[env.override]` > Workspace `[env.override]`. |
-| **Tier 2** | **Facts** | Authoritative system/package facts: Package facts (`drift_package_*`) > System facts (`drift_*`). |
-| **Tier 3** | **CLI & Ambient** | Process environment variables and CLI overrides (`os.environ`). |
-| **Tier 4** | **Secrets** | Declarative credentials: Package `[env.secrets]` > Workspace `[env.secrets]` > `config/secrets.env`. |
-| **Tier 5** | **Default** | Standard baseline defaults: Package `[env.default]` > Workspace `[env.default]`. |
-| **Tier 6** | **Fallback** | Soft fallback defaults: Package `[env.fallback]` > Workspace `[env.fallback]`. |
+| Tier | Name | Primary Source | Beats Host? |
+| :---: | :--- | :--- | :---: |
+| **1** | Override | `[env.override]` | Yes |
+| **2** | Facts | `drift_*` / `drift_package_*` | Yes |
+| **3** | Ambient | Host `os.environ` / CLI | Base |
+| **4** | Secrets | `[env.secrets]`, `secrets.env` | No |
+| **5** | Default | `[env.default]` | No |
+| **6** | Fallback | `[env.fallback]` | No |
 
 ### 3. Clean-Room Transient Execution (Explicit `env=` Passing)
 * When Drift compiles templates or executes lifecycle hooks, it passes a resolved read-only environment dictionary explicitly (`env=`) to built-in engines and child subprocesses without mutating process-global `os.environ` (or omits it for external render engines with `use_env = false`).
