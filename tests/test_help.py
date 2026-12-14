@@ -30,9 +30,11 @@ class TestHelpDocs(unittest.TestCase):
 
         # hooks
         hooks_doc = get_help_page("hooks")
-        self.assertIn("Package Lifecycle & Custom Hooks (`drift help hooks`)", hooks_doc)
+        self.assertIn("Package Lifecycle, Custom & Python Hooks (`drift help hooks`)", hooks_doc)
         self.assertIn("[hooks.custom.reload]", hooks_doc)
         self.assertIn("[hooks.windows]", hooks_doc)
+        self.assertIn("configure_workspace(context)", hooks_doc)
+        self.assertIn("configure_package(context)", hooks_doc)
 
         # package
         pkg = get_help_page("package")
@@ -42,6 +44,9 @@ class TestHelpDocs(unittest.TestCase):
         # src
         src = get_help_page("src")
         self.assertIn("Declarative Source Directory: `src/`", src)
+        self.assertIn("dot-` Prefix Translation", src)
+        self.assertIn(".drift_keep", src)
+        self.assertIn(".drift_ignore", src)
 
         # render
         render = get_help_page("render")
@@ -150,7 +155,20 @@ class TestHelpDocs(unittest.TestCase):
         self.assertEqual(get_help_page("secrets"), workspace)
         self.assertEqual(get_help_page("check"), health)
         self.assertEqual(get_help_page("probe"), health)
-        for alias in ("hook", "hooks", "lifecycle", "lifecycle_hooks", "lifecycle-hooks", "custom_hooks", "custom-hooks"):
+        for alias in (
+            "hook",
+            "hooks",
+            "lifecycle",
+            "lifecycle_hooks",
+            "lifecycle-hooks",
+            "custom_hooks",
+            "custom-hooks",
+            "python",
+            "python_hooks",
+            "python-hooks",
+            "drift_workspace.py",
+            "drift_package.py",
+        ):
             self.assertEqual(get_help_page(alias), hooks_doc, f"Alias '{alias}' failed to resolve to hooks")
         for alias in ("auto_rollback", "auto-rollback", "wal", "recovery"):
             self.assertEqual(get_help_page(alias), rollback, f"Alias '{alias}' failed to resolve to rollback")
@@ -347,7 +365,7 @@ class TestHelpDocs(unittest.TestCase):
         with patch("sys.stdout.isatty", return_value=False):
             for topic, expected in (
                 ("quickstart", "Drift 5-Minute Quickstart"),
-                ("hooks", "Package Lifecycle & Custom Hooks"),
+                ("hooks", "Package Lifecycle, Custom & Python Hooks"),
             ):
                 with patch("sys.stdout", StringIO()) as out_t:
                     main(["help", topic])

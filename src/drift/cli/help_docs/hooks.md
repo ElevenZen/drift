@@ -1,6 +1,8 @@
-# 🪝 Package Lifecycle & Custom Hooks (`drift help hooks`)
+# 🪝 Package Lifecycle, Custom & Python Hooks (`drift help hooks`)
 
-Hooks let a package run shell scripts, Python scripts, or system commands at specific points in its lifecycle—or on demand via `drift hook`.
+Drift supports two complementary kinds of hooks:
+1. **Command / Lifecycle Hooks (`[hooks]`)** — Shell scripts, Python scripts, or system binaries triggered at package lifecycle milestones or on demand via `drift hook`.
+2. **Dynamic Python Preprocessor Hooks (`drift_workspace.py` & `drift_package.py`)** — Programmatic Python functions that transform raw TOML configuration dictionaries in memory before variable stitching (ideal for host-driven logic and remote secret vaults).
 
 ---
 
@@ -111,9 +113,87 @@ drift uninstall my_app --force --no-hooks
 
 ---
 
+## 6. Dynamic Python Preprocessor Hooks (`drift_workspace.py` & `drift_package.py`)
+
+When static TOML and `${VAR}` stitching are not enough—such as dynamically selecting packages per hostname or fetching credentials from remote vaults (`op`, `bw`, Vault, AWS Secrets Manager)—use a Python preprocessor hook.
+
+### Execution Model & Pipeline Position
+1. Drift merges `*.toml` + `*.local.toml` into a raw configuration dictionary.
+2. Drift executes `configure_workspace(context)` or `configure_package(context)` **before** `[env.*]` topological stitching and cross-section `${VAR}` interpolation.
+3. Execution is strictly **clean-room**: `os.environ` is never mutated. Values injected into `context.config["env"]` participate in 6-tier resolution and template interpolation automatically.
+
+### Workspace vs. Package Python Hooks
+
+| Aspect | Workspace Hook | Package Hook |
+| :--- | :--- | :--- |
+| **Default File** | `config/drift_workspace.py` | `src/<pkg>/drift_package.py` |
+| **Custom Path Key** | `[workspace] hook_file` | `[package] hook_file` |
+| **Entry Function** | `configure_workspace(context)` | `configure_package(context)` |
+| **Context Type** | `WorkspaceHookContext` | `PackageHookContext` |
+
+**Shared `context` attributes**:
+* `context.config` — Mutable raw merged TOML dictionary (`Dict[str, Any]`).
+* `context.env` / `context.get_env(key, default=None)` — In-memory environment snapshot (exact lookup on Unix; case-insensitive on Windows).
+* `context.facts` and shortcuts `context.os`, `context.arch`, `context.distro`, `context.hostname`, `context.user`.
+
+**Scope-specific `context` attributes**:
+* `WorkspaceHookContext`: `context.drift_root` (`Path`), `context.discovered_packages` (`List[str]`).
+* `PackageHookContext`: `context.package_name`, `context.package_dir` (`Path`), `context.workspace_config`, `context.package_facts`.
+
+### Example: `config/drift_workspace.py`
+
+```python
+from __future__ import annotations
+from typing import TYPE_CHECKING, Any, Dict
+
+if TYPE_CHECKING:
+    from drift.hooks import WorkspaceHookContext
+
+
+def configure_workspace(context: WorkspaceHookContext) -> Dict[str, Any]:
+    cfg = context.config
+
+    # Inject OS-specific defaults or fetch remote vault tokens into [env.secrets]
+    env_default = cfg.setdefault("env", {}).setdefault("default", {})
+    if context.os == "darwin":
+        env_default["HOMEBREW_PREFIX"] = "/opt/homebrew"
+
+    # Toggle packages dynamically based on host facts
+    enable = cfg.setdefault("packages", {}).setdefault("enable", {})
+    enable["cuda_tools"] = context.os == "linux" and "gpu" in context.hostname
+    enable["macos_apps"] = context.os == "darwin"
+    return cfg
+```
+
+### Example: `src/my_app/drift_package.py`
+
+```python
+from __future__ import annotations
+from typing import TYPE_CHECKING, Any, Dict
+
+if TYPE_CHECKING:
+    from drift.hooks import PackageHookContext
+
+
+def configure_package(context: PackageHookContext) -> Dict[str, Any]:
+    cfg = context.config
+    pkg = cfg.setdefault("package", {})
+
+    if context.os == "darwin":
+        pkg["target_directory"] = "~/Library/Application Support/my_app"
+
+    # Values injected into [env.*] participate in stitching and secret masking
+    env_override = cfg.setdefault("env", {}).setdefault("override", {})
+    env_override["APP_MODE"] = "prod" if "prod" in context.hostname else "dev"
+    return cfg
+```
+
+---
+
 ## 📚 Related Documentation
 
 * `drift help health` — Runtime health probes (`drift health`) and exit codes.
 * `drift help env` — 6-tier variables, runtime hook facts, and Windows/Unix rules.
 * `drift help rollback` — How fatal hook failures interact with automatic rollback.
 * `drift help drift_package.toml` — Complete package configuration reference.
+* `drift help drift_workspace.toml` — Complete workspace configuration reference.

@@ -60,7 +60,7 @@ HELP_TOPIC_GROUPS: Tuple[Tuple[str, Tuple[Tuple[str, str], ...]], ...] = (
         "Configuration & Scripting",
         (
             ("env", "6-tier environment model, built-in facts, and OS rules"),
-            ("hooks", "Lifecycle hooks, custom hooks, cwd, and timeouts"),
+            ("hooks", "Lifecycle, custom, and Python hooks, cwd, and timeouts"),
             ("drift_package.toml", "Package-level configuration reference"),
             ("drift_workspace.toml", "Workspace-level configuration reference"),
             ("fcd", "Fully-Controlled Directories and untracked file tracking"),
@@ -184,7 +184,7 @@ HELP_TOPIC_ALIASES = {
     "secrets": "workspace",
     "secrets.env": "workspace",
 
-    # lifecycle and custom hooks
+    # lifecycle, custom, and dynamic Python hooks
     "hooks": "hooks",
     "hook": "hooks",
     "lifecycle": "hooks",
@@ -192,6 +192,11 @@ HELP_TOPIC_ALIASES = {
     "lifecycle-hooks": "hooks",
     "custom_hooks": "hooks",
     "custom-hooks": "hooks",
+    "python": "hooks",
+    "python_hooks": "hooks",
+    "python-hooks": "hooks",
+    "drift_workspace.py": "hooks",
+    "drift_package.py": "hooks",
 
     # runtime health checks
     "health": "health",

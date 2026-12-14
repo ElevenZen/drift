@@ -145,6 +145,6 @@ A package traverses four decoupled architectural layers:
 ## 📚 Where to Go Next
 
 *   **Detailed Configuration Syntax**: Run `drift help drift_package.toml` (or `drift help package_config`) for a comprehensive line-by-line guide to all TOML configuration options, sub-tables, and code examples.
-*   **Lifecycle Hooks Matrix**: For the complete Lifecycle Hooks Matrix, execution stages, and hook environment parameters, see `drift help drift_package.toml`.
+*   **Lifecycle Hooks Matrix & Python Hooks**: For the complete Lifecycle Hooks Matrix, `drift_hooks/`, custom hooks, and `drift_package.py`, see `drift help hooks`.
 *   **Workspace-Level Controls**: Run `drift help drift_workspace.toml` (or `drift help workspace_config`) to learn how to toggle packages per machine and manage global render engines.
 *   **Runtime Health Probes**: Run `drift help health` to learn about health probe checks and verification commands.

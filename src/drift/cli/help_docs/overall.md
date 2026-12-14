@@ -98,7 +98,7 @@ drift adopt [pkgs]     # Backport live host edits into src/ templates
 
 ### Configuration & Scripting
 * `drift help env` — 6-tier environment model, built-in facts, secrets, and OS rules.
-* `drift help hooks` — Lifecycle hooks, custom hooks, `cwd`, and timeouts.
+* `drift help hooks` — Lifecycle hooks, custom hooks, Python hooks, `cwd`, and timeouts.
 * `drift help drift_package.toml` — Complete package configuration reference.
 * `drift help drift_workspace.toml` — Complete workspace configuration reference.
 * `drift help fcd` — Fully-Controlled Directories and untracked file tracking.

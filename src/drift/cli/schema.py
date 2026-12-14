@@ -96,7 +96,7 @@ HELP_TOPICS: List[Choice] = [
     Choice("src", "Declarative source templates and dot-prefix rules"),
     Choice("render", "Sandbox rendering zone, compilers, and DAG pipelines"),
     Choice("env", "6-tier environment model, built-in facts, render/hook scoping, and OS rules"),
-    Choice("hooks", "Lifecycle hooks, custom hooks, Windows overrides, cwd, and timeout rules"),
+    Choice("hooks", "Lifecycle, custom, and Python hooks, Windows overrides, cwd, and timeout rules"),
     Choice("install", "State database mechanics, delta staging, and collision guards"),
     Choice("deploy", "End-to-end composite deployment pipeline, flags, and safeguards"),
     Choice("fcd", "Fully-Controlled Directories, wild file tracking, and adoption"),
