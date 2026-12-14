@@ -16,7 +16,7 @@ Pipeline Architecture:
             - Worklist Resolution (generate_import_worklist [Layer 2])
             - Global Conflict Assertion (assert_no_import_conflicts [Layer 2])
             - Plan Compilation (plan_add_resources [Layer 3])
-            -> Returns AddResourcePlan(package, drift_root, src_dir_to_render, target_base, actions, dry_run)
+            -> Returns AddResourcePlan(package, drift_root, source_directory, target_directory, actions, dry_run)
 
     2. Resource Import Execution (State-Mutating / Simulated):
         execute_add_resources(workspace_config, plan: AddResourcePlan) [Layer 4]
@@ -111,7 +111,7 @@ def resolve_package_import_context(
     )
     pkg_config: Optional[PackageConfig] = None
     src_dir_to_render = src_pkg_dir
-    target_base = workspace_config.default_target_path
+    target_directory = workspace_config.default_target_path
     render_engines = workspace_config.render_engine_configs
 
     if check_has_source_package_config(workspace_config, src_pkg_dir):
@@ -121,7 +121,7 @@ def resolve_package_import_context(
             dry_run=resolved_flags.dry_run,
         )
         src_dir_to_render = pkg_config.get_source_directory_to_render()
-        target_base = pkg_config.get_target_directory()
+        target_directory = pkg_config.get_target_directory()
         render_engines = pkg_config.get_render_engines()
 
     if pkg_config is not None:
@@ -130,7 +130,7 @@ def resolve_package_import_context(
             flags=resolved_flags,
         )
 
-    return src_dir_to_render, target_base.resolve(), render_engines
+    return src_dir_to_render, target_directory.resolve(), render_engines
 
 
 # =============================================================================
@@ -149,7 +149,7 @@ class ScopedPackageIgnore(IgnoreHandler):
 
 
 def resolve_single_import_worklist(
-    target_base: Path,
+    target_directory: Path,
     import_path: Path,
     ignore_handler: IgnoreHandler,
 ) -> List[Tuple[Path, Path]]:
@@ -158,12 +158,12 @@ def resolve_single_import_worklist(
     if not abs_import.exists():
         raise FileNotFoundError(f"Import path does not exist: {import_path.as_posix()}")
 
-    if not is_relative_to(abs_import, target_base):
+    if not is_relative_to(abs_import, target_directory):
         raise ValueError(
-            f"Import path '{abs_import.as_posix()}' is not inside package target directory '{target_base.as_posix()}'"
+            f"Import path '{abs_import.as_posix()}' is not inside package target directory '{target_directory.as_posix()}'"
         )
 
-    rel_root_target = abs_import.relative_to(target_base)
+    rel_root_target = abs_import.relative_to(target_directory)
     repo_prefix = decode_dot_prefix(rel_root_target)
     scoped_ignore = ScopedPackageIgnore(ignore_handler, repo_prefix)
 
@@ -185,13 +185,13 @@ def resolve_single_import_worklist(
 
 
 def generate_import_worklist(
-    target_base: Path,
+    target_directory: Path,
     import_paths: Sequence[Path],
     ignore_handler: IgnoreHandler,
 ) -> List[Tuple[Path, Path]]:
     """Generates a combined list of (absolute_source_path, target_relative_path) across all import paths."""
     return list(chain.from_iterable(
-            map(lambda path: resolve_single_import_worklist(target_base, path, ignore_handler),
+            map(lambda path: resolve_single_import_worklist(target_directory, path, ignore_handler),
                 import_paths)
         ))
 
@@ -255,23 +255,23 @@ def plan_resource_import(
 def plan_add_resources(
     package_name: str,
     drift_root: Path,
-    src_dir_to_render: Path,
-    target_base: Path,
+    source_directory: Path,
+    target_directory: Path,
     worklist: Sequence[Tuple[Path, Path]],
     dry_run: bool = False,
 ) -> AddResourcePlan:
     """Compiles the declarative import plan containing all planned resource import actions."""
     planned_actions: List[FileAction] = list(
         starmap(
-            lambda src, rel_tgt: plan_resource_import(src_dir_to_render, src, rel_tgt),
+            lambda src, rel_tgt: plan_resource_import(source_directory, src, rel_tgt),
             worklist,
         )
     )
     return AddResourcePlan(
         package=package_name,
         drift_root=drift_root,
-        src_dir_to_render=src_dir_to_render,
-        target_base=target_base,
+        source_directory=source_directory,
+        target_directory=target_directory,
         actions=planned_actions,
         dry_run=dry_run,
     )
@@ -301,12 +301,12 @@ def prepare_add_resources(
     effective_dry_run = dry_run or bool(when_not_none(flags, lambda f: f.dry_run))
     src_pkg_dir = assert_package_source_exists(workspace_config, package_name)
 
-    src_dir_to_render, target_base, render_engines = resolve_package_import_context(
+    src_dir_to_render, target_directory, render_engines = resolve_package_import_context(
         workspace_config, src_pkg_dir, flags=flags, dry_run=effective_dry_run
     )
     ignore_handler = DriftIgnore.load_from_dir(src_pkg_dir, is_source=True)
 
-    worklist = generate_import_worklist(target_base, import_paths, ignore_handler)
+    worklist = generate_import_worklist(target_directory, import_paths, ignore_handler)
 
     assert_no_import_conflicts(
         drift_root=workspace_config.drift_root,
@@ -318,8 +318,8 @@ def prepare_add_resources(
     return plan_add_resources(
         package_name=package_name,
         drift_root=workspace_config.drift_root,
-        src_dir_to_render=src_dir_to_render,
-        target_base=target_base,
+        source_directory=src_dir_to_render,
+        target_directory=target_directory,
         worklist=worklist,
         dry_run=effective_dry_run,
     )

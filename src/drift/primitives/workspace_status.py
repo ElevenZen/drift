@@ -157,7 +157,7 @@ def build_list_only_status(
     results: List[PackageStatus] = []
     for pkg in selected_pkgs:
         status = PackageStatus(
-            name=pkg,
+            package=pkg,
             template_status="UNKNOWN",
             system_status="UNKNOWN",
             pending_status="UNKNOWN",
@@ -222,7 +222,7 @@ def build_full_status(
     results: List[PackageStatus] = []
     overall = "CLEAN"
     for pkg in packages:
-        status = PackageStatus(name=pkg)
+        status = PackageStatus(package=pkg)
         results.append(status)
 
         pkg_state = state_registry.packages.get(pkg)

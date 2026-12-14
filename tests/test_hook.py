@@ -263,7 +263,7 @@ class TestPackageHook(unittest.TestCase):
                     package="pkg_a",
                     hook_name="prepare_source",
                     tier=PackageTier.SOURCE,
-                    pkg_tier_dir=self.src_pkg_dir,
+                    package_tier_dir=self.src_pkg_dir,
                 )
                 with self.assertRaises(SystemExit) as cm:
                     execute_hook(self.drift_root, "pkg_a", "prepare_source")
@@ -275,7 +275,7 @@ class TestPackageHook(unittest.TestCase):
                     package="pkg_a",
                     hook_name="prepare_source",
                     tier=PackageTier.SOURCE,
-                    pkg_tier_dir=self.src_pkg_dir,
+                    package_tier_dir=self.src_pkg_dir,
                     status="FAILED",
                     error_message="Fail",
                 )
@@ -432,9 +432,9 @@ class TestPackageHook(unittest.TestCase):
             ctx=ctx,
         )
 
-        # 1. resolve_execution_command returns (resolved_target, exec_cmd) with interpreter wrapper
-        resolved_target, exec_cmd = resolve_execution_command(hook_cmd, hook_name="test")
-        self.assertEqual(resolved_target, test_script.resolve())
+        # 1. resolve_execution_command returns (executable_path, exec_cmd) with interpreter wrapper
+        executable_path, exec_cmd = resolve_execution_command(hook_cmd, hook_name="test")
+        self.assertEqual(executable_path, test_script.resolve())
         self.assertEqual(exec_cmd, ["/bin/bash", test_script.resolve().as_posix()])
 
         # 2. execute_hook_spec executes without mutating test_script mode on disk
@@ -453,11 +453,13 @@ class TestPackageHook(unittest.TestCase):
         )
         self.assertEqual(res.status, "SUCCESS")
         self.assertEqual(len(res.steps), 1)
-        self.assertEqual(res.steps[0].resolved_target, test_script.resolve())
+        self.assertEqual(res.steps[0].executable_path, test_script.resolve())
         self.assertEqual(res.steps[0].command, ("/bin/bash", test_script.resolve().as_posix()))
         step_dict = res.steps[0].to_dict()
-        self.assertEqual(step_dict["resolved_target"], test_script.resolve().as_posix())
+        self.assertEqual(step_dict["executable_path"], test_script.resolve().as_posix())
         self.assertEqual(step_dict["command"], ["/bin/bash", test_script.resolve().as_posix()])
+        res_dict = res.to_dict()
+        self.assertEqual(res_dict["package_tier_dir"], spec.pkg_tier_dir.as_posix())
         # Ensure disk mode remained 0644 (not mutated during execution)
         self.assertFalse(bool(test_script.stat().st_mode & 0o111))
 
@@ -2944,8 +2946,8 @@ post_render = "drift_hooks/dyn_post.sh"
         self.assertEqual(res_live.status, "SUCCESS")
         self.assertEqual(res_live.stdout.strip(), "hi")
 
-    def test_hook_result_hook_path_uses_resolved_target_across_interpreter_wrappers(self) -> None:
-        """Verifies HookResult.hook_path returns resolved_target POSIX path(s) even when wrapped by an interpreter."""
+    def test_hook_result_hook_path_uses_executable_path_across_interpreter_wrappers(self) -> None:
+        """Verifies HookResult.hook_path returns executable_path POSIX path(s) even when wrapped by an interpreter."""
         from drift.core.constants import PackageTier
         from drift.models.workspace_models import CommandStepResult, HookResult
 
@@ -2962,10 +2964,10 @@ post_render = "drift_hooks/dyn_post.sh"
             package="pkg_hook",
             hook_name="health",
             tier=PackageTier.INSTALL,
-            pkg_tier_dir=tier_dir,
+            package_tier_dir=tier_dir,
             steps=[
                 CommandStepResult(
-                    resolved_target=script_a,
+                    executable_path=script_a,
                     command=("bash.exe", script_a.as_posix()),
                     cwd=script_a.parent,
                 )
@@ -2974,20 +2976,20 @@ post_render = "drift_hooks/dyn_post.sh"
         self.assertEqual(wrapped_res.hook_path, script_a.as_posix())
         self.assertEqual(wrapped_res.steps[0].display_command, f"bash.exe {script_a.as_posix()}")
 
-        # Multi-step wrapped hooks -> semicolon-joined resolved target POSIX paths
+        # Multi-step wrapped hooks -> semicolon-joined executable POSIX paths
         multi_res = HookResult(
             package="pkg_hook",
             hook_name="post_install",
             tier=PackageTier.INSTALL,
-            pkg_tier_dir=tier_dir,
+            package_tier_dir=tier_dir,
             steps=[
                 CommandStepResult(
-                    resolved_target=script_a,
+                    executable_path=script_a,
                     command=("bash.exe", script_a.as_posix(), "--flag"),
                     cwd=script_a.parent,
                 ),
                 CommandStepResult(
-                    resolved_target=script_b,
+                    executable_path=script_b,
                     command=("powershell.exe", "-NoProfile", "-File", script_b.as_posix()),
                     cwd=script_b.parent,
                 ),

@@ -445,7 +445,7 @@ Because this evaluation occurs **prior to payload template compilation**:
 * **Uninterrupted Workflow**: Remaining active packages continue to compile, stage, and deploy without failure.
 
 #### Hook Reference & Working Directory (`cwd`) Rules
-Drift executes package-internal scripts (`drift_hooks/*`, `INTERNAL_SCRIPT`) with `cwd = script_path.parent` (the directory containing the executed script) and external scripts or system `$PATH` commands (`EXTERNAL_SCRIPT` / `SYSTEM_BINARY`) with `cwd = pkg_tier_dir`, injecting all 6-tier environment variables (including host facts and package configs). The host target directory is accessible via `$drift_package_target_dir`.
+Drift executes package-internal scripts (`drift_hooks/*`, `INTERNAL_SCRIPT`) with `cwd = script_path.parent` (the directory containing the executed script) and external scripts or system `$PATH` commands (`EXTERNAL_SCRIPT` / `SYSTEM_BINARY`) with `cwd = package_tier_dir`, injecting all 6-tier environment variables (including host facts and package configs). The host target directory is accessible via `$drift_package_target_dir`.
 
 | Hook | Trigger Timing | Commands |
 | :--- | :--- | :--- |
@@ -461,7 +461,7 @@ Drift executes package-internal scripts (`drift_hooks/*`, `INTERNAL_SCRIPT`) wit
 | `health` | Runtime service health verification | `health` |
 
 > [!IMPORTANT]
-> **Hook Working Directory (`cwd`)**: Package-internal scripts (`drift_hooks/*`) execute with `cwd = script_path.parent`, allowing sibling helper scripts (e.g., `. ./helper.sh` or `. ./lib/utils.sh`) to be sourced naturally relative to the script regardless of execution stage (`src/`, `render/`, or `install/`). External script paths and `$PATH` binary commands execute with `cwd = pkg_tier_dir`. The destination target directory is accessible via `$drift_package_target_dir`.
+> **Hook Working Directory (`cwd`)**: Package-internal scripts (`drift_hooks/*`) execute with `cwd = script_path.parent`, allowing sibling helper scripts (e.g., `. ./helper.sh` or `. ./lib/utils.sh`) to be sourced naturally relative to the script regardless of execution stage (`src/`, `render/`, or `install/`). External script paths and `$PATH` binary commands execute with `cwd = package_tier_dir`. The destination target directory is accessible via `$drift_package_target_dir`.
 
 > [!TIP]
 > **Strict `drift_hooks/` Placement, Dependencies & Symlinks**:

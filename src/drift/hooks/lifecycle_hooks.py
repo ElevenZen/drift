@@ -381,7 +381,7 @@ def resolve_execution_command(
     hook_name: str,
     env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Path, List[str]]:
-    """Validates executable existence at runtime and builds (resolved_target, execution_command)."""
+    """Validates executable existence at runtime and builds (executable_path, execution_command)."""
     pkg = cmd.ctx.package_name
     if cmd.kind in (HookCommandKind.INTERNAL_SCRIPT, HookCommandKind.EXTERNAL_SCRIPT):
         target_path = assert_valid_hook_file(
@@ -490,7 +490,7 @@ def _fallback_command_target(cmd: HookCommand) -> Path:
 def _build_unresolvable_step_result(cmd: HookCommand, exc: HookExecutionError) -> CommandStepResult:
     """Builds a canonical exit-126 CommandStepResult when command/interpreter resolution fails."""
     return CommandStepResult(
-        resolved_target=_fallback_command_target(cmd),
+        executable_path=_fallback_command_target(cmd),
         command=(cmd.display_command,),
         cwd=cmd.cwd,
         exit_code=126,
@@ -590,7 +590,7 @@ def _execute_single_hook_command(
         fallback_target = _fallback_command_target(cmd)
         fallback_cmd = (fallback_target.as_posix(), *cmd.args)
         return CommandStepResult(
-            resolved_target=fallback_target,
+            executable_path=fallback_target,
             command=fallback_cmd,
             cwd=cmd_cwd,
             exit_code=124,
@@ -600,7 +600,7 @@ def _execute_single_hook_command(
         )
 
     try:
-        resolved_target, exec_cmd = resolve_execution_command(cmd=cmd, hook_name=spec.hook_name, env=env)
+        executable_path, exec_cmd = resolve_execution_command(cmd=cmd, hook_name=spec.hook_name, env=env)
     except HookExecutionError as exc:
         return _build_unresolvable_step_result(cmd, exc)
 
@@ -618,7 +618,7 @@ def _execute_single_hook_command(
         )
         duration_ms = (time.perf_counter() - step_start) * 1000
         return CommandStepResult(
-            resolved_target=resolved_target,
+            executable_path=executable_path,
             command=tuple(exec_cmd),
             cwd=cmd_cwd,
             exit_code=when_none(when_not_none(proc, lambda p: p.returncode), 0),
@@ -630,7 +630,7 @@ def _execute_single_hook_command(
         duration_ms = (time.perf_counter() - step_start) * 1000
         details = _extract_hook_failure_details(exc=exc, encoding=encoding)
         return CommandStepResult(
-            resolved_target=resolved_target,
+            executable_path=executable_path,
             command=tuple(exec_cmd),
             cwd=cmd_cwd,
             exit_code=details.exit_code,
@@ -695,7 +695,7 @@ def _handle_hook_spec_failure(
         package=pkg,
         hook_name=hook_name,
         tier=spec.tier,
-        pkg_tier_dir=spec.pkg_tier_dir,
+        package_tier_dir=spec.pkg_tier_dir,
         status="FAILED",
         steps=list(steps),
         error_message=err_msg,
@@ -750,7 +750,7 @@ def execute_hook_spec(
         package=spec.ctx.package_name,
         hook_name=spec.hook_name,
         tier=spec.tier,
-        pkg_tier_dir=spec.pkg_tier_dir,
+        package_tier_dir=spec.pkg_tier_dir,
         status="SUCCESS",
         steps=steps,
     )

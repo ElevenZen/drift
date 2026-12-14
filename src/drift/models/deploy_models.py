@@ -76,7 +76,7 @@ class DeployOptions(AlwaysTruthy):
 @dataclass
 class CompletedStep(SerializableModel):
     step_index: int
-    name: str
+    step_name: str
     status: str = "SUCCESS"
 
 
@@ -121,7 +121,7 @@ class RollbackResult(SerializableModel):
 @dataclass
 class PackageDeployPreview(SerializableModel):
     """Planned actions across all deployment stages for a single package."""
-    package_name: str
+    package: str
     drift_root: Path = field(repr=False, metadata={"serialize": False})
     reverse_sync_plan: Optional[PackageReverseSyncPlan] = None
     render_plan: Optional[PackageRenderResult] = None
@@ -181,7 +181,7 @@ class PackageDeployPreview(SerializableModel):
         ]
 
         status_str = f" [{', '.join(status_parts)}]"
-        lines = [f"📦 Package: {self.package_name}{status_str}"]
+        lines = [f"📦 Package: {self.package}{status_str}"]
 
         if self.error:
             lines.append(f"  ❌ Error: {self.error}")

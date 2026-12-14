@@ -498,7 +498,7 @@ def assemble_package_deploy_preview(
         )
 
     return PackageDeployPreview(
-        package_name=pkg,
+        package=pkg,
         drift_root=drift_root,
         reverse_sync_plan=reverse_sync_plan,
         render_plan=render_plan,

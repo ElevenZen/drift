@@ -80,7 +80,7 @@ Automate workflows at every milestone of package lifecycle with 10 event trigger
 *   `pre_uninstall` & `post_uninstall`: Triggers before and after unlinking or removing files.
 *   `health`: Runtime health probe hook executed during `drift health`.
 *   **Dedicated `drift_hooks/` Isolation**: Hook scripts live in `src/<pkg>/drift_hooks/`, compile into `.drift/hooks/`, and are completely isolated from host target deployments.
-*   **Working Directory (`cwd`)**: Internal scripts (`drift_hooks/*`) execute with `cwd = script_path.parent` (allowing relative sourcing of sibling helper scripts), while external scripts and `$PATH` binaries execute with `cwd = pkg_tier_dir`.
+*   **Working Directory (`cwd`)**: Internal scripts (`drift_hooks/*`) execute with `cwd = script_path.parent` (allowing relative sourcing of sibling helper scripts), while external scripts and `$PATH` binaries execute with `cwd = <package_tier_dir>` (`src/<pkg>`, `render/<pkg>`, or `install/<pkg>`).
 *   **User Space Execution**: All hooks execute as the normal user without sudo, preserving all 6 tiers of environment variables.
 
 ### 6. 🐍 Dynamic Python Preprocessor Hook (`drift_package.py`)

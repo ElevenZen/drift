@@ -457,7 +457,7 @@ class TestStageRepo(unittest.TestCase):
         # Call with target_pkgs as empty list []
         changes = run_primitive_4_stage_render_to_install(self.workspace_config, target_pkgs=[])
         self.assertEqual(len(changes), 1)
-        self.assertEqual(changes["pkg_a"].package_name, "pkg_a")
+        self.assertEqual(changes["pkg_a"].package, "pkg_a")
 
     def test_stage_newly_ignored_file_stays_the_same(self) -> None:
         """Verifies that if a tracked file in install/ becomes ignored, it stays untouched"""
@@ -966,7 +966,7 @@ class TestStageRepo(unittest.TestCase):
         plan = PackageStagePlan(package="test_pkg", drift_root=self.drift_root, actions=actions)
 
         self.assertEqual(plan.package, "test_pkg")
-        self.assertEqual(plan.package_name, "test_pkg")
+        self.assertFalse(hasattr(plan, "package_name"))
         self.assertEqual([a.dst_path for a in plan.created], [Path("/tmp/a.txt")])
         self.assertEqual([a.dst_path for a in plan.updated], [Path("/tmp/m.txt")])
         self.assertEqual([a.dst_path for a in plan.permissions_updated], [Path("/tmp/p.txt")])

@@ -65,7 +65,7 @@ class TestStatus(unittest.TestCase):
         
         self.assertEqual(len(results), 1)
         s = results[0]
-        self.assertEqual(s.name, pkg)
+        self.assertEqual(s.package, pkg)
         self.assertEqual(s.pending_status, "CLEAN")
 
     def test_status_modified_drifted_staged(self):
@@ -102,7 +102,7 @@ class TestStatus(unittest.TestCase):
         
         self.assertEqual(len(results), 1)
         s = results[0]
-        self.assertEqual(s.name, pkg)
+        self.assertEqual(s.package, pkg)
         self.assertEqual(s.template_status, "MODIFIED")
         self.assertEqual(s.system_status, "DRIFTED")
         self.assertEqual(s.pending_status, "STAGED")
@@ -274,7 +274,7 @@ class TestStatus(unittest.TestCase):
         self.assertEqual(diff.modified, [])
         self.assertEqual(diff.deleted, [])
 
-        pkg_status = PackageStatus(name=pkg, pending_status=status, pending_changes=diff)
+        pkg_status = PackageStatus(package=pkg, pending_status=status, pending_changes=diff)
         formatted = pkg_status.format_text()
         self.assertIn("(+1, ~0, -0 files)", formatted)
 

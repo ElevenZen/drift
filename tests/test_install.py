@@ -764,7 +764,7 @@ class TestInstallRepo(unittest.TestCase):
         res = config.hooks.trigger("post_install", flags=non_streaming)
         self.assertEqual(res.status, "SUCCESS")
         self.assertEqual(res.tier, PackageTier.INSTALL)
-        self.assertEqual(res.pkg_tier_dir, pkg_install_dir)
+        self.assertEqual(res.package_tier_dir, pkg_install_dir)
         self.assertEqual(len(res.steps), 2)
         self.assertTrue(res.steps[0].is_success)
         self.assertTrue(res.steps[1].is_success)

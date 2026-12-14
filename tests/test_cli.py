@@ -1219,7 +1219,12 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         self.assertEqual(payload["status"], "SUCCESS")
         self.assertEqual(payload["hook_name"], "reload")
         self.assertEqual(payload["tier"], "source")
+        self.assertEqual(payload["package_tier_dir"], pkg_a_dir.resolve().as_posix())
+        self.assertNotIn("pkg_tier_dir", payload)
         self.assertEqual(len(payload["steps"]), 2)
+        expected_compiled_hook = (Path(self.drift_root) / "render" / "pkg_a" / ".drift" / "hooks" / "reload.sh").resolve().as_posix()
+        self.assertEqual(payload["steps"][0]["executable_path"], expected_compiled_hook)
+        self.assertTrue(all("resolved_target" not in s for s in payload["steps"]))
         self.assertTrue(marker_file.is_file())
         self.assertEqual(
             marker_file.read_text(encoding="utf-8").strip(),
@@ -1339,7 +1344,7 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
                 hook_name="probe",
                 status="SKIPPED",
                 tier=PackageTier.SOURCE,
-                pkg_tier_dir=Path(self.drift_root) / "src" / "pkg_a",
+                package_tier_dir=Path(self.drift_root) / "src" / "pkg_a",
             )
             with (
                 patch("drift.hooks.trigger_hook.run_primitive_trigger_hook", return_value=skipped_res),

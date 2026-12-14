@@ -78,10 +78,6 @@ class PackageStagePlan(SerializableModel):
         return [a for a in self.actions if a.action_type == FileActionType.ENSURE_DIR]
 
     @property
-    def package_name(self) -> str:
-        return self.package
-
-    @property
     def skipped(self) -> List[FileAction]:
         return [a for a in self.actions if a.action_type == FileActionType.SKIP_IDENTICAL]
 

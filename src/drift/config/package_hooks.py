@@ -574,7 +574,7 @@ class PackageHooks(AlwaysTruthy):
                 package=self.package_name,
                 hook_name=hook_name,
                 tier=eff_tier,
-                pkg_tier_dir=self.ctx.tier_dir(eff_tier),
+                package_tier_dir=self.ctx.tier_dir(eff_tier),
             )
 
         active_spec = spec.with_overrides(tier=eff_tier, cwd=cwd)

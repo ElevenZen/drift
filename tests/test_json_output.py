@@ -181,8 +181,8 @@ class TestResultModels(unittest.TestCase):
         plan = AddResourcePlan(
             package="zsh",
             drift_root=ws_root,
-            src_dir_to_render=ws_root / "src/zsh",
-            target_base=host_home,
+            source_directory=ws_root / "src/zsh",
+            target_directory=host_home,
             actions=[
                 NormalFileAction(
                     action_type=FileActionType.CREATE_COPY,
@@ -204,6 +204,10 @@ class TestResultModels(unittest.TestCase):
         self.assertTrue(data["dry_run"])
         self.assertEqual(data["imported_files"], [zshrc_posix])
         self.assertEqual(data["plan"]["package"], "zsh")
+        self.assertEqual(data["plan"]["source_directory"], (ws_root / "src/zsh").as_posix())
+        self.assertEqual(data["plan"]["target_directory"], host_home.as_posix())
+        self.assertNotIn("src_dir_to_render", data["plan"])
+        self.assertNotIn("target_base", data["plan"])
         self.assertEqual(len(data["plan"]["actions"]), 1)
         self.assertEqual(data["plan"]["actions"][0]["src_path"], zshrc_posix)
         self.assertEqual(data["plan"]["actions"][0]["dst_path"], f"{ws_root.as_posix()}/src/zsh/dot-zshrc")
@@ -279,14 +283,17 @@ class TestCLIJsonOutput(TestCaseUtilityMixin, unittest.TestCase):
         self.assertEqual(res["command"], "status")
         self.assertIn("overall_status", res)
         self.assertIn("packages", res)
-        self.assertTrue(any(p["name"] == "pkg_a" for p in res["packages"]))
+        self.assertTrue(any(p["package"] == "pkg_a" for p in res["packages"]))
 
     def test_status_list_json(self) -> None:
+        self._run_cli_json(["-C", self.drift_root, "deploy", "pkg_a", "--json"])
         res = self._run_cli_json(["-C", self.drift_root, "status", "-l", "--json"])
         self.assertEqual(res["command"], "status")
         self.assertEqual(res["overall_status"], "UNKNOWN")
         self.assertTrue(res["list_only"])
         self.assertIn("packages", res)
+        self.assertTrue(any(p["package"] == "pkg_a" for p in res["packages"]))
+        self.assertTrue(all("name" not in p for p in res["packages"]))
 
     def test_diff_json(self) -> None:
         res = self._run_cli_json(["-C", self.drift_root, "diff", "--json"])
@@ -300,6 +307,8 @@ class TestCLIJsonOutput(TestCaseUtilityMixin, unittest.TestCase):
         self.assertIn("pkg_a", res["target_packages"])
         self.assertTrue(len(res["deployed_packages"]) > 0)
         self.assertTrue(len(res["completed_steps"]) > 0)
+        self.assertEqual(res["completed_steps"][0]["step_name"], "template_rendering")
+        self.assertTrue(all("name" not in step for step in res["completed_steps"]))
 
     def test_new_package_json(self) -> None:
         res = self._run_cli_json(["-C", self.drift_root, "new", "pkg_c", "--json"])

@@ -137,8 +137,8 @@ class AddResourcePlan(SerializableModel):
     """Declarative plan for importing host resources into a package source directory."""
     package: str
     drift_root: Path = field(repr=False, metadata={"serialize": False})
-    src_dir_to_render: Optional[Path] = None
-    target_base: Optional[Path] = None
+    source_directory: Optional[Path] = None
+    target_directory: Optional[Path] = None
     actions: List[FileAction] = field(default_factory=list)
     dry_run: bool = False
 
@@ -216,7 +216,7 @@ class AddResourceResult(SerializableModel):
 @dataclass
 class PackageStatus(SerializableModel):
     """Unified status and deployment metadata model for a single package."""
-    name: str
+    package: str
     enabled: bool = True
     state: str = "unknown"
     target_directory: Optional[str] = None
@@ -232,7 +232,7 @@ class PackageStatus(SerializableModel):
 
     def format_list_text(self) -> str:
         """Formats slim deployment metadata block for this package."""
-        lines = [f"Package: {self.name}"]
+        lines = [f"Package: {self.package}"]
         lines.append(f"  State:    {self.state}")
         if self.target_directory:
             lines.append(f"  Target:   {self.target_directory}")
@@ -246,7 +246,7 @@ class PackageStatus(SerializableModel):
 
     def format_text(self) -> str:
         """Formats the full status block for this package."""
-        lines = [f"Package: {self.name}"]
+        lines = [f"Package: {self.package}"]
         if self.state != "unknown":
             lines.append(f"  State:    {self.state}")
         if self.target_directory:
@@ -307,7 +307,7 @@ class StatusResult(SerializableModel):
         """Formats the human-readable workspace status output."""
         if not self.packages:
             return ""
-        pkg_names = [pkg.name for pkg in self.packages]
+        pkg_names = [pkg.package for pkg in self.packages]
         header = f"Enabled Packages: {', '.join(pkg_names)}\n"
         if self.list_only:
             body = "\n\n".join(pkg.format_list_text() for pkg in self.packages)
@@ -613,13 +613,12 @@ class CommandStepResult:
     """Self-contained execution outcome of a single HookCommand.
 
     Attributes:
-        resolved_target: Resolved hook script or binary Path (may differ from command[0]
+        executable_path: Resolved hook script or binary Path (may differ from command[0]
             when wrapped by a script interpreter such as powershell.exe or /bin/bash).
         command: Full execution command token sequence passed to the OS process.
         cwd: Working directory in which the command executed.
     """
-    # TODO: should we call it executable_path instead of resolved_target? It may be more clear to users.
-    resolved_target: Path
+    executable_path: Path
     command: Tuple[str, ...]
     cwd: Path
     exit_code: int = 0
@@ -639,7 +638,7 @@ class CommandStepResult:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "resolved_target": self.resolved_target.as_posix(),
+            "executable_path": self.executable_path.as_posix(),
             "command": list(self.command),
             "cwd": self.cwd.as_posix(),
             "exit_code": self.exit_code,
@@ -658,7 +657,7 @@ class HookResult(SerializableModel):
     package: str
     hook_name: str
     tier: PackageTier
-    pkg_tier_dir: Path
+    package_tier_dir: Path
     status: str = "SUCCESS"  # "SUCCESS", "SKIPPED", "FAILED"
     steps: List[CommandStepResult] = field(default_factory=list)
     error_message: Optional[str] = None
@@ -694,11 +693,11 @@ class HookResult(SerializableModel):
 
     @property
     def hook_path(self) -> Optional[str]:
-        """POSIX path(s) of the resolved hook target(s) derived from executed steps."""
+        """POSIX path(s) of the resolved hook executable(s) derived from executed steps."""
         return branch(
             not self.steps,
             lambda: None,
-            lambda: "; ".join(map(lambda s: s.resolved_target.as_posix(), self.steps)),
+            lambda: "; ".join(map(lambda s: s.executable_path.as_posix(), self.steps)),
         )
 
     @classmethod
@@ -707,14 +706,14 @@ class HookResult(SerializableModel):
         package: str,
         hook_name: str,
         tier: PackageTier,
-        pkg_tier_dir: Path,
+        package_tier_dir: Path,
     ) -> HookResult:
         """Constructs a HookResult with status SKIPPED."""
         return cls(
             package=package,
             hook_name=hook_name,
             tier=tier,
-            pkg_tier_dir=pkg_tier_dir,
+            package_tier_dir=package_tier_dir,
             status="SKIPPED",
         )
 
@@ -725,7 +724,7 @@ class HookResult(SerializableModel):
             package=spec.ctx.package_name,
             hook_name=spec.hook_name,
             tier=spec.tier,
-            pkg_tier_dir=spec.pkg_tier_dir,
+            package_tier_dir=spec.pkg_tier_dir,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -735,7 +734,7 @@ class HookResult(SerializableModel):
             "hook_name": self.hook_name,
             "status": self.status,
             "tier": self.tier.value,
-            "pkg_tier_dir": self.pkg_tier_dir.as_posix(),
+            "package_tier_dir": self.package_tier_dir.as_posix(),
             "exit_code": self.exit_code,
             "duration_ms": self.duration_ms,
             "stdout": self.stdout,

@@ -91,8 +91,8 @@ class TestPackageDeployPreview(unittest.TestCase):
         self.drift_root = Path("/workspace").resolve()
 
     def test_empty_preview(self) -> None:
-        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root)
-        self.assertEqual(preview.package_name, "nvim")
+        preview = PackageDeployPreview(package="nvim", drift_root=self.drift_root)
+        self.assertEqual(preview.package, "nvim")
         self.assertFalse(preview.has_changes)
         self.assertIsNone(preview.error)
         self.assertIsNone(preview.error_message)
@@ -110,7 +110,7 @@ class TestPackageDeployPreview(unittest.TestCase):
                 )
             ],
         )
-        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root, render_plan=render_res)
+        preview = PackageDeployPreview(package="nvim", drift_root=self.drift_root, render_plan=render_res)
         self.assertTrue(preview.has_changes)
 
     def test_has_changes_with_stage_actions(self) -> None:
@@ -125,7 +125,7 @@ class TestPackageDeployPreview(unittest.TestCase):
                 )
             ],
         )
-        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root, stage_plan=stage_plan)
+        preview = PackageDeployPreview(package="nvim", drift_root=self.drift_root, stage_plan=stage_plan)
         self.assertTrue(preview.has_changes)
 
     def test_has_changes_with_install_actions(self) -> None:
@@ -141,7 +141,7 @@ class TestPackageDeployPreview(unittest.TestCase):
                 )
             ],
         )
-        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root, install_plan=install_plan)
+        preview = PackageDeployPreview(package="nvim", drift_root=self.drift_root, install_plan=install_plan)
         self.assertTrue(preview.has_changes)
 
     def test_has_no_changes_when_only_skip_identical(self) -> None:
@@ -244,7 +244,7 @@ class TestPackageDeployPreview(unittest.TestCase):
         self.assertFalse(uninstall_plan.has_mutations)
 
         preview = PackageDeployPreview(
-            package_name="nvim",
+            package="nvim",
             drift_root=self.drift_root,
             render_plan=render_res,
             stage_plan=stage_plan,
@@ -266,7 +266,7 @@ class TestPackageDeployPreview(unittest.TestCase):
 
     def test_error_object_preservation(self) -> None:
         err = RenderError("syntax error in template: line 42")
-        preview = PackageDeployPreview(package_name="nvim", drift_root=self.drift_root, error=err)
+        preview = PackageDeployPreview(package="nvim", drift_root=self.drift_root, error=err)
         self.assertIs(preview.error, err)
         self.assertIsInstance(preview.error, RenderError)
         self.assertEqual(preview.error_type, "RenderError")
@@ -288,9 +288,9 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
             ],
         )
         self.err = RenderError("Engine failed")
-        self.p1 = PackageDeployPreview(package_name="zsh", drift_root=self.drift_root, render_plan=self.render_res)
-        self.p2 = PackageDeployPreview(package_name="tmux", drift_root=self.drift_root, error=self.err)
-        self.p3 = PackageDeployPreview(package_name="git", drift_root=self.drift_root)
+        self.p1 = PackageDeployPreview(package="zsh", drift_root=self.drift_root, render_plan=self.render_res)
+        self.p2 = PackageDeployPreview(package="tmux", drift_root=self.drift_root, error=self.err)
+        self.p3 = PackageDeployPreview(package="git", drift_root=self.drift_root)
 
     def test_alias_equality(self) -> None:
         self.assertIs(DeployPreview, WorkspaceDeployPreview)
@@ -346,6 +346,8 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         self.assertEqual(dict_output["command"], "plan")
         self.assertEqual(dict_output["packages_install_order"], ["zsh", "tmux", "git"])
         self.assertIn("zsh", dict_output["package_previews"])
+        self.assertEqual(dict_output["package_previews"]["zsh"]["package"], "zsh")
+        self.assertNotIn("package_name", dict_output["package_previews"]["zsh"])
         self.assertEqual(dict_output["drift_warnings"]["zsh"], "1 file modified on host")
         self.assertEqual(len(dict_output["global_errors"]), 1)
         self.assertIn("test collision error", dict_output["global_errors"][0])
@@ -355,7 +357,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         self.assertEqual(parsed["command"], "plan")
         self.assertEqual(parsed["status"], "SUCCESS")
         self.assertEqual(parsed["packages_install_order"], ["zsh", "tmux", "git"])
-        self.assertEqual(parsed["package_previews"]["tmux"]["error"], "test cycle error") if False else None
+        self.assertEqual(parsed["package_previews"]["zsh"]["package"], "zsh")
         self.assertIn("Engine failed", parsed["package_previews"]["tmux"]["error"])
 
     def test_format_text_summary(self) -> None:
@@ -508,7 +510,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
 
         # 5. PackageDeployPreview
         pkg_preview = PackageDeployPreview(
-            package_name="combo_test",
+            package="combo_test",
             drift_root=ws_root,
             render_plan=render_res,
             stage_plan=stage_plan,
@@ -610,7 +612,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
 
         # Case A: Staging has control-plane changes, 0 host mutations, but hooks present -> Must display Install Actions and Hooks
         preview_a = PackageDeployPreview(
-            package_name="pkg_hooks",
+            package="pkg_hooks",
             drift_root=self.drift_root,
             stage_plan=stage_plan_with_changes,
             install_plan=install_plan_no_mutations_with_hooks,
@@ -621,7 +623,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
 
         # Case B: Staging has control-plane changes, 0 host mutations, NO hooks -> Install Actions cleanly suppressed in non-verbose
         preview_b = PackageDeployPreview(
-            package_name="pkg_hooks",
+            package="pkg_hooks",
             drift_root=self.drift_root,
             stage_plan=stage_plan_with_changes,
             install_plan=install_plan_no_mutations_no_hooks,
@@ -659,7 +661,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
             install_method=InstallMethod.SYMLINK,
         )
         preview_b2 = PackageDeployPreview(
-            package_name="pkg_symlink",
+            package="pkg_symlink",
             drift_root=self.drift_root,
             stage_plan=stage_plan_payload_update,
             install_plan=install_plan_symlink_in_place,
@@ -682,7 +684,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
             ],
         )
         preview_b3 = PackageDeployPreview(
-            package_name="pkg_symlink",
+            package="pkg_symlink",
             drift_root=self.drift_root,
             stage_plan=stage_plan_ignored_only,
             install_plan=install_plan_symlink_in_place,
@@ -711,7 +713,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
             install_method=InstallMethod.SYMLINK,
         )
         preview_b4 = PackageDeployPreview(
-            package_name="pkg_symlink",
+            package="pkg_symlink",
             drift_root=self.drift_root,
             stage_plan=stage_plan_payload_update,
             install_plan=install_plan_mixed_symlink,
@@ -722,7 +724,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
 
         # Case C: Staging has NO changes, 0 host mutations, hooks defined (Untouched package) -> Suppressed
         preview_c = PackageDeployPreview(
-            package_name="pkg_hooks",
+            package="pkg_hooks",
             drift_root=self.drift_root,
             stage_plan=stage_plan_no_changes,
             install_plan=install_plan_no_mutations_with_hooks,
@@ -734,7 +736,7 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
 
         # Case D: Host mutations present -> Install Actions and Hooks displayed regardless of stage plan
         preview_d = PackageDeployPreview(
-            package_name="pkg_hooks",
+            package="pkg_hooks",
             drift_root=self.drift_root,
             stage_plan=stage_plan_no_changes,
             install_plan=install_plan_with_mutations,
