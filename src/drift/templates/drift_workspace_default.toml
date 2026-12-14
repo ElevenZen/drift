@@ -1,6 +1,7 @@
 # =====================================================================
 # drift_workspace.toml Configuration
 # =====================================================================
+syntax_version = 1
 
 # ---------------------------------------------------------------------
 # Workspace Environment Variables, Native Variable Stitching & Secrets

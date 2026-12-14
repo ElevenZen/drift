@@ -77,6 +77,8 @@ from typing import (
 )
 
 from ..core.constants import (
+    CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
+    SYNTAX_VERSION_KEY,
     InstallMethod,
     PackageTier,
 )
@@ -102,6 +104,7 @@ from ..utils.config_utils import (
     parse_bool_value,
     parse_config_path,
     parse_optional_config_path,
+    parse_syntax_version,
     partition_config_outcomes,
     validate_known_keys,
 )
@@ -713,6 +716,7 @@ class PackageSectionConfig(AlwaysTruthy):
 class PackageConfig(AlwaysTruthy):
     """Represents the complete, immutable package configuration container."""
     KNOWN_TOP_SECTIONS: ClassVar[Tuple[str, ...]] = (
+        SYNTAX_VERSION_KEY,
         "package",
         "hooks",
         "env",
@@ -727,6 +731,7 @@ class PackageConfig(AlwaysTruthy):
     requirements: PackageRequirements = field(default_factory=PackageRequirements)
     render_engine_overrides: Tuple[RenderEngineOverride, ...] = ()
     tier: PackageTier = PackageTier.SOURCE
+    syntax_version: int = CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION
 
     def __post_init__(self) -> None:
         self.validate()
@@ -756,6 +761,7 @@ class PackageConfig(AlwaysTruthy):
         requirements: Optional[PackageRequirements] = None,
         render_engine_overrides: Sequence[RenderEngineOverride] = (),
         tier: PackageTier = PackageTier.SOURCE,
+        syntax_version: int = CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
     ) -> "PackageConfig":
         """Normalizes sequences, aligns PackageHooks to (ctx, tier), and constructs a validated PackageConfig."""
         if not isinstance(package, PackageSectionConfig):
@@ -793,6 +799,7 @@ class PackageConfig(AlwaysTruthy):
             requirements=when_none(requirements, PackageRequirements),
             render_engine_overrides=tuple(render_engine_overrides),
             tier=tier,
+            syntax_version=syntax_version,
         )
 
     @classmethod
@@ -830,6 +837,7 @@ class PackageConfig(AlwaysTruthy):
     def validate(self) -> None:
         """Validates canonical PackageConfig invariants:
         - `package`, `ctx`, `tier`, `hooks`, and `requirements` must match their canonical domain types.
+        - `syntax_version` must be an integer matching `CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION` (rejecting `bool`).
         - `hooks.ctx` must equal `self.ctx` and `hooks.tier` must equal `self.tier`.
         - `source_files` must be a `tuple` of `Path` objects.
         - `render_engine_overrides` must be a `tuple` of `RenderEngineOverride` instances with unique engine names.
@@ -885,10 +893,18 @@ class PackageConfig(AlwaysTruthy):
             return (*override_type_errs, *override_dup_errs)
 
         pkg_ctx = f"for package '{pkg_label}'"
+        syntax_ver_err = choose(
+            isinstance(self.syntax_version, bool)
+            or not isinstance(self.syntax_version, int)
+            or self.syntax_version != CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
+            f"syntax_version must be integer {CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION} {pkg_ctx}, got {self.syntax_version!r}.",
+            None,
+        )
         errors = tuple(
             filter(
                 None,
                 (
+                    syntax_ver_err,
                     *check_field_types(self, (("package", PackageSectionConfig),)),
                     *check_field_types(
                         self,
@@ -1027,6 +1043,15 @@ class PackageConfig(AlwaysTruthy):
         if not isinstance(tier, PackageTier):
             raise ConfigError(f"tier must be a PackageTier instance, got {type(tier).__name__}")
 
+        # Validate syntax_version FIRST before checking top-level keys so future schema versions
+        # report an explicit version mismatch instead of unknown-section noise.
+        syntax_version = parse_syntax_version(
+            data,
+            supported_version=CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
+            context=f"package '{package_name}' configuration",
+            default_when_missing=CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
+        )
+
         # Error for unknown top-level sections
         validate_known_keys(
             data,
@@ -1096,6 +1121,7 @@ class PackageConfig(AlwaysTruthy):
             requirements=requirements,
             render_engine_overrides=render_engine_overrides,
             tier=tier,
+            syntax_version=syntax_version,
         )
 
     @classmethod

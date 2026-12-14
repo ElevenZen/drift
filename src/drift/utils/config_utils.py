@@ -46,6 +46,8 @@ Layers (ordered bottom-up by dependency):
           Traverses dotted or sequence key paths with presence/table guards
         - validate_known_keys(data, known_keys, context, message_prefix, suffix) -> None:
           Aggregates all unknown keys and attaches suggest_closest_key hints
+        - parse_syntax_version(data, *, supported_version, context, default_when_missing) -> int:
+          Validates optional/required top-level `syntax_version` integer against supported schema version
         - parse_bool_value(val, default, strict, context) -> bool:
           Coerces bool/numeric/string flags with optional strict ConfigError rejection
         - check_is_valid_hook_timeout(val) -> bool:
@@ -83,6 +85,7 @@ import shlex
 from types import MappingProxyType
 from typing import Any, Callable, Dict, FrozenSet, Hashable, Iterable, List, Optional, Mapping, Sequence, Tuple, Type, TypeVar, Union, cast
 
+from ..core.constants import SYNTAX_VERSION_KEY
 from ..core.exceptions import ConfigError
 from .func_utils import (
     branch,
@@ -104,6 +107,9 @@ _K = TypeVar("_K", bound=Hashable)
 
 _COMMON_KEY_SYNONYMS: Mapping[str, str] = MappingProxyType(
     {
+        "version": SYNTAX_VERSION_KEY,
+        "schema_version": SYNTAX_VERSION_KEY,
+        "config_version": SYNTAX_VERSION_KEY,
         "overwrite": "override",
         "binaries": "binary",
         "ips": "ip",
@@ -200,6 +206,60 @@ def get_nested_from(
         raise ConfigError(f"'[{path_str}]' must be a TOML table.")
 
     return val
+
+
+def parse_syntax_version(
+    data: Optional[Mapping[str, Any]],
+    *,
+    supported_version: int,
+    context: str,
+    default_when_missing: Optional[int] = None,
+) -> int:
+    """Validates a top-level `syntax_version` field against `supported_version`.
+
+    Rejects booleans, non-integer types, non-positive integers, and unsupported versions.
+    When `SYNTAX_VERSION_KEY` is omitted from `data`, returns `default_when_missing` if
+    provided, otherwise raises `ConfigError`.
+    """
+    if data is None:
+        if default_when_missing is not None:
+            return default_when_missing
+        raise ConfigError(
+            f"Missing '{SYNTAX_VERSION_KEY}' in {context} (expected integer {supported_version})."
+        )
+    if not isinstance(data, Mapping):
+        raise ConfigError(
+            f"Invalid {context}: expected a TOML table mapping, got {type(data).__name__}."
+        )
+    if SYNTAX_VERSION_KEY not in data:
+        if default_when_missing is not None:
+            return default_when_missing
+        raise ConfigError(
+            f"Missing '{SYNTAX_VERSION_KEY}' in {context} (expected integer {supported_version})."
+        )
+
+    raw = data[SYNTAX_VERSION_KEY]
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ConfigError(
+            f"Invalid '{SYNTAX_VERSION_KEY}' in {context}: expected positive integer "
+            f"{supported_version}, got {type(raw).__name__} ({raw!r})."
+        )
+    if raw <= 0:
+        raise ConfigError(
+            f"Invalid '{SYNTAX_VERSION_KEY}' in {context}: must be a positive integer "
+            f"(supported: {supported_version}), got {raw}."
+        )
+    if raw > supported_version:
+        raise ConfigError(
+            f"Unsupported '{SYNTAX_VERSION_KEY} = {raw}' in {context}: this version of Drift "
+            f"supports syntax_version {supported_version}. Please upgrade Drift."
+        )
+    if raw < supported_version:
+        raise ConfigError(
+            f"Unsupported legacy '{SYNTAX_VERSION_KEY} = {raw}' in {context}: "
+            f"current supported syntax_version is {supported_version}."
+        )
+    return raw
 
 
 def parse_bool_value(

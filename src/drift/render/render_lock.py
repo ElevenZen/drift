@@ -8,10 +8,11 @@ Pipeline Architecture:
     1. Persistence & Atomic IO (RenderLockfile.load_from_dir / save_to_dir)
        - Loads <package_render_dir>/.drift/render_lock.json into three isolated
          buckets (config_hashes, hook_hashes, payload_hashes), falling back to
-         an empty RenderLockfile when missing or malformed.
-       - Serializes deterministically via to_json_text() (sorted hash lists)
-         and writes atomically via temp file + os.replace, skipping disk writes
-         when existing content is identical.
+         an empty RenderLockfile when missing, malformed, or carrying a missing/
+         mismatched `syntax_version`.
+       - Serializes deterministically via to_json_text() (`syntax_version = 1`
+         and sorted hash lists) and writes atomically via temp file + os.replace,
+         skipping disk writes when existing content is identical.
 
     2. Bucket Updates & Merkle Cache Matching
        - get_bucket_hashes and update_bucket_hashes (delegating to
@@ -48,7 +49,12 @@ if TYPE_CHECKING:
     from .render_cache import NodeHashes
     from .render_dag import Node
 
-from ..core.constants import DRIFT_INTERNAL_DIR_NAME, RENDER_LOCK_FILE_NAME
+from ..core.constants import (
+    CURRENT_RENDER_LOCK_SYNTAX_VERSION,
+    DRIFT_INTERNAL_DIR_NAME,
+    RENDER_LOCK_FILE_NAME,
+    SYNTAX_VERSION_KEY,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +82,8 @@ class RenderLockfile:
     def load_from_dir(cls, package_render_dir: Path) -> RenderLockfile:
         """Loads RenderLockfile from <package_render_dir>/.drift/render_lock.json.
 
-        Gracefully handles missing file or malformed JSON by returning an empty RenderLockfile.
+        Gracefully handles missing, malformed, or missing/mismatched `syntax_version`
+        lockfiles by returning an empty RenderLockfile so the next render refreshes cache.
         """
         lock_path = package_render_dir / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME
         if not lock_path.is_file():
@@ -86,6 +93,15 @@ class RenderLockfile:
             raw_text = lock_path.read_text(encoding="utf-8")
             data: Dict[str, Any] = json.loads(raw_text)
             if not isinstance(data, dict):
+                return cls()
+
+            # Invalidate cache cleanly whenever lockfile syntax_version mismatches or is missing
+            raw_ver = data.get(SYNTAX_VERSION_KEY)
+            if (
+                isinstance(raw_ver, bool)
+                or not isinstance(raw_ver, int)
+                or raw_ver != CURRENT_RENDER_LOCK_SYNTAX_VERSION
+            ):
                 return cls()
 
             def extract_hashes(bucket_key: str) -> Set[str]:
@@ -105,7 +121,7 @@ class RenderLockfile:
     def to_json_text(self) -> str:
         """Serializes the lockfile to deterministic formatted JSON text with sorted hash lists."""
         payload = {
-            "version": 1,
+            SYNTAX_VERSION_KEY: CURRENT_RENDER_LOCK_SYNTAX_VERSION,
             "config_hashes": sorted(self.config_hashes),
             "hook_hashes": sorted(self.hook_hashes),
             "payload_hashes": sorted(self.payload_hashes),

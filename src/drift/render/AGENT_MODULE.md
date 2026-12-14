@@ -23,7 +23,7 @@
 * `NodeHashes(own_hash: Optional[str] = None, merkle_hash: Optional[str] = None, subtree_hashes: Tuple[str, ...] = ())` & `CachedFileEntry(hashes: NodeHashes, source_mtime_ns: Optional[int], source_size: Optional[int])`.
 * `RenderCache`: Per-workspace in-memory cache (`WorkspaceConfig.render_cache`) mapping destination paths to `CachedFileEntry` with automatic invalidation when `(st_mtime_ns, st_size)` changes on disk.
 * `RenderBucket(str, Enum)`: `CONFIG = "config"`, `HOOKS = "hooks"`, `PAYLOAD = "payload"`.
-* `RenderLockfile`: Manages `render/<pkg>/.drift/render_lock.json` with 3 isolated hash buckets (`config_hashes`, `hook_hashes`, `payload_hashes`).
+* `RenderLockfile`: Manages `render/<pkg>/.drift/render_lock.json` (`"syntax_version": 1`, invalidating cache cleanly on missing/mismatched `syntax_version`) with 3 isolated hash buckets (`config_hashes`, `hook_hashes`, `payload_hashes`).
 * `hash_file_disk(file_path, package_render_dir=None) -> Optional[str]`, `hash_directory_disk(...)`, `compute_node_own_hash(node, package_render_dir=None) -> Optional[str]`, `compute_merkle_node_hash(node, package_render_dir=None) -> Optional[str]`.
 
 ### [`render_core.py`](render_core.py) — Low-Level Template Engine Subprocess Execution

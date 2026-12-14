@@ -80,6 +80,7 @@ from ..core.constants import (
     get_default_mustache_content,
     get_default_jinja2_content,
     get_default_internal_gitignore_content,
+    get_default_state_registry_content,
     DEFAULT_ROOT_GITIGNORE_ENTRIES,
     DEFAULT_INTERNAL_GITIGNORE_ENTRIES,
 )
@@ -396,7 +397,7 @@ def repair_state_registry(
         actions.append(f"Restored '{install_dir.name}/{STATE_REGISTRY_FILE_NAME}' registry database.")
         if not dry_run:
             install_dir.mkdir(parents=True, exist_ok=True)
-            state_file.write_text("[packages]\n", encoding="utf-8")
+            state_file.write_text(get_default_state_registry_content(), encoding="utf-8")
     return actions
 
 

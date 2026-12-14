@@ -14,6 +14,8 @@ For conceptual deep-dives, see the dedicated manuals:
 ## 📄 Annotated Template
 
 ```toml
+syntax_version = 1                       # Drift config syntax version (current: 1)
+
 [workspace]
 source_directory = "src"                 # Relative to workspace root
 render_directory = "render"

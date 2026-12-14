@@ -34,12 +34,14 @@ from typing import (
 
 from ..core.constants import (
     CONFIG_DIR_NAME,
+    CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
+    SYNTAX_VERSION_KEY,
     WORKSPACE_CONFIG_FILE_NAME,
     WORKSPACE_CONFIG_LOCAL_FILE_NAME,
     add_envst_path,
 )
 from ..core.exceptions import ConfigError
-from ..utils.config_utils import parse_config_toml
+from ..utils.config_utils import parse_config_toml, parse_syntax_version
 from ..utils.func_utils import branch
 from ..utils.env_utils import (
     EnvConfig,
@@ -162,10 +164,20 @@ def load_workspace_config_files_layered(rendered_config_path_list: Sequence[Path
     """
     result: Dict[str, Any] = {}
     for idx, file in enumerate(rendered_config_path_list):
-        f_dict = load_workspace_config_file_with_render(file)
+        located = locate_workspace_config_file(file)
+        if located is None:
+            continue
+        logger.debug(f"Workspace config is being loaded from: '{located}'")
+        f_dict = parse_workspace_config_content(located.read_text(encoding="utf-8"), located)
         if not f_dict:
             continue
-        logger.debug(f"Loaded workspace config {'base' if idx == 0 else 'override'} from '{file}'")
+        if SYNTAX_VERSION_KEY in f_dict:
+            parse_syntax_version(
+                f_dict,
+                supported_version=CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
+                context=f"workspace configuration file '{located.name}'",
+            )
+        logger.debug(f"Loaded workspace config {'base' if idx == 0 else 'override'} from '{located}'")
         result = merge_toml(result, f_dict)
     # Base config file missing with override files existence is accepted.
     # The whole result cannot be an empty dict.
@@ -198,6 +210,12 @@ def resolve_and_interpolate_workspace_config(
     Returns:
         A tuple of (interpolated_dict, resolved_env_resolve).
     """
+    parse_syntax_version(
+        data,
+        supported_version=CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
+        context="workspace configuration",
+        default_when_missing=CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
+    )
     raw_env = data.get("env", {})
     env_config = parse_env_dict(raw_env, context_desc="workspace configuration")
     resolved_env = resolve_env_configs(
@@ -212,7 +230,7 @@ def resolve_and_interpolate_workspace_config(
     interpolated_data = interpolate_config_dict(
         data,
         env=resolved_env.impact.full_env(),
-        exclude_keys={"env"},
+        exclude_keys={"env", SYNTAX_VERSION_KEY},
         error_cls=ConfigError
     )
 

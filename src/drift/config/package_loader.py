@@ -59,11 +59,13 @@ from typing import (
 )
 
 from ..core.constants import (
+    CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
     PACKAGE_CONFIG_FILE_NAME,
     PACKAGE_CONFIG_LOCAL_FILE_NAME,
     DRIFT_INTERNAL_DIR_NAME,
     DRIFT_INTERNAL_RENDER_DIR_NAME,
     DRIFT_INTERNAL_PACKAGE_INPUT_DIR_NAME,
+    SYNTAX_VERSION_KEY,
     PackageTier,
 )
 from ..core.exceptions import ConfigError
@@ -73,7 +75,7 @@ from ..utils.env_utils import (
     parse_env_dict,
     resolve_env_configs,
 )
-from ..utils.config_utils import parse_config_toml
+from ..utils.config_utils import parse_config_toml, parse_syntax_version
 from ..utils.func_utils import branch, star_filter
 from .package_config import PackageConfig
 
@@ -92,39 +94,48 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_and_interpolate_package_config(
-    data: dict,
+    raw: dict,
     package_name: str,
     workspace_config: "WorkspaceConfig",
 ) -> Tuple[Dict[str, Any], EnvResolve]:
     """Resolves environment variables and interpolates references across a package config dictionary.
 
     Args:
-        data: Parsed TOML dictionary of the package configuration.
+        raw: Parsed TOML dictionary of the package configuration.
         package_name: Name of the package.
         workspace_config: Workspace configuration for deriving directory facts and workspace envs.
 
     Returns:
         A tuple of (stitched_config_dict, resolved_env_resolve).
     """
+    syntax_version = parse_syntax_version(
+        raw,
+        supported_version=CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
+        context=f"package '{package_name}' configuration",
+        default_when_missing=CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
+    )
+
     pkg_facts = workspace_config.get_drift_package_facts(package_name)
 
-    env_config = parse_env_dict(data.get("env", {}), context_desc=f"package '{package_name}'")
+    env_config = parse_env_dict(raw.get("env", {}), context_desc=f"package '{package_name}'")
     resolved_env = resolve_env_configs(
         env_config,
         lower_layer=workspace_config.env_resolve.effective,
         package_facts=pkg_facts,
     )
 
+    # excluded keys are kept as-is and not interpolated.
     interpolated_data = interpolate_config_dict(
-        data,
+        raw,
         env=resolved_env.impact.full_env(),
-        exclude_keys={"env"},
+        exclude_keys={"env", SYNTAX_VERSION_KEY},
         error_cls=ConfigError
     )
 
     env_dict = resolved_env.current.to_env_dict()
     stitched_data = {
-        **dict(star_filter(lambda k, _v: k != "env", interpolated_data.items())),
+        SYNTAX_VERSION_KEY: syntax_version,
+        **dict(star_filter(lambda k, _v: k not in ("env", SYNTAX_VERSION_KEY), interpolated_data.items())),
         **branch(bool(env_dict), lambda: {"env": env_dict}, dict),
     }
     return stitched_data, resolved_env

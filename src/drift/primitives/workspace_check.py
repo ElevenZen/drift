@@ -471,20 +471,13 @@ def check_state_registry(
             name="State Registry",
             status=ComponentStatus.NOT_FOUND,
             details=f"'{install_dir.name}/{STATE_REGISTRY_FILE_NAME}' not found.",
-            fix_hint=f"Create '{install_dir.name}/{STATE_REGISTRY_FILE_NAME}' with '[packages]'"
+            fix_hint=f"Run 'drift repair' to create '{install_dir.name}/{STATE_REGISTRY_FILE_NAME}'"
         )
 
-    from ..utils.toml_utils import parse_toml
+    from ..core.state_registry import parse_state_registry_content
     try:
         content = state_file.read_text(encoding="utf-8")
-        data = parse_toml(content)
-        if not isinstance(data, dict):
-            return CheckResult(
-                name="State Registry",
-                status=ComponentStatus.BROKEN,
-                details=f"'{install_dir.name}/{STATE_REGISTRY_FILE_NAME}' must contain a TOML table.",
-                fix_hint=f"Reset '{install_dir.name}/{STATE_REGISTRY_FILE_NAME}' to '[packages]'"
-            )
+        parse_state_registry_content(content, state_file=state_file)
     except Exception as e:
         return CheckResult(
             name="State Registry",

@@ -27,7 +27,9 @@
   * `DirMode(str, Enum)`: `NO_DIR = "no-dir"`, `ONLY_EMPTY_DIR = "only-empty-dir"`, `ALL_DIRS = "all-dirs"`, with `.from_str(val)`.
   * `ExitCode(IntEnum)`: `SUCCESS = 0`, `GENERAL_ERROR = 1`, `CONFIG_ERROR = 2`, `DRIFT_DETECTED = 3`, `RENDER_ERROR = 4`, `COLLISION_ERROR = 5`, `HEALTH_CHECK_FAILED = 6`, `HOOK_SKIPPED = 7`.
 * **Hook Constants**: `LIFECYCLE_HOOK_NAMES`, `INSTALLATION_HOOK_NAMES`, `UNINSTALL_HOOK_NAMES`, `DRY_RUN_ENABLED_HOOKS`, `LIFECYCLE_HOOK_DEFAULT_TIERS`.
-* **Transaction State Sets**:
+* **Schema Version & Transaction State Constants**:
+  * `SYNTAX_VERSION_KEY = "syntax_version"`, `CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION = 1`, `CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION = 1`, `CURRENT_STATE_REGISTRY_SYNTAX_VERSION = 1`, `CURRENT_RENDER_LOCK_SYNTAX_VERSION = 1`, and `get_default_state_registry_content()` (`syntax_version = 1\n\n[packages]\n`).
+  * `VALID_PACKAGE_STATES = frozenset({"staging", "staged", "installing", "installed"})`: Canonical lifecycle state allowlist enforced by `state_registry.py`.
   * `MIDWAY_TRANSACTION_STATES = frozenset({"staging", "installing"})`: Crash interlocks blocking new operations without `--force`.
   * `ROLLBACK_ELIGIBLE_STATES = frozenset({"staging", "staged", "installing"})`: States unconditionally eligible for rollback.
 * **Ignore Defaults**: `DEFAULT_DRIFT_IGNORE_CONTENT` (scaffolded `.drift_ignore` text) = header + `DEFAULT_DRIFT_IGNORE_JUNK_CONTENT` + deploy-policy block (`^/README.*`, `^/LICENSE.*`, `^/COPYING.*`, `.drift/`). `DEFAULT_IGNORE_PATTERNS` parses the full text; `DEFAULT_JUNK_IGNORE_PATTERNS` parses only the junk block (bytecode, tool caches, VCS, editor temp, OS metadata) and is the only set safe to enforce at render time.
@@ -73,8 +75,9 @@
 
 ### [`state_registry.py`](state_registry.py) — `install/state.toml` Database & Rollback Eligibility
 * `PackageState`: Per-package entry (`state`, `target_directory`, `last_deployed`, `install_method`, `deployed_files`, `sudo`) with read-only properties `.has_been_deployed` (`state == "installed"` or non-empty deployment metadata) and `.is_never_installed_staged` (`state == "staged" and not has_been_deployed`).
-* `StateRegistry`: Manages `install/state.toml`:
-  * `load_state_registry(filepath: Path) -> StateRegistry`, `save_state_registry(registry: StateRegistry) -> None`, `load_head_state_registry(install_base: Path) -> StateRegistry` (parses `git show HEAD:state.toml`).
+* `StateRegistry`: Manages versioned `install/state.toml` (`syntax_version = 1`, validated strictly on load with no legacy flat string support and no silent exception swallowing):
+  * `parse_state_registry_content(content: str, state_file: Optional[Path] = None) -> StateRegistry`: Validates top-level `syntax_version` (defaulting to `1` when omitted), enforces `STATE_REGISTRY_TOP_KEYS` / `PACKAGE_STATE_KNOWN_KEYS` / `VALID_PACKAGE_STATES`, rejects legacy flat string entries, and aggregates all per-package schema violations into a single `ConfigError`.
+  * `load_state_registry(filepath: Path) -> StateRegistry`, `save_state_registry(registry: StateRegistry) -> None` (writes `syntax_version = 1` + sorted escaped TOML), `load_head_state_registry(install_base: Path) -> StateRegistry` (parses `git show HEAD:state.toml`).
   * `.set_package_state(pkg, state, last_deployed=None)`, `.sync_deployed_files(pkg, target_directory, install_method, deployable_files=(), sudo=False)`, `.remove_package(pkg)`, `.check_has_been_deployed(pkg) -> bool`, `.check_is_never_installed_staged(pkg) -> bool`.
   * `.get_target_migrated_from(pkg, current_target) -> Optional[Path]`, `.build_destination_ownership_map(exclude_packages=None) -> Dict[Path, str]`.
   * `.get_rollback_eligible_packages(target_packages=None, install_base=None) -> List[Tuple[str, str]]`.

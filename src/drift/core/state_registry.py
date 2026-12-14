@@ -8,17 +8,22 @@ Pipeline Architecture:
     1. Registry Loading & Parsing
        - load_state_registry(filepath) reads install/state.toml and delegates to
          parse_state_registry_content(content, state_file) -> StateRegistry.
+       - parse_state_registry_content validates top-level `syntax_version` (defaulting
+         to CURRENT_STATE_REGISTRY_SYNTAX_VERSION when omitted), rejects unknown keys
+         and legacy flat string entries, and aggregates all per-package table errors
+         via _parse_package_state_entry() into a single ConfigError.
        - load_head_state_registry(install_base) extracts git HEAD:state.toml via
          run_command and parses it through parse_state_registry_content.
 
     2. State Querying, Ownership Mapping & Persistence
-       - StateRegistry wraps Mapping[str, PackageState] with accessors/mutators
-         (get/set_package_state, check_has_been_deployed, check_is_never_installed_staged,
-         sync_deployed_files, remove_package, get_target_migrated_from,
-         build_destination_ownership_map, get_file_owner, filter_by_states,
-         get_midway_packages).
+       - StateRegistry wraps Mapping[str, PackageState] and `syntax_version` with
+         accessors/mutators (get/set_package_state, check_has_been_deployed,
+         check_is_never_installed_staged, sync_deployed_files, remove_package,
+         get_target_migrated_from, build_destination_ownership_map, get_file_owner,
+         filter_by_states, get_midway_packages).
        - StateRegistry.save() delegates to save_state_registry(registry) to write
-         deterministically sorted TOML using POSIX paths.
+         deterministically sorted TOML starting with `syntax_version = 1` and using
+         escaped POSIX paths.
 
     3. Transaction & Rollback Eligibility Inspection
        - StateRegistry.get_rollback_eligible_packages loads HEAD once via
@@ -31,10 +36,12 @@ Pipeline Architecture:
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
     Layer 1: Package State Model & In-Memory Registry Container
+        STATE_REGISTRY_TOP_KEYS, PACKAGE_STATE_KNOWN_KEYS
         PackageState (state, target_directory, last_deployed, install_method, deployed_files, sudo)
         StateRegistry (query, ownership, manifest sync, state filtering, save)
 
     Layer 2: TOML Parsing, Disk Persistence & Git HEAD Loading
+        _parse_package_state_entry(pkg, raw_entry) -> PackageState
         parse_state_registry_content(content, state_file) -> StateRegistry
         load_state_registry(filepath) -> StateRegistry
         save_state_registry(registry) -> None
@@ -47,14 +54,46 @@ Layers (ordered bottom-up by dependency):
 """
 
 from dataclasses import dataclass, field
+from itertools import starmap
 from pathlib import Path
-from typing import Dict, Optional, List, Mapping, Tuple, Iterable
-from ..utils.toml_utils import parse_toml
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from ..utils.config_utils import (
+    capture_config_error,
+    load_known_table_fields,
+    parse_config_toml,
+    parse_syntax_version,
+    partition_config_outcomes,
+    validate_known_keys,
+)
+from ..utils.func_utils import when_not_none
+from ..utils.toml_utils import escape_toml_string, format_toml_key_segment
 from ..utils.path_utils import encode_dot_prefix
 from ..utils.git_utils import has_uncommitted_modifications
 from ..utils.process_utils import run_command
 from .exceptions import ConfigError
-from .constants import MIDWAY_TRANSACTION_STATES, ROLLBACK_ELIGIBLE_STATES, InstallMethod
+from .constants import (
+    CURRENT_STATE_REGISTRY_SYNTAX_VERSION,
+    MIDWAY_TRANSACTION_STATES,
+    ROLLBACK_ELIGIBLE_STATES,
+    STATE_REGISTRY_FILE_NAME,
+    SYNTAX_VERSION_KEY,
+    VALID_PACKAGE_STATES,
+    InstallMethod,
+    get_default_state_registry_content,
+)
+
+STATE_REGISTRY_TOP_KEYS: Tuple[str, ...] = (
+    SYNTAX_VERSION_KEY,
+    "packages",
+)
+PACKAGE_STATE_KNOWN_KEYS: Tuple[str, ...] = (
+    "state",
+    "target_directory",
+    "last_deployed",
+    "install_method",
+    "deployed_files",
+    "sudo",
+)
 
 
 @dataclass
@@ -86,11 +125,22 @@ class PackageState:
 class StateRegistry:
     """Manages reading, updating, and saving install/state.toml with timestamps and metadata."""
 
-    def __init__(self, packages: Mapping[str, PackageState] = {}, state_file: Optional[Path] = None):
+    def __init__(
+        self,
+        packages: Mapping[str, PackageState] = {},
+        state_file: Optional[Path] = None,
+        syntax_version: int = CURRENT_STATE_REGISTRY_SYNTAX_VERSION,
+    ):
         if not isinstance(packages, (dict, Mapping)):
             raise ConfigError(f"packages must be a Mapping, got {type(packages).__name__}")
+        if isinstance(syntax_version, bool) or not isinstance(syntax_version, int) or syntax_version != CURRENT_STATE_REGISTRY_SYNTAX_VERSION:
+            raise ConfigError(
+                f"Invalid '{SYNTAX_VERSION_KEY}' for StateRegistry: expected {CURRENT_STATE_REGISTRY_SYNTAX_VERSION}, "
+                f"got {syntax_version!r}."
+            )
         self.packages = dict(packages)
         self.state_file = state_file
+        self.syntax_version = syntax_version
 
     def get_package_state(self, pkg: str) -> Optional[str]:
         pkg_data = self.packages.get(pkg)
@@ -303,78 +353,179 @@ class StateRegistry:
         save_state_registry(self)
 
 
-def parse_state_registry_content(content: str, state_file: Optional[Path] = None) -> StateRegistry:
-    """Parses raw state.toml text content into a StateRegistry instance."""
-    try:
-        data = parse_toml(content)
-        packages_dict = data.get("packages", {})
+def _parse_package_state_entry(pkg: str, raw_entry: Any) -> PackageState:
+    """Validates and parses a single `[packages.<pkg>]` table entry from state.toml."""
+    if not pkg or not pkg.strip():
+        raise ConfigError("Package key under [packages] in state.toml must be a non-empty string.")
+    section_ctx = f"[packages.{pkg}] in state.toml"
+    if not isinstance(raw_entry, Mapping):
+        raise ConfigError(
+            f"{section_ctx} must be a TOML table, got {type(raw_entry).__name__} "
+            "(legacy flat string entries are no longer supported)."
+        )
 
-        packages = {}
-        for pkg, v in packages_dict.items():
-            if not isinstance(v, dict):
-                packages[str(pkg)] = PackageState(state=str(v))
-                continue
-            state = str(v.get("state", ""))
-            target_directory_raw = v.get("target_directory")
-            target_directory = Path(str(target_directory_raw)) if target_directory_raw is not None else None
-            last_deployed = v.get("last_deployed")
-            if last_deployed is not None:
-                last_deployed = str(last_deployed)
-            install_method_raw = v.get("install_method")
-            install_method: Optional[InstallMethod] = None
-            if install_method_raw is not None:
-                try:
-                    install_method = InstallMethod.from_str(install_method_raw)
-                except ValueError:
-                    install_method = None
-            deployed_files_raw = v.get("deployed_files")
-            deployed_files = []
-            if isinstance(deployed_files_raw, list):
-                deployed_files = [Path(x) for x in deployed_files_raw]
-            sudo = bool(v.get("sudo", False))
-            packages[str(pkg)] = PackageState(
-                state=state,
-                target_directory=target_directory,
-                last_deployed=last_deployed,
-                install_method=install_method,
-                deployed_files=deployed_files,
-                sudo=sudo,
+    def _parse_state(val: Any) -> str:
+        if not isinstance(val, str) or val not in VALID_PACKAGE_STATES:
+            valid_csv = ", ".join(sorted(VALID_PACKAGE_STATES))
+            raise ConfigError(
+                f"Invalid 'state' under {section_ctx}: expected one of ({valid_csv}), got {val!r}."
             )
-        return StateRegistry(packages, state_file=state_file)
-    except Exception:
+        return val
+
+    def _parse_optional_non_empty_str(val: Any, field_name: str) -> Optional[str]:
+        if val is None:
+            return None
+        if not isinstance(val, str) or not val.strip():
+            raise ConfigError(
+                f"Invalid '{field_name}' under {section_ctx}: expected a non-empty string, got {val!r}."
+            )
+        return val
+
+    def _parse_target_directory(val: Any) -> Optional[Path]:
+        parsed_str = _parse_optional_non_empty_str(val, "target_directory")
+        return when_not_none(parsed_str, Path)
+
+    def _parse_install_method(val: Any) -> Optional[InstallMethod]:
+        if val is None:
+            return None
+        if not isinstance(val, str):
+            raise ConfigError(
+                f"Invalid 'install_method' under {section_ctx}: expected a string, got {type(val).__name__}."
+            )
+        try:
+            return InstallMethod.from_str(val)
+        except ValueError as exc:
+            raise ConfigError(f"Invalid 'install_method' under {section_ctx}: {exc}") from exc
+
+    def _parse_deployed_files(val: Any) -> List[Path]:
+        if val is None:
+            return []
+        if not isinstance(val, list) or any(
+            map(lambda item: not isinstance(item, str) or not item.strip(), val)
+        ):
+            raise ConfigError(
+                f"Invalid 'deployed_files' under {section_ctx}: expected a list of non-empty path strings."
+            )
+        return list(map(Path, val))
+
+    def _parse_sudo(val: Any) -> bool:
+        if val is None:
+            return False
+        if not isinstance(val, bool):
+            raise ConfigError(
+                f"Invalid 'sudo' under {section_ctx}: expected a boolean, got {type(val).__name__}."
+            )
+        return val
+
+    parsed = load_known_table_fields(
+        raw_entry,
+        {
+            "state": _parse_state,
+            "target_directory": _parse_target_directory,
+            "last_deployed": lambda v: _parse_optional_non_empty_str(v, "last_deployed"),
+            "install_method": _parse_install_method,
+            "deployed_files": _parse_deployed_files,
+            "sudo": _parse_sudo,
+        },
+        known_keys=PACKAGE_STATE_KNOWN_KEYS,
+        context=section_ctx,
+    )
+    return PackageState(
+        state=parsed["state"],
+        target_directory=parsed["target_directory"],
+        last_deployed=parsed["last_deployed"],
+        install_method=parsed["install_method"],
+        deployed_files=parsed["deployed_files"],
+        sudo=parsed["sudo"],
+    )
+
+
+def parse_state_registry_content(content: str, state_file: Optional[Path] = None) -> StateRegistry:
+    """Parses raw state.toml text content into a validated StateRegistry instance.
+
+    Raises:
+        ConfigError: If `content` contains invalid TOML syntax, an unsupported `syntax_version`,
+            unknown keys, legacy flat string entries, or malformed package state fields.
+    """
+    if not content.strip():
         return StateRegistry({}, state_file=state_file)
+
+    data = parse_config_toml(content, source_path=state_file)
+    if not isinstance(data, Mapping):
+        raise ConfigError("State registry (state.toml) root must be a TOML table.")
+
+    # Validate syntax_version FIRST before inspecting table structure so future schema changes
+    # report a clear version incompatibility instead of unknown-key noise.
+    syntax_version = parse_syntax_version(
+        data,
+        supported_version=CURRENT_STATE_REGISTRY_SYNTAX_VERSION,
+        context="state registry (state.toml)",
+        default_when_missing=CURRENT_STATE_REGISTRY_SYNTAX_VERSION,
+    )
+    validate_known_keys(
+        data,
+        STATE_REGISTRY_TOP_KEYS,
+        context="state registry (state.toml)",
+    )
+
+    packages_raw = data.get("packages", {})
+    if not isinstance(packages_raw, Mapping):
+        raise ConfigError(
+            f"'packages' in state registry (state.toml) must be a TOML table, got {type(packages_raw).__name__}."
+        )
+
+    parsed_entries, entry_errors = partition_config_outcomes(
+        starmap(
+            lambda pkg, raw_entry: capture_config_error(
+                lambda: (str(pkg), _parse_package_state_entry(str(pkg), raw_entry))
+            ),
+            packages_raw.items(),
+        )
+    )
+    if entry_errors:
+        raise ConfigError("\n".join(entry_errors))
+
+    return StateRegistry(dict(parsed_entries), state_file=state_file, syntax_version=syntax_version)
 
 
 def load_state_registry(filepath: Path) -> StateRegistry:
-    """Loads state.toml from the given filepath. Returns empty registry if file doesn't exist."""
+    """Loads state.toml from the given filepath. Returns empty registry if file does not exist.
+
+    Raises:
+        ConfigError: If the existing state.toml cannot be read or fails schema validation.
+    """
     if not filepath.exists():
         return StateRegistry({}, state_file=filepath)
     try:
         content = filepath.read_text(encoding="utf-8")
-        return parse_state_registry_content(content, state_file=filepath)
-    except Exception:
-        return StateRegistry({}, state_file=filepath)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Failed to read state registry '{filepath.as_posix()}': {exc}") from exc
+    return parse_state_registry_content(content, state_file=filepath)
 
 
 def save_state_registry(registry: StateRegistry) -> None:
-    """Saves the state registry to its associated state_file in valid TOML format."""
+    """Saves the state registry to its associated state_file in canonical versioned TOML format."""
     if registry.state_file is None:
         raise ValueError("No state_file path associated with StateRegistry to save.")
     filepath = registry.state_file
     filepath.parent.mkdir(parents=True, exist_ok=True)
-    lines = []
+    if not registry.packages:
+        filepath.write_text(get_default_state_registry_content(), encoding="utf-8")
+        return
+
+    lines: List[str] = [f"{SYNTAX_VERSION_KEY} = {registry.syntax_version}", ""]
     for pkg, pkg_state in sorted(registry.packages.items()):
-        lines.append(f"[packages.{pkg}]")
-        lines.append(f'state = "{pkg_state.state}"')
+        lines.append(f"[packages.{format_toml_key_segment(pkg)}]")
+        lines.append(f'state = "{escape_toml_string(pkg_state.state)}"')
         if pkg_state.target_directory is not None:
-            lines.append(f'target_directory = "{pkg_state.target_directory.as_posix()}"')
+            lines.append(f'target_directory = "{escape_toml_string(pkg_state.target_directory.as_posix())}"')
         if pkg_state.last_deployed is not None:
-            lines.append(f'last_deployed = "{pkg_state.last_deployed}"')
+            lines.append(f'last_deployed = "{escape_toml_string(pkg_state.last_deployed)}"')
         if pkg_state.install_method is not None:
-            lines.append(f'install_method = "{pkg_state.install_method}"')
+            lines.append(f'install_method = "{escape_toml_string(pkg_state.install_method.value)}"')
         if pkg_state.deployed_files:
-            list_items = ", ".join(f'"{x.as_posix()}"' for x in pkg_state.deployed_files)
-            lines.append(f'deployed_files = [{list_items}]')
+            list_items = ", ".join(f'"{escape_toml_string(x.as_posix())}"' for x in pkg_state.deployed_files)
+            lines.append(f"deployed_files = [{list_items}]")
         if pkg_state.sudo:
             lines.append("sudo = true")
         lines.append("")  # Empty line separator
@@ -383,16 +534,24 @@ def save_state_registry(registry: StateRegistry) -> None:
 
 def load_head_state_registry(install_base: Path) -> StateRegistry:
     """Loads the committed HEAD version of state.toml from the install repository."""
-    state_file = install_base / "state.toml"
+    state_file = install_base / STATE_REGISTRY_FILE_NAME
+    head_ref = f"HEAD:{STATE_REGISTRY_FILE_NAME}"
     res = run_command(
-        ["git", "-C", install_base.as_posix(), "show", "HEAD:state.toml"],
+        ["git", "-C", install_base.as_posix(), "show", head_ref],
         text=True,
         check=False,
         suppress_output=True,
     )
     if res.returncode != 0 or not res.stdout:
         return StateRegistry({}, state_file=state_file)
-    return parse_state_registry_content(res.stdout, state_file=state_file)
+    try:
+        head_reg = parse_state_registry_content(res.stdout, state_file=None)
+    except ConfigError as exc:
+        raise ConfigError(
+            f"Invalid committed git '{head_ref}' in '{install_base.as_posix()}': {exc}"
+        ) from exc
+    head_reg.state_file = state_file
+    return head_reg
 
 
 def check_is_package_uncommitted_in_install(

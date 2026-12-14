@@ -56,6 +56,8 @@ from .workspace_repair import repair_drift_workspace
 from ..utils.process_utils import run_command
 from ..core.constants import (
     CONFIG_DIR_NAME,
+    CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
+    SYNTAX_VERSION_KEY,
     WORKSPACE_CONFIG_FILE_NAME,
     PACKAGE_CONFIG_FILE_NAME,
     DRIFT_IGNORE_FILE_NAME,
@@ -169,11 +171,16 @@ def convert_legacy_dotfiles_repo(target_dir: Path, pkg_name: str) -> List[str]:
     # 4. Generate drift_package.toml
     pkg_config_path = dest_pkg_dir / PACKAGE_CONFIG_FILE_NAME
     if not pkg_config_path.exists():
-        pkg_config_path.write_text(f"""[package]
+        pkg_config_path.write_text(
+            f"""{SYNTAX_VERSION_KEY} = {CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION}
+
+[package]
 name = "{pkg_name}"
 install_method = "symlink"
 target_directory = "~"
-""", encoding="utf-8")
+""",
+            encoding="utf-8",
+        )
         actions.append(f"Generated default package metadata 'src/{pkg_name}/{PACKAGE_CONFIG_FILE_NAME}'.")
 
     # 5. Generate .drift_ignore

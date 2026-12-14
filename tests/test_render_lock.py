@@ -325,8 +325,9 @@ class TestRenderLockfile(unittest.TestCase):
             lock_path = tmp_path / DRIFT_INTERNAL_DIR_NAME / RENDER_LOCK_FILE_NAME
             self.assertTrue(lock_path.is_file())
 
-            # Verify deterministic sorting in JSON
+            # Verify deterministic sorting and syntax_version in JSON
             content = json.loads(lock_path.read_text(encoding="utf-8"))
+            self.assertEqual(content["syntax_version"], 1)
             self.assertEqual(content["config_hashes"], ["c_alpha", "c_beta"])
             self.assertEqual(content["hook_hashes"], ["h_1"])
             self.assertEqual(content["payload_hashes"], ["p_alpha", "p_zeta"])
@@ -367,3 +368,22 @@ class TestRenderLockfile(unittest.TestCase):
         self.assertEqual(lock.config_hashes, {"cfg_new"})
         self.assertEqual(lock.hook_hashes, {"hook_new"})
         self.assertEqual(lock.payload_hashes, {"pay_2", "pay_3"})
+
+    def test_load_from_dir_invalidates_missing_or_mismatched_syntax_version(self) -> None:
+        """Verifies legacy (`version`) or mismatched `syntax_version` lockfiles return an empty lockfile."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            internal_dir = tmp_path / DRIFT_INTERNAL_DIR_NAME
+            internal_dir.mkdir()
+            lock_file = internal_dir / RENDER_LOCK_FILE_NAME
+
+            for payload in (
+                {"version": 1, "config_hashes": ["h1"], "hook_hashes": [], "payload_hashes": []},
+                {"syntax_version": 2, "config_hashes": ["h1"], "hook_hashes": [], "payload_hashes": []},
+                {"syntax_version": 1.0, "config_hashes": ["h1"], "hook_hashes": [], "payload_hashes": []},
+                {"syntax_version": True, "config_hashes": ["h1"], "hook_hashes": [], "payload_hashes": []},
+                {"syntax_version": "1", "config_hashes": ["h1"], "hook_hashes": [], "payload_hashes": []},
+            ):
+                lock_file.write_text(json.dumps(payload), encoding="utf-8")
+                loaded = RenderLockfile.load_from_dir(tmp_path)
+                self.assertEqual(loaded.get_all_hashes(), set(), f"Failed to invalidate {payload!r}")

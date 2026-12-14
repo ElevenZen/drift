@@ -13,6 +13,8 @@ This document specifies Drift's transactional state registry (`install/state.tom
 Implemented in [`src/drift/core/state_registry.py`](../../src/drift/core/state_registry.py). To track deployed files, classify first-time installs vs. updates, enforce crash interlocks, and detect target directory migrations, Drift maintains `install/state.toml` inside the local `install/` Git repository:
 
 ```toml
+syntax_version = 1
+
 [packages.nvim]
 state = "installed"
 target_directory = "~/.config/nvim"
@@ -21,6 +23,8 @@ install_method = "symlink"
 deployed_files = ["dot-config/nvim/init.lua", "dot-config/nvim/autoload"]
 sudo = false
 ```
+
+`parse_state_registry_content` validates top-level `syntax_version` first (defaulting to `1` when omitted on legacy files, rejecting unsupported versions and booleans/non-integers), enforces strict key allowlists (`syntax_version`, `packages`, and the 6 fields below), rejects legacy flat string entries (`[packages]\npkg = "installed"`), and raises `ConfigError` on malformed `state.toml` files rather than silently returning an empty registry.
 
 ### 1.1 Tracked Manifest Fields (`PackageState`)
 * **`state`**: Lifecycle transaction state (`"installed"`, `"staged"`, `"staging"`, `"installing"`).

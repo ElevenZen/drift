@@ -117,18 +117,23 @@ class TestInitWorkspace(TestCaseUtilityMixin, unittest.TestCase):
         jinja2_json = os.path.join(self.drift_root, "config", "jinja2.mustache.json")
         self.assertTrue(os.path.isfile(jinja2_json))
 
-        # Check install/state.toml was created
+        # Check install/state.toml was created with current syntax_version
+        from drift.core.constants import (
+            CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
+            get_default_state_registry_content,
+        )
         state_file = os.path.join(self.drift_root, "install", "state.toml")
         self.assertTrue(os.path.isfile(state_file))
         with open(state_file, "r", encoding="utf-8") as f:
-            self.assertEqual(f.read().strip(), "[packages]")
+            self.assertEqual(f.read(), get_default_state_registry_content())
 
         # Check src directory was created
         self.assertTrue(os.path.isdir(os.path.join(self.drift_root, "src")))
 
-        # Check initialized workspace config parses cleanly with expected default engine use_env settings
+        # Check initialized workspace config parses cleanly with expected syntax_version and default engine use_env settings
         from drift.config.workspace_config import WorkspaceConfig
         ws_cfg = WorkspaceConfig.from_workspace_dir(self.drift_root)
+        self.assertEqual(ws_cfg.syntax_version, CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION)
         self.assertTrue(ws_cfg.render_engine_configs["envsubst"].use_env)
         self.assertFalse(ws_cfg.render_engine_configs["mustache"].use_env)
         self.assertFalse(ws_cfg.render_engine_configs["jinja2"].use_env)

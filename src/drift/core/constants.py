@@ -107,8 +107,15 @@ FORBIDDEN_PACKAGE_NAMES: frozenset = frozenset({
     ".git",
     ".gitignore",
 })
+SYNTAX_VERSION_KEY = "syntax_version"
+CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION = 1
+CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION = 1
+CURRENT_STATE_REGISTRY_SYNTAX_VERSION = 1
+CURRENT_RENDER_LOCK_SYNTAX_VERSION = 1
+
 MIDWAY_TRANSACTION_STATES: frozenset = frozenset({"staging", "installing"})
 ROLLBACK_ELIGIBLE_STATES: frozenset = frozenset({"staging", "staged", "installing"})
+VALID_PACKAGE_STATES: FrozenSet[str] = frozenset({"staging", "staged", "installing", "installed"})
 
 DEFAULT_WORKSPACE_HOOK_FILE_NAME = "drift_workspace.py"
 WORKSPACE_HOOK_FUNCTION_NAME = "configure_workspace"
@@ -460,10 +467,11 @@ DEFAULT_HOOK_NON_INTERACTIVE_EXTERNAL_ENVS: Dict[str, str] = {
 }
 
 DEFAULT_DRIFT_WORKSPACE_LOCAL_TOML_CONTENT = (
-"""# =====================================================================
+f"""# =====================================================================
 # drift_workspace.local.toml - Machine-Specific Configuration Overrides
 # =====================================================================
 # This file is gitignored and contains local overrides for drift_workspace.toml.
+{SYNTAX_VERSION_KEY} = {CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION}
 
 [workspace]
 # default_target_directory = "~"
@@ -617,6 +625,11 @@ def get_default_package_config_content(
         .replace("{install_method}", str(install_method))
         .replace("{target_directory_line}", target_directory_line)
     )
+
+
+def get_default_state_registry_content() -> str:
+    """Gets the default empty install/state.toml template content with the current syntax version."""
+    return f"{SYNTAX_VERSION_KEY} = {CURRENT_STATE_REGISTRY_SYNTAX_VERSION}\n\n[packages]\n"
 
 
 def get_default_drift_ignore_content() -> str:

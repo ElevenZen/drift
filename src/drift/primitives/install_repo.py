@@ -670,18 +670,18 @@ def _trigger_batch_auto_rollback(
     from .rollback_repo import run_primitive_8_rollback_recovery
 
     install_base = workspace_config.install_path
-    eligible_in_batch = [
-        p for p, _ in state_registry.get_rollback_eligible_packages(
-            target_packages=batch_candidates,
-            install_base=install_base,
-        )
-    ]
-    rollback_targets = list(dict.fromkeys(list(attempted_pkgs) + eligible_in_batch))
-    logger.warning(
-        f"🔄 Auto-rollback triggered by failure in package '{failing_pkg}'. "
-        f"Reverting batch packages: {', '.join(rollback_targets)}"
-    )
     try:
+        eligible_in_batch = [
+            p for p, _ in state_registry.get_rollback_eligible_packages(
+                target_packages=batch_candidates,
+                install_base=install_base,
+            )
+        ]
+        rollback_targets = list(dict.fromkeys(list(attempted_pkgs) + eligible_in_batch))
+        logger.warning(
+            f"🔄 Auto-rollback triggered by failure in package '{failing_pkg}'. "
+            f"Reverting batch packages: {', '.join(rollback_targets)}"
+        )
         run_primitive_8_rollback_recovery(
             workspace_config=workspace_config,
             package_names=rollback_targets,

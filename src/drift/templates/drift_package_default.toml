@@ -1,4 +1,6 @@
 # src/{package_name}/{config_filename}
+syntax_version = 1
+
 [package]
 install_method = "{install_method}"  # Options: "symlink" (symlink) or "copy" (physical)
 {target_directory_line}

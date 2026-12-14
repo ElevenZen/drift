@@ -55,7 +55,7 @@ Pipeline Architecture:
         merge_toml(dict_a, dict_b) -> recursive dict merge without mutating inputs
         dump_toml(data)
           -> partitions scalars vs sections via _is_section_value() (_is_array_of_tables)
-          -> emits top-level scalars via _format_toml_kv_pair() (_format_toml_key_segment, _format_toml_value)
+          -> emits top-level scalars via _format_toml_kv_pair() (format_toml_key_segment, _format_toml_value)
           -> emits tables & arrays-of-tables recursively via _dump_section_entry() <-> _dump_table()
 
 Layers (ordered bottom-up by dependency):
@@ -100,10 +100,10 @@ Layers (ordered bottom-up by dependency):
             * _parse_toml_fallback(content) -> dict:
               Line-accumulating fallback parser for Python < 3.11
         - Document Serializer Helpers:
-            * _escape_toml_string(val) -> str:
-              Escapes backslashes, quotes, and control chars (reused by `toml_edit.py`)
-            * _format_toml_key_segment(key) -> str:
-              Emits bare `[A-Za-z0-9_-]+` segments verbatim and quotes special keys
+            * escape_toml_string(val) -> str:
+              Escapes backslashes, quotes, and control chars (reused by `toml_edit.py` & `state_registry.py`)
+            * format_toml_key_segment(key) -> str:
+              Emits bare `[A-Za-z0-9_-]+` segments verbatim and quotes special keys (reused by `state_registry.py`)
             * _is_array_of_tables(val) -> bool:
               True when val is a non-empty list/tuple of dicts
             * _is_section_value(val) -> bool:
@@ -888,7 +888,7 @@ def merge_toml(dict_a: dict, dict_b: dict) -> dict:
 _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-def _escape_toml_string(val: Any) -> str:
+def escape_toml_string(val: Any) -> str:
     """Escapes special characters in TOML string literals (including newlines and control characters)."""
     raw = as_posix(val)
     return (
@@ -903,12 +903,12 @@ def _escape_toml_string(val: Any) -> str:
     )
 
 
-def _format_toml_key_segment(key: str) -> str:
+def format_toml_key_segment(key: str) -> str:
     """Formats a single TOML key or table path segment, quoting keys outside `[A-Za-z0-9_-]+`."""
     return branch(
         bool(_BARE_TOML_KEY_RE.match(key)),
         lambda: key,
-        lambda: f'"{_escape_toml_string(key)}"',
+        lambda: f'"{escape_toml_string(key)}"',
     )
 
 
@@ -926,7 +926,7 @@ def _format_toml_kv_pair(key: Any, val: Any) -> Optional[str]:
     """Formats a `key = val` line (or inline-table entry), returning None when `val` is None."""
     return when_not_none(
         _format_toml_value(val),
-        lambda fv: f"{_format_toml_key_segment(str(key))} = {fv}",
+        lambda fv: f"{format_toml_key_segment(str(key))} = {fv}",
     )
 
 
@@ -944,12 +944,12 @@ def _format_toml_value(val: Any) -> Optional[str]:
     if isinstance(val, (list, tuple)):
         formatted_items = filter(None, map(_format_toml_value, val))
         return f"[{', '.join(formatted_items)}]"
-    return f'"{_escape_toml_string(val)}"'
+    return f'"{escape_toml_string(val)}"'
 
 
 def _dump_section_entry(parent_prefix: str, key: str, val: Any) -> List[str]:
     """Formats a nested dict or array-of-dicts entry under `parent_prefix`."""
-    seg = _format_toml_key_segment(str(key))
+    seg = format_toml_key_segment(str(key))
     full_name = branch(bool(parent_prefix), lambda: f"{parent_prefix}.{seg}", lambda: seg)
     if isinstance(val, dict):
         return _dump_table(full_name, val, is_array_entry=False)

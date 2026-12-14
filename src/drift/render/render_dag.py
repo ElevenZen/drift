@@ -495,9 +495,10 @@ class PackageConfigNode(FileNode[Optional[Path]]):
     def digest(self, context: "DigestionContext") -> None:
         from ..config.package_config import PackageConfig
         from ..config.package_loader import resolve_and_interpolate_package_config
+        from ..core.constants import CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION, SYNTAX_VERSION_KEY
         from ..core.exceptions import ConfigError
         from ..hooks.package_config_hook import apply_package_hook
-        from ..utils.config_utils import parse_config_toml
+        from ..utils.config_utils import parse_config_toml, parse_syntax_version
         from ..utils.func_utils import when_none
         from ..utils.toml_utils import merge_toml, dump_toml
         from .render_digester import prune_obsolete_config_files
@@ -516,11 +517,18 @@ class PackageConfigNode(FileNode[Optional[Path]]):
                     is_rendered_template = isinstance(dep, EngineOutputFileNode) or (
                         dep.src_path is not None and dep.src_path.name != dep.dst_path.name
                     )
+                    effective_src = when_none(dep.src_path, dep.dst_path)
                     parsed_dep = parse_config_toml(
                         dep.dst_path.read_text(encoding="utf-8"),
-                        source_path=when_none(dep.src_path, dep.dst_path),
+                        source_path=effective_src,
                         is_rendered_template=is_rendered_template,
                     )
+                    if SYNTAX_VERSION_KEY in parsed_dep:
+                        parse_syntax_version(
+                            parsed_dep,
+                            supported_version=CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION,
+                            context=f"package '{context.package_name}' configuration file '{effective_src.name}'",
+                        )
                     combined_dict = merge_toml(combined_dict, parsed_dep)
                 else:
                     raise FileNotFoundError(f"Dependency output file not found: {dep.dst_path}")

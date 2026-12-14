@@ -90,7 +90,9 @@ from typing import (
 
 from ..core.constants import (
     CONFIG_DIR_NAME,
+    CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
     FORBIDDEN_PACKAGE_NAMES,
+    SYNTAX_VERSION_KEY,
     InstallMethod,
     RollbackPolicy,
 )
@@ -129,6 +131,7 @@ from ..utils.config_utils import (
     parse_config_path,
     parse_hook_timeout,
     parse_optional_config_path,
+    parse_syntax_version,
     partition_config_outcomes,
     validate_known_keys,
 )
@@ -504,6 +507,7 @@ class WorkspaceConfig(AlwaysTruthy):
     PACKAGES_ENABLE_DEFAULT_KEY: ClassVar[str] = "DEFAULT"
     WORKSPACE_PACKAGES_DEFAULT_KEY: ClassVar[str] = PACKAGES_ENABLE_DEFAULT_KEY
     KNOWN_TOP_SECTIONS: ClassVar[Tuple[str, ...]] = (
+        SYNTAX_VERSION_KEY,
         "workspace",
         "packages",
         "render",
@@ -531,6 +535,7 @@ class WorkspaceConfig(AlwaysTruthy):
     #   4. Reading `drift_package.toml` of already-installed dependency packages not rendered in the current
     #      pipeline (`resolve_target_package_order`).
     install_path_mask: Optional[Path] = None
+    syntax_version: int = CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION
 
     def __init__(
         self,
@@ -544,6 +549,7 @@ class WorkspaceConfig(AlwaysTruthy):
         settings: Optional[SettingsConfig] = None,
         render_cache: Optional[RenderCache] = None,
         install_path_mask: Optional[Union[Path, str]] = None,
+        syntax_version: int = CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
     ) -> None:
         if not isinstance(packages_enable, (dict, Mapping)):
             raise ConfigError("packages_enable must be a dictionary.")
@@ -563,11 +569,13 @@ class WorkspaceConfig(AlwaysTruthy):
         self.settings = when_none(settings, SettingsConfig)
         self.render_cache = when_none(render_cache, RenderCache)
         self.install_path_mask = parse_optional_config_path(install_path_mask, "install_path_mask", dot_as_none=False)
+        self.syntax_version = syntax_version
         self.validate()
 
     def validate(self) -> None:
         """Validates top-level WorkspaceConfig invariants:
         - `drift_root` must be a strictly absolute `Path`.
+        - `syntax_version` must be an integer matching `CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION` (rejecting `bool`).
         - `workspace`, `packages_enable`, `packages_enable_default`, `render_engine_configs`, `secrets`,
           `env_resolve`, `settings`, and `render_cache` must match their canonical field types.
         - `install_path_mask` must be `None` or a strictly absolute `Path`.
@@ -589,7 +597,14 @@ class WorkspaceConfig(AlwaysTruthy):
             "drift_root must be an absolute Path.",
             None,
         )
-        required_messages = filter(None, (root_abs_err, *check_field_types(self, expected_types)))
+        syntax_ver_err = choose(
+            isinstance(self.syntax_version, bool)
+            or not isinstance(self.syntax_version, int)
+            or self.syntax_version != CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
+            f"syntax_version must be integer {CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION}, got {self.syntax_version!r}.",
+            None,
+        )
+        required_messages = filter(None, (root_abs_err, syntax_ver_err, *check_field_types(self, expected_types)))
 
         install_mask_err = branch(
             self.install_path_mask is None,
@@ -843,6 +858,15 @@ class WorkspaceConfig(AlwaysTruthy):
             raise ConfigError("drift_root must be an absolute Path.")
         resolved_root = drift_root.resolve()
 
+        # Validate syntax_version FIRST before checking top-level keys so future schema versions
+        # report an explicit version mismatch instead of unknown-section noise.
+        syntax_version = parse_syntax_version(
+            data,
+            supported_version=CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
+            context="workspace configuration",
+            default_when_missing=CURRENT_WORKSPACE_CONFIG_SYNTAX_VERSION,
+        )
+
         # Error for unknown top-level sections
         validate_known_keys(
             data,
@@ -928,6 +952,7 @@ class WorkspaceConfig(AlwaysTruthy):
             secrets=secrets,
             env_resolve=env_res,
             settings=settings,
+            syntax_version=syntax_version,
         )
 
     @classmethod

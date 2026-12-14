@@ -11,7 +11,7 @@ This document specifies Drift's global workspace and package configuration schem
 
 ## 1. Global Workspace Configuration (`config/drift_workspace.toml`)
 
-Rather than scanning the filesystem blindly, the Drift engine relies on a centralized workspace configuration file at `config/drift_workspace.toml` (which can itself be a template named `drift_workspace.envst.toml` and overlaid by `drift_workspace.local.toml` / `drift_workspace.local.envst.toml`).
+Rather than scanning the filesystem blindly, the Drift engine relies on a centralized workspace configuration file at `config/drift_workspace.toml` (which can itself be a template named `drift_workspace.envst.toml` and overlaid by `drift_workspace.local.toml` / `drift_workspace.local.envst.toml`). All persistent configuration files (`drift_workspace.toml`, `drift_package.toml`, `install/state.toml`, and `render_lock.json`) share a top-level `syntax_version = 1` schema guard (validated via [`parse_syntax_version`](../../src/drift/utils/config_utils.py) before key allowlists; omitted TOML `syntax_version` defaults to `1`).
 
 It orchestrates four core responsibilities:
 1. **Workspace Paths & Rendering Engines**: Defines directories (`source_directory`, `render_directory`, `install_directory`, `backup_directory`, `default_target_directory`, `default_install_method`) and template engines with their file suffixes and rendering commands.
@@ -23,6 +23,7 @@ It orchestrates four core responsibilities:
 # =====================================================================
 # drift_workspace.toml Configuration
 # =====================================================================
+syntax_version = 1
 
 [workspace]
 source_directory = "src"
@@ -137,6 +138,8 @@ def configure_package(context: PackageHookContext) -> Dict[str, Any]:
 
 ### 3.3 Full `drift_package.toml` Reference Schema
 ```toml
+syntax_version = 1
+
 [package]
 # hook_file = "drift_package.py"
 enable_render = true

@@ -356,7 +356,7 @@ Defined in [`src/drift/render/render_lock.py`](../../src/drift/render/render_loc
 
 ```json
 {
-  "version": 1,
+  "syntax_version": 1,
   "config_hashes": [
     "1a2b3c...",
     "4d5e6f..."
@@ -370,6 +370,8 @@ Defined in [`src/drift/render/render_lock.py`](../../src/drift/render/render_loc
   ]
 }
 ```
+
+If `render_lock.json` is missing `"syntax_version"` or carries a mismatched value, `RenderLockfile.load_from_dir` cleanly returns an empty lockfile so the next render refreshes the cache automatically.
 
 #### 3-Bucket Isolation Invariant
 * **`RenderBucket.CONFIG` (`config_hashes`)**: Cryptographic proofs for Phase 1 configuration dependencies.

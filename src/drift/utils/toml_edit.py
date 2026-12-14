@@ -4,7 +4,7 @@ Edits raw TOML text without a parse-and-dump round trip, so user comments, blank
 key order, `${VAR}` template expressions, quoting style, and line endings survive
 byte-for-byte outside of the edited lines. Lexical scanning and value checks reuse
 helpers from `toml_utils` (`_ParserState`, `_strip_line_comment`, `_find_unquoted`,
-`_unquote_simple_key`, `_escape_toml_string`, `parse_toml_value`) so that commented-out
+`_unquote_simple_key`, `escape_toml_string`, `parse_toml_value`) so that commented-out
 headers, header-like text inside multiline strings, and multiline arrays are never
 mistaken for section headers.
 
@@ -76,7 +76,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from .func_utils import branch, choose
 from .toml_utils import (
     _ParserState,
-    _escape_toml_string,
+    escape_toml_string,
     _find_unquoted,
     _strip_line_comment,
     _unquote_simple_key,
@@ -191,7 +191,7 @@ def format_toml_key(key: str) -> str:
     """Formats a key as a bare key when possible, otherwise as a basic quoted string."""
     if not key:
         raise ValueError("TOML key must be a non-empty string.")
-    return branch(bool(_BARE_KEY_RE.match(key)), lambda: key, lambda: f'"{_escape_toml_string(key)}"')
+    return branch(bool(_BARE_KEY_RE.match(key)), lambda: key, lambda: f'"{escape_toml_string(key)}"')
 
 
 def _classify_logical_line(logical: str, start: int, end: int) -> TomlLogicalLine:
