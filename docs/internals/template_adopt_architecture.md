@@ -174,10 +174,10 @@ class TwoStepDerenderPlan(SerializableModel):
 
 
 @dataclass
-class AdoptPatch(SerializableModel):
+class AdoptPatch:
     """Unified patch & target container for both modifications and renames (static or templated)."""
     src_match: Optional[RenderSourceMatch] = None
-    patch_from: Path = field(default_factory=Path)
+    patch_from: Optional[Path] = None
     has_conflict: bool = False
     clean_hunks: Tuple[CleanPatchHunk, ...] = ()
     conflict_clusters: Tuple[ConflictCluster, ...] = ()

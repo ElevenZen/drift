@@ -269,9 +269,9 @@ WAL_ACTIONS_FILE_NAME = "actions.json"
 
 class DirMode(str, Enum):
     """Controls directory inclusion in folder comparison and path listing operations."""
-    NO_DIR = "no-dir"
-    ONLY_EMPTY_DIR = "only-empty-dir"
-    ALL_DIRS = "all-dirs"
+    NO_DIR = "no_dir"
+    ONLY_EMPTY_DIR = "only_empty_dir"
+    ALL_DIRS = "all_dirs"
 
     def __str__(self) -> str:
         return self.value

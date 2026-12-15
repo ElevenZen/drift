@@ -458,6 +458,30 @@ class TestPackageHook(unittest.TestCase):
         step_dict = res.steps[0].to_dict()
         self.assertEqual(step_dict["executable_path"], test_script.resolve().as_posix())
         self.assertEqual(step_dict["command"], ["/bin/bash", test_script.resolve().as_posix()])
+        self.assertNotIn("error", step_dict)
+        self.assertIsNone(step_dict["error_message"])
+        self.assertIsNone(step_dict["error_type"])
+        from drift.models.workspace_models import CommandStepResult
+        err_step = CommandStepResult(
+            executable_path=test_script.resolve(),
+            command=("/bin/bash", test_script.resolve().as_posix()),
+            cwd=test_script.parent.resolve(),
+            exit_code=1,
+            error=RuntimeError("boom"),
+        )
+        err_step_dict = err_step.to_dict()
+        self.assertNotIn("error", err_step_dict)
+        self.assertEqual(err_step_dict["error_message"], "boom")
+        self.assertEqual(err_step_dict["error_type"], "RuntimeError")
+        bare_err_step = CommandStepResult(
+            executable_path=test_script.resolve(),
+            command=("/bin/bash", test_script.resolve().as_posix()),
+            cwd=test_script.parent.resolve(),
+            exit_code=1,
+            error=RuntimeError(),
+        ).to_dict()
+        self.assertEqual(bare_err_step["error_message"], "RuntimeError")
+        self.assertEqual(bare_err_step["error_type"], "RuntimeError")
         res_dict = res.to_dict()
         self.assertEqual(res_dict["package_tier_dir"], spec.pkg_tier_dir.as_posix())
         # Ensure disk mode remained 0644 (not mutated during execution)

@@ -47,8 +47,8 @@ Layers (ordered bottom-up by dependency):
         filter_display_actions(actions, verbose) -> List[_ActionT]
 
     Layer 3: Backup Stashing, WAL Recording & Host Execution
-        _stash_existing_backup(backup_dest, backup_pkg_root, sudo) -> None
-        backup_item(src, backup_dest, backup_pkg_root, sudo, resolve_symlinks) -> None
+        _stash_existing_backup(backup_dest, backup_package_dir, sudo) -> None
+        backup_item(src, backup_dest, backup_package_dir, sudo, resolve_symlinks) -> None
         _find_missing_dir_chain(dst_path) -> List[Path]
         _build_missing_dir_wal_actions(dir_path, wal_dir, reason) -> List[FileAction]
         _append_wal_actions(wal_dir, actions) -> None
@@ -191,7 +191,7 @@ class FileAction(SerializableModel, Generic[_SrcT, _DstT]):
     def from_dict(cls, data: Mapping[str, Any]) -> "FileAction":
         """Reconstructs a NormalFileAction or BackupFileAction from a serialized dictionary."""
         action_type = FileActionType(data["action_type"])
-        if action_type in BACKUP_ACTION_TYPES and data.get("backup_pkg_root") is not None:
+        if action_type in BACKUP_ACTION_TYPES and data.get("backup_package_dir") is not None:
             return BackupFileAction.from_dict(data)
         return NormalFileAction.from_dict(data)
 
@@ -219,7 +219,7 @@ class NormalFileAction(FileAction[Optional[Path], Optional[Path]]):
 @dataclass
 class BackupFileAction(FileAction[Path, Path]):
     """Declarative specification of a backup operation (BACKUP_OVERWRITE or BACKUP_PRUNE) with non-optional fields."""
-    backup_pkg_root: Path
+    backup_package_dir: Path
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "BackupFileAction":
@@ -229,7 +229,7 @@ class BackupFileAction(FileAction[Path, Path]):
             src_path=Path(data["src_path"]),
             dst_path=Path(data["dst_path"]),
             reason=str(data.get("reason") or ""),
-            backup_pkg_root=Path(data["backup_pkg_root"]),
+            backup_package_dir=Path(data["backup_package_dir"]),
         )
 
 
@@ -367,12 +367,12 @@ def filter_display_actions(
 
 def _stash_existing_backup(
     backup_dest: Path,
-    backup_pkg_root: Path,
+    backup_package_dir: Path,
     sudo: bool,
 ) -> None:
     """Preserves an existing backup_dest in backup/<pkg>/wal/stash/ before overwriting it.
 
-    Computes the stash destination via rebase_path(backup_dest, backup_pkg_root, stash_root).
+    Computes the stash destination via rebase_path(backup_dest, backup_package_dir, stash_root).
     If a stash entry already exists at stash_dest (from an earlier step within the same
     uncommitted transaction), the earliest stash entry is preserved and the intermediate
     backup_dest is removed.
@@ -380,8 +380,8 @@ def _stash_existing_backup(
     if not (backup_dest.exists() or backup_dest.is_symlink()):
         return
 
-    stash_root = backup_pkg_root / BackupSubfolder.WAL / BackupSubfolder.STASH
-    stash_dest = rebase_path(backup_dest, backup_pkg_root, stash_root)
+    stash_root = backup_package_dir / BackupSubfolder.WAL / BackupSubfolder.STASH
+    stash_dest = rebase_path(backup_dest, backup_package_dir, stash_root)
     if stash_dest is None or stash_dest == backup_dest or stash_dest.exists() or stash_dest.is_symlink():
         remove_tree(backup_dest, sudo)
         return
@@ -393,7 +393,7 @@ def _stash_existing_backup(
 def backup_item(
     src: Path,
     backup_dest: Path,
-    backup_pkg_root: Path,
+    backup_package_dir: Path,
     sudo: bool,
     resolve_symlinks: bool = True,
 ) -> None:
@@ -405,7 +405,7 @@ def backup_item(
     if not src.exists() and not src.is_symlink():
         return
 
-    _stash_existing_backup(backup_dest, backup_pkg_root, sudo)
+    _stash_existing_backup(backup_dest, backup_package_dir, sudo)
 
     if not resolve_symlinks:
         move_tree(src, backup_dest, sudo, resolve_symlinks=False)
@@ -635,7 +635,7 @@ def execute_single_action(
         backup_item(
             src=action.src_path,
             backup_dest=action.dst_path,
-            backup_pkg_root=action.backup_pkg_root,
+            backup_package_dir=action.backup_package_dir,
             sudo=context.sudo,
             resolve_symlinks=context.resolve_symlinks,
         )

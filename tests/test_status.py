@@ -161,6 +161,10 @@ class TestStatus(unittest.TestCase):
         self.assertEqual(modified_res[0].pending_status, "STAGED")
         self.assertIsNotNone(modified_res[0].pending_changes)
         self.assertTrue(any("drift_package.toml" in p.as_posix() for p in modified_res[0].pending_changes.modified))
+        self.assertTrue(len(modified_res[0].pending_changes.matches) > 0)
+        pending_json = modified_res.to_dict()["packages"][0]["pending_changes"]
+        self.assertNotIn("matches", pending_json)
+        self.assertTrue(any("drift_package.toml" in p for p in pending_json["modified"]))
 
     def test_status_list_only(self):
         """Verifies status list_only (-l, --list) returns fast metadata without render/compare."""

@@ -170,14 +170,14 @@ class TwoStepDerenderPlan(SerializableModel):
 
 
 @dataclass
-class AdoptPatch(SerializableModel):
+class AdoptPatch:
     """Unified patch & target container for both modifications and renames (static or templated).
 
     Stored in `PackageAdoptPlan.mod_patches` keyed by `rel_mod.as_posix()` for modifications
     and `get_rename_patch_key(old_rel, new_rel)` for renames.
     """
     src_match: Optional[RenderSourceMatch] = None
-    patch_from: Path = field(default_factory=Path)
+    patch_from: Optional[Path] = None
     has_conflict: bool = False
     clean_hunks: Tuple[CleanPatchHunk, ...] = ()
     conflict_clusters: Tuple[ConflictCluster, ...] = ()
@@ -236,7 +236,7 @@ def _default_render_engines() -> RenderEngineRegistry:
 
 
 @dataclass
-class AdoptOptions(SerializableModel, AlwaysTruthy):
+class AdoptOptions(AlwaysTruthy):
     """Configuration options controlling drift adoption behavior."""
     interactive: bool = False
     accept_conflicts: bool = False
@@ -292,18 +292,18 @@ class PackageDriftFiles(SerializableModel):
 
 
 @dataclass
-class PackageAdoptPlan(SerializableModel):
+class PackageAdoptPlan:
     """Structured plan representing detected system drifts for a single package."""
     package: str = ""
-    src_pkg_dir: Path = field(default_factory=Path)
-    src_dir_to_render: Path = field(default_factory=Path)
-    install_pkg_dir: Path = field(default_factory=Path)
-    render_pkg_dir: Path = field(default_factory=Path)
+    src_pkg_dir: Optional[Path] = None
+    src_dir_to_render: Optional[Path] = None
+    install_pkg_dir: Optional[Path] = None
+    render_pkg_dir: Optional[Path] = None
     render_engines: RenderEngineRegistry = field(default_factory=_default_render_engines)
     drifts: PackageDriftFiles = field(default_factory=PackageDriftFiles)
     mod_patches: Dict[str, AdoptPatch] = field(default_factory=dict)
     prepare_source_already_triggered: bool = False
-    error: Optional[str] = None
+    error_message: Optional[str] = None
 
     @property
     def additions(self) -> List[Path]:
@@ -374,14 +374,14 @@ class PackageAdoptPlan(SerializableModel):
         if self.additions:
             lines.append("   [+] Additions (will be copied to source):")
             lines.extend(
-                f"       + {item.as_posix()}{choose((self.install_pkg_dir / item).is_dir(), ' (directory)', '')}"
+                f"       + {item.as_posix()}{choose(self.install_pkg_dir is not None and (self.install_pkg_dir / item).is_dir(), ' (directory)', '')}"
                 for item in self.additions
             )
 
         if self.deletions:
             lines.append("   [-] Deletions (will be removed from source):")
             lines.extend(
-                f"       - {item.as_posix()}{choose((self.src_dir_to_render / item).is_dir(), ' (directory)', '')}"
+                f"       - {item.as_posix()}{choose(self.src_dir_to_render is not None and (self.src_dir_to_render / item).is_dir(), ' (directory)', '')}"
                 for item in self.deletions
             )
 
@@ -409,7 +409,7 @@ class PackageAdoptPlan(SerializableModel):
 
 
 @dataclass
-class AdoptPlan(SerializableModel):
+class AdoptPlan:
     """Structured multi-package drift adoption plan."""
     plans: List[PackageAdoptPlan] = field(default_factory=list)
     options: AdoptOptions = field(default_factory=AdoptOptions)
@@ -448,7 +448,7 @@ class PackageAdoptResult(SerializableModel):
     skipped_files: List[str] = field(default_factory=list)
     conflicted_files: List[str] = field(default_factory=list)
     status: AdoptStatus = AdoptStatus.SUCCESS
-    error: Optional[str] = None
+    error_message: Optional[str] = None
     dry_run: bool = field(default=False, repr=False, metadata={"serialize": False})
     plan: PackageAdoptPlan = field(
         default_factory=PackageAdoptPlan,
@@ -528,8 +528,8 @@ class PackageAdoptResult(SerializableModel):
             lines.append("   [S] Skipped:")
             lines.extend(f"       S {item}" for item in self.skipped_files)
 
-        if self.error:
-            lines.append(f"   Error: {self.error}")
+        if self.error_message:
+            lines.append(f"   Error: {self.error_message}")
 
         return "\n".join(lines)
 

@@ -362,7 +362,7 @@ def execute_stage_packages(
     """
     dry_run = plan.options.dry_run
     if not plan.pkg_metadata:
-        return StageResult(command="stage", status="SUCCESS", packages_changed=[], plans=[], dry_run=dry_run)
+        return StageResult(command="stage", status="SUCCESS", packages_changed=[], packages=[], dry_run=dry_run)
 
     package_order = plan.packages_stage_order
 
@@ -395,7 +395,7 @@ def execute_stage_packages(
         command="stage",
         status="SUCCESS",
         packages_changed=list(map(attrgetter("package"), packages_to_stage)),
-        plans=packages_to_stage,
+        packages=packages_to_stage,
         dry_run=dry_run,
     )
 
@@ -426,7 +426,7 @@ def run_primitive_4_stage_render_to_install(
         options=options,
     )
     if not plan.pkg_metadata:
-        return StageResult(command="stage", status="SUCCESS", packages_changed=[], plans=[], dry_run=plan.options.dry_run)
+        return StageResult(command="stage", status="SUCCESS", packages_changed=[], packages=[], dry_run=plan.options.dry_run)
     return execute_stage_packages(
         workspace_config,
         plan=plan,

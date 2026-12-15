@@ -1025,7 +1025,7 @@ class TestFileUtils(unittest.TestCase):
             src_path=self.root / "target" / "file.txt",
             dst_path=self.root / "backup" / "pkg" / "overwritten" / "file.txt",
             reason="Colliding regular file",
-            backup_pkg_root=self.root / "backup" / "pkg",
+            backup_package_dir=self.root / "backup" / "pkg",
         )
         self.assertIsInstance(backup_action, FileAction)
         self.assertFalse(isinstance(backup_action, NormalFileAction))
@@ -1040,11 +1040,12 @@ class TestFileUtils(unittest.TestCase):
         serialized = backup_action.to_dict()
         self.assertEqual(serialized["action_type"], "BACKUP_OVERWRITE")
         self.assertEqual(serialized["reason"], "Colliding regular file")
-        self.assertEqual(Path(serialized["backup_pkg_root"]), self.root / "backup" / "pkg")
+        self.assertEqual(Path(serialized["backup_package_dir"]), self.root / "backup" / "pkg")
+        self.assertNotIn("backup_pkg_root", serialized)
 
         restored = BackupFileAction.from_dict(serialized)
         self.assertEqual(restored, backup_action)
-        self.assertEqual(restored.backup_pkg_root, self.root / "backup" / "pkg")
+        self.assertEqual(restored.backup_package_dir, self.root / "backup" / "pkg")
         self.assertEqual(FileAction.from_dict(serialized), backup_action)
         self.assertIsInstance(FileAction.from_dict(serialized), BackupFileAction)
 
@@ -1052,14 +1053,14 @@ class TestFileUtils(unittest.TestCase):
         """Verifies backup_item moves existing backup_dest into wal/stash/ via rebase_path and preserves earliest stash."""
         from drift.core.file_action import restore_wal_stash
 
-        backup_pkg_root = self.root / "backup" / "pkg_stash"
-        backup_dest_overwritten = backup_pkg_root / "overwritten" / "nested" / "app.conf"
-        stash_dest_overwritten = backup_pkg_root / "wal" / "stash" / "overwritten" / "nested" / "app.conf"
+        backup_package_dir = self.root / "backup" / "pkg_stash"
+        backup_dest_overwritten = backup_package_dir / "overwritten" / "nested" / "app.conf"
+        stash_dest_overwritten = backup_package_dir / "wal" / "stash" / "overwritten" / "nested" / "app.conf"
 
         # 1. Cold backup: no existing backup at backup_dest -> no stash created
         src1 = self.root / "host_v1.conf"
         src1.write_text("original host v1", encoding="utf-8")
-        backup_item(src1, backup_dest_overwritten, backup_pkg_root=backup_pkg_root, sudo=False)
+        backup_item(src1, backup_dest_overwritten, backup_package_dir=backup_package_dir, sudo=False)
         self.assertFalse(src1.exists())
         self.assertEqual(backup_dest_overwritten.read_text(encoding="utf-8"), "original host v1")
         self.assertFalse(stash_dest_overwritten.exists())
@@ -1067,7 +1068,7 @@ class TestFileUtils(unittest.TestCase):
         # 2. Second backup to same backup_dest: existing v1 is stashed to wal/stash/overwritten/nested/app.conf
         src2 = self.root / "host_v2.conf"
         src2.write_text("intermediate host v2", encoding="utf-8")
-        backup_item(src2, backup_dest_overwritten, backup_pkg_root=backup_pkg_root, sudo=False)
+        backup_item(src2, backup_dest_overwritten, backup_package_dir=backup_package_dir, sudo=False)
         self.assertFalse(src2.exists())
         self.assertEqual(backup_dest_overwritten.read_text(encoding="utf-8"), "intermediate host v2")
         self.assertTrue(stash_dest_overwritten.is_file())
@@ -1076,28 +1077,28 @@ class TestFileUtils(unittest.TestCase):
         # 3. Third backup in same uncommitted transaction: earliest stash (v1) is preserved, not overwritten by v2
         src3 = self.root / "host_v3.conf"
         src3.write_text("latest host v3", encoding="utf-8")
-        backup_item(src3, backup_dest_overwritten, backup_pkg_root=backup_pkg_root, sudo=False)
+        backup_item(src3, backup_dest_overwritten, backup_package_dir=backup_package_dir, sudo=False)
         self.assertEqual(backup_dest_overwritten.read_text(encoding="utf-8"), "latest host v3")
         self.assertEqual(stash_dest_overwritten.read_text(encoding="utf-8"), "original host v1")
 
         # 4. Also test stashing in deleted/ subfolder
-        backup_dest_deleted = backup_pkg_root / "deleted" / "old.txt"
-        stash_dest_deleted = backup_pkg_root / "wal" / "stash" / "deleted" / "old.txt"
+        backup_dest_deleted = backup_package_dir / "deleted" / "old.txt"
+        stash_dest_deleted = backup_package_dir / "wal" / "stash" / "deleted" / "old.txt"
         del_v1 = self.root / "del_v1.txt"
         del_v1.write_text("deleted v1", encoding="utf-8")
-        backup_item(del_v1, backup_dest_deleted, backup_pkg_root=backup_pkg_root, sudo=False)
+        backup_item(del_v1, backup_dest_deleted, backup_package_dir=backup_package_dir, sudo=False)
 
         del_v2 = self.root / "del_v2.txt"
         del_v2.write_text("deleted v2", encoding="utf-8")
-        backup_item(del_v2, backup_dest_deleted, backup_pkg_root=backup_pkg_root, sudo=False)
+        backup_item(del_v2, backup_dest_deleted, backup_package_dir=backup_package_dir, sudo=False)
         self.assertEqual(backup_dest_deleted.read_text(encoding="utf-8"), "deleted v2")
         self.assertEqual(stash_dest_deleted.read_text(encoding="utf-8"), "deleted v1")
 
         # 5. Restore WAL stash: restores v1 to both overwritten/ and deleted/, cleans up wal/stash/
-        restore_wal_stash(backup_pkg_root, sudo=False)
+        restore_wal_stash(backup_package_dir, sudo=False)
         self.assertEqual(backup_dest_overwritten.read_text(encoding="utf-8"), "original host v1")
         self.assertEqual(backup_dest_deleted.read_text(encoding="utf-8"), "deleted v1")
-        self.assertFalse((backup_pkg_root / "wal" / "stash").exists())
+        self.assertFalse((backup_package_dir / "wal" / "stash").exists())
 
     def test_wal_recording_and_rollback_package_wal(self) -> None:
         """Verifies WAL recording of reversible actions (including newly created ENSURE_DIR chains) and LIFO reversal."""
@@ -1149,7 +1150,7 @@ class TestFileUtils(unittest.TestCase):
                 src_path=host_collide,
                 dst_path=prior_backup,
                 reason="Colliding regular file",
-                backup_pkg_root=backup_pkg_root,
+                backup_package_dir=backup_pkg_root,
             ),
             # Backup prune
             BackupFileAction(
@@ -1157,7 +1158,7 @@ class TestFileUtils(unittest.TestCase):
                 src_path=host_orphan,
                 dst_path=backup_pkg_root / "deleted" / "orphan.txt",
                 reason="Orphan prune",
-                backup_pkg_root=backup_pkg_root,
+                backup_package_dir=backup_pkg_root,
             ),
             # Create copy and keep file
             NormalFileAction(action_type=FileActionType.CREATE_COPY, src_path=src_copy, dst_path=copied_target),
@@ -1237,7 +1238,7 @@ class TestFileUtils(unittest.TestCase):
             src_path=self.root / "src_f",
             dst_path=self.root / "backup" / "pkg_append" / "overwritten" / "src_f",
             reason="Colliding file",
-            backup_pkg_root=self.root / "backup" / "pkg_append",
+            backup_package_dir=self.root / "backup" / "pkg_append",
         )
         _append_wal_actions(wal_dir, [action2])
 

@@ -2805,7 +2805,7 @@ render_command = "bash -c 'cat %i %s'"
         res_failed = AdoptResult(
             command="adopt",
             status=AdoptStatus.FAILED,
-            packages=[PackageAdoptResult(package=pkg, status=AdoptStatus.FAILED, error="Simulated error")],
+            packages=[PackageAdoptResult(package=pkg, status=AdoptStatus.FAILED, error_message="Simulated error")],
             error_message="Simulated error",
         )
         self.assertIn("[❌ FAILED]", res_failed.format_text())
@@ -2885,6 +2885,49 @@ render_command = "bash -c 'cat %i %s'"
         res_from_plan = adopt_models.PackageAdoptResult(plan=adopt_models.PackageAdoptPlan(package="pkg_beta"))
         self.assertEqual(res_from_plan.package, "pkg_beta")
         self.assertEqual(res_from_plan.plan.package, "pkg_beta")
+
+        # Verify internal adopt planning/options structs do not inherit SerializableModel
+        from drift.core.serialization import SerializableModel
+        from drift.adopt.adopt_handlers import _require_patch_from
+        from drift.adopt.adopt_actions import patch_and_edit
+
+        for internal_cls in (
+            adopt_models.AdoptOptions,
+            adopt_models.AdoptPatch,
+            adopt_models.PackageAdoptPlan,
+            adopt_models.AdoptPlan,
+        ):
+            self.assertFalse(issubclass(internal_cls, SerializableModel))
+
+        # Verify None path fields on PackageAdoptPlan / AdoptPatch are handled safely
+        none_dirs_plan = adopt_models.PackageAdoptPlan(
+            package="pkg_beta",
+            drifts=adopt_models.PackageDriftFiles(
+                additions=[Path("added.txt")],
+                deletions=[Path("deleted.txt")],
+            ),
+        )
+        none_dirs_text = none_dirs_plan.format_text()
+        self.assertIn("+ added.txt", none_dirs_text)
+        self.assertIn("- deleted.txt", none_dirs_text)
+
+        with self.assertRaises(ValueError):
+            _require_patch_from(adopt_models.AdoptPatch())
+
+        with self.assertRaises(ValueError):
+            execute_package_adopt(self.workspace_config, none_dirs_plan)
+
+        converged_only_plan = adopt_models.PackageAdoptPlan(
+            package="pkg_conv_only",
+            drifts=adopt_models.PackageDriftFiles(converged_files=[Path("same.txt")]),
+        )
+        conv_res = execute_package_adopt(self.workspace_config, converged_only_plan)
+        self.assertEqual(conv_res.status, AdoptStatus.SUCCESS)
+        self.assertEqual(conv_res.adopted_converged, ["same.txt"])
+
+        dummy_file = Path(self.temp_dir.name) / "dummy_patch_target.txt"
+        dummy_file.write_text("hello\n", encoding="utf-8")
+        self.assertTrue(patch_and_edit(dummy_file, adopt_models.AdoptPatch(patch_from=None)))
 
         # Verify zero circular imports when importing modules in various orders in fresh Python processes
         for import_stmt in (

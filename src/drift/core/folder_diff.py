@@ -58,7 +58,7 @@ class FolderDiff:
     added: List[Path] = field(default_factory=list)
     modified: List[Path] = field(default_factory=list)
     deleted: List[Path] = field(default_factory=list)
-    matches: List[Path] = field(default_factory=list)
+    matches: List[Path] = field(default_factory=list, metadata={"serialize": False})
     permissions_differ: List[Path] = field(default_factory=list)
 
     def is_mode_only_change(self, rel_path: Path) -> bool:
@@ -94,9 +94,9 @@ def compare_folders(
     dir_mode controls directory inclusion in diff (DirMode enum or string):
       - Note: dir_mode only affects the 'added' and 'deleted' lists. The 'modified' and 'matches'
         lists only contain leaf files and symlinks, never directory nodes.
-      - "all-dirs": (default) Files, empty directories, and intermediate directory nodes are returned in added/deleted.
-      - "only-empty-dir": Files and empty directory placeholders are returned in added/deleted.
-      - "no-dir": Only files and symlinks are returned in added/deleted (no directories).
+      - "all_dirs": (default) Files, empty directories, and intermediate directory nodes are returned in added/deleted.
+      - "only_empty_dir": Files and empty directory placeholders are returned in added/deleted.
+      - "no_dir": Only files and symlinks are returned in added/deleted (no directories).
 
     Application Order & Multi-Level Type Changes:
       - In folder delivery (both forward installation and reverse sync), additions and updates
@@ -565,9 +565,9 @@ def list_folder_paths(
     are prefixed by base_rel.
 
     dir_mode controls directory inclusion (DirMode enum or string):
-      - "all-dirs": (default) Files, empty directories, and intermediate directory nodes are returned.
-      - "only-empty-dir": Files and empty directory placeholders are returned.
-      - "no-dir": Only files and symlinks are returned (no directory nodes).
+      - "all_dirs": (default) Files, empty directories, and intermediate directory nodes are returned.
+      - "only_empty_dir": Files and empty directory placeholders are returned.
+      - "no_dir": Only files and symlinks are returned (no directory nodes).
 
     dest_dir (optional):
       Destination store boundary (typically install_pkg_dir during reverse-sync).

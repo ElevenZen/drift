@@ -24,7 +24,7 @@
   * `InstallMethod(str, Enum)`: `DEFAULT = "symlink"`, `SYMLINK = "symlink"`, `COPY = "copy"`, with `.from_str(val)`.
   * `RollbackPolicy(str, Enum)`: `AUTO = "auto"`, `ALWAYS = "always"` (alias `"yes"`), `NEVER = "never"` (alias `"no"`), with `.from_val(val, context)`.
   * `BackupSubfolder(str, Enum)`: `OVERWRITTEN = "overwritten"`, `DELETED = "deleted"`, `WAL = "wal"`, `STASH = "stash"`.
-  * `DirMode(str, Enum)`: `NO_DIR = "no-dir"`, `ONLY_EMPTY_DIR = "only-empty-dir"`, `ALL_DIRS = "all-dirs"`, with `.from_str(val)`.
+  * `DirMode(str, Enum)`: `NO_DIR = "no_dir"`, `ONLY_EMPTY_DIR = "only_empty_dir"`, `ALL_DIRS = "all_dirs"`, with `.from_str(val)`.
   * `ExitCode(IntEnum)`: `SUCCESS = 0`, `GENERAL_ERROR = 1`, `CONFIG_ERROR = 2`, `DRIFT_DETECTED = 3`, `RENDER_ERROR = 4`, `COLLISION_ERROR = 5`, `HEALTH_CHECK_FAILED = 6`, `HOOK_SKIPPED = 7`.
 * **Hook Constants**: `LIFECYCLE_HOOK_NAMES`, `INSTALLATION_HOOK_NAMES`, `UNINSTALL_HOOK_NAMES`, `DRY_RUN_ENABLED_HOOKS`, `LIFECYCLE_HOOK_DEFAULT_TIERS`.
 * **Schema Version & Transaction State Constants**:
@@ -48,16 +48,16 @@
 * `resolve_deployable_paths_with_empty_dirs(paths: Iterable[Path]) -> Tuple[List[Path], Set[Path]]`: Maps `.drift_keep` stub paths to parent empty directories.
 
 ### [`folder_diff.py`](folder_diff.py) — Directory Tree Comparison
-* `FolderDiff(added: List[Path], modified: List[Path], deleted: List[Path], matches: List[Path])`.
+* `FolderDiff(added: List[Path], modified: List[Path], deleted: List[Path], matches: List[Path], permissions_differ: List[Path])` (`matches` marked `metadata={"serialize": False}` so JSON deltas omit unchanged files).
 * `compare_folders(src_dir, dst_dir, ignore_handler=None, src_only=False, translate_mode=None, ...) -> FolderDiff`: Compares two directory trees with optional `dot-` prefix translation (`"forward"` or `"reverse"`).
 * `list_folder_paths(src_dir: Path, base_rel=None, ignore_handler=None, resolve_symlinks=True, translate_mode=None, dir_mode=DirMode.ALL_DIRS, dest_dir=None, ignore_junk_files=False) -> List[Path]`: Recursively lists paths in `src_dir`. `ignore_junk_files=True` skips `DEFAULT_JUNK_IGNORE_PATTERNS` entries (matched relative to `src_dir`, independent of `base_rel`; used by render Phase 2 & 3).
 
 ### [`file_action.py`](file_action.py) — `FileAction` Algebra, Execution & Write-Ahead Log (WAL)
 * `FileActionType(str, Enum)`: `CREATE_SYMLINK`, `CREATE_COPY`, `UPDATE_COPY`, `UPDATE_PERMISSION`, `ENSURE_DIR`, `CREATE_KEEP_FILE`, `SKIP_IDENTICAL`, `BACKUP_OVERWRITE`, `BACKUP_PRUNE`, `DELETE_ITEM`, `DELETE_TREE`, `RENDER_ITEM`, `WRITE_CONFIG`, `WRITE_CACHE`, `INFO_MESSAGE`.
-* `FileAction`, `NormalFileAction`, `BackupFileAction(backup_pkg_root: Path, ...)`: Action dataclasses with polymorphic `FileAction.from_dict(data)` deserialization and `rebase_file_action(action, old_base, new_base)`.
+* `FileAction`, `NormalFileAction`, `BackupFileAction(backup_package_dir: Path, ...)`: Action dataclasses with polymorphic `FileAction.from_dict(data)` deserialization and `rebase_file_action(action, old_base, new_base)`.
 * `FileActionExecutionContext(sudo=False, resolve_symlinks=True, convert_line_endings=None, wal_dir=None)`.
 * `execute_single_action(context: FileActionExecutionContext, action: FileAction) -> None` & `execute_delivery_actions(context: FileActionExecutionContext, actions: Sequence[FileAction]) -> None`: Executes planned actions sequentially and appends reversible actions to `context.wal_dir / "actions.json"`.
-* `backup_item(src: Path, backup_dest: Path, backup_pkg_root: Path, sudo: bool = False, resolve_symlinks: bool = True) -> None`: Moves displaced host item to `backup_dest`, stashing any pre-existing backup at `backup_dest` into `backup/<pkg>/wal/stash/` via `rebase_path`.
+* `backup_item(src: Path, backup_dest: Path, backup_package_dir: Path, sudo: bool = False, resolve_symlinks: bool = True) -> None`: Moves displaced host item to `backup_dest`, stashing any pre-existing backup at `backup_dest` into `backup/<pkg>/wal/stash/` via `rebase_path`.
 * **WAL Recovery & Hygiene**:
   * `rollback_package_wal(pkg_backup_root: Path, sudo: bool = False) -> bool`: Replays `wal/actions.json` in reverse (LIFO) order to undo host mutations.
   * `restore_wal_stash(pkg_backup_root: Path, sudo: bool = False) -> None`: Restores stashed prior backups from `wal/stash/` back to `overwritten/` and `deleted/`.

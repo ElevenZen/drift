@@ -93,7 +93,7 @@ def run_primitive_2_render_packages(
                 package=package_name,
                 drift_root=workspace_config.drift_root,
                 status="FAILED",
-                error=err_msg,
+                error_message=err_msg,
             ))
 
     if errors:

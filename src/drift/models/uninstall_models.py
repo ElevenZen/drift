@@ -240,7 +240,7 @@ class PackageUninstallResult(SerializableModel):
     converted_symlinks: List[str] = field(default_factory=list)
     restored_backups: List[RestoredBackup] = field(default_factory=list)
     status: str = "SUCCESS"
-    error: Optional[str] = None
+    error_message: Optional[str] = None
 
     @property
     def package(self) -> str:
@@ -308,6 +308,6 @@ class UninstallResult(SerializableModel):
             for pkg_res in self.packages:
                 status_icon = "✨" if pkg_res.status == "SUCCESS" else "❌"
                 lines.append(f"  {status_icon} Package '{pkg_res.package}': {pkg_res.status}")
-                if pkg_res.error:
-                    lines.append(f"     Error: {pkg_res.error}")
+                if pkg_res.error_message:
+                    lines.append(f"     Error: {pkg_res.error_message}")
         return "\n".join(lines)

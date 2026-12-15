@@ -56,7 +56,7 @@ class NewPackageResult(SerializableModel):
     command: str = "new"
     status: str = "SUCCESS"  # "SUCCESS", "FAILED"
     package: str = ""
-    package_dir: str = ""
+    source_directory: str = ""
     config_file: str = ""
     target_directory: str = ""
     install_method: InstallMethod = InstallMethod.DEFAULT
@@ -290,6 +290,7 @@ class PackageStatus(SerializableModel):
 class StatusResult(SerializableModel):
     """Container representing the aggregated status of the drift workspace across packages."""
     command: str = "status"
+    status: str = "SUCCESS"  # "SUCCESS", "FAILED"
     overall_status: str = "CLEAN"  # "CLEAN", "DRIFTED", "PENDING", "UNKNOWN", "BROKEN"
     list_only: bool = False
     packages: List[PackageStatus] = field(default_factory=list)
@@ -348,14 +349,24 @@ class PackageDiffDetail(SerializableModel):
 @dataclass
 class DiffResult(SerializableModel):
     command: str = "diff"
+    status: str = "SUCCESS"  # "SUCCESS", "FAILED"
     diff_type: WorkspaceDiffType = WorkspaceDiffType.PENDING
     packages: List[PackageDiffDetail] = field(default_factory=list)
+
+
+class ComponentStatus(str, Enum):
+    GOOD = "GOOD"
+    BROKEN = "BROKEN"
+    NOT_FOUND = "NOT_FOUND"
+
+    def __str__(self) -> str:
+        return self.value
 
 
 @dataclass
 class RepairCheckDetail(SerializableModel):
     name: str
-    status: str
+    status: ComponentStatus
     details: str
     fix_hint: Optional[str] = None
 
@@ -364,7 +375,7 @@ class RepairCheckDetail(SerializableModel):
 class RepairResult(SerializableModel):
     command: str = "repair"
     status: str = "SUCCESS"
-    overall_health: str = "good"
+    overall_health: ComponentStatus = ComponentStatus.GOOD
     dry_run: bool = False
     actions_performed: List[str] = field(default_factory=list)
     checks: List[RepairCheckDetail] = field(default_factory=list)
@@ -376,7 +387,7 @@ class RepairResult(SerializableModel):
             when_not_none(self.drift_root, lambda root: f" at '{root.as_posix()}'"),
             "",
         )
-        if self.overall_health == ComponentStatus.GOOD.value and not self.actions_performed:
+        if self.overall_health == ComponentStatus.GOOD and not self.actions_performed:
             return f"✨ Workspace{loc} is already complete and healthy. No repairs needed."
 
         header = (f"🔧 Repairing workspace{loc}...",)
@@ -393,15 +404,6 @@ class RepairResult(SerializableModel):
             lambda: ("No repair actions were required.",),
         )
         return "\n".join(chain(header, body))
-
-
-class ComponentStatus(str, Enum):
-    GOOD = "good"
-    BROKEN = "broken"
-    NOT_FOUND = "not_found"
-
-    def __str__(self) -> str:
-        return self.value
 
 
 @dataclass
@@ -440,7 +442,7 @@ class WorkspaceHealthReport:
             else:
                 icon = "⚪"
             hint_str = f" (Hint: {c.fix_hint})" if c.fix_hint and c.status != ComponentStatus.GOOD else ""
-            lines.append(f"   {icon} {c.name}: [{c.status.value.upper()}] {c.details}{hint_str}")
+            lines.append(f"   {icon} {c.name}: [{c.status.value}] {c.details}{hint_str}")
         return "\n".join(lines)
 
     def to_repair_result(
@@ -453,14 +455,14 @@ class WorkspaceHealthReport:
         checks_list = [
             RepairCheckDetail(
                 name=c.name,
-                status=c.status.value,
+                status=c.status,
                 details=c.details,
                 fix_hint=c.fix_hint,
             )
             for c in self.checks
         ]
         return RepairResult(
-            overall_health=self.overall_status.value,
+            overall_health=self.overall_status,
             dry_run=dry_run,
             actions_performed=list(actions),
             checks=checks_list,
@@ -626,11 +628,19 @@ class CommandStepResult:
     stdout: str = ""
     stderr: str = ""
     timed_out: bool = False
-    error: Optional[Exception] = field(default=None, repr=False, compare=False)
+    error: Optional[Exception] = field(default=None, repr=False, compare=False, metadata={"serialize": False})
 
     @property
     def is_success(self) -> bool:
         return self.exit_code == 0 and not self.timed_out and self.error is None
+
+    @property
+    def error_message(self) -> Optional[str]:
+        return when_not_none(self.error, lambda e: str(e) or type(e).__name__)
+
+    @property
+    def error_type(self) -> Optional[str]:
+        return when_not_none(self.error, lambda e: type(e).__name__)
 
     @property
     def display_command(self) -> str:
@@ -646,6 +656,8 @@ class CommandStepResult:
             "stdout": self.stdout,
             "stderr": self.stderr,
             "timed_out": self.timed_out,
+            "error_message": self.error_message,
+            "error_type": self.error_type,
         }
 
 

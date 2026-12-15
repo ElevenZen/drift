@@ -22,7 +22,7 @@ class TestNewPackage(unittest.TestCase):
             
             pkg_name = "test_pkg"
             res = run_primitive_10_create_new_package(config, pkg_name)
-            pkg_dir = Path(res.package_dir)
+            pkg_dir = Path(res.source_directory)
             
             self.assertEqual(res.status, "SUCCESS")
             self.assertEqual(res.package, pkg_name)
@@ -149,7 +149,7 @@ class TestNewPackage(unittest.TestCase):
             pkg_name = "custom_pkg"
             target_dir = "~/.config/nvim"
             res = run_primitive_10_create_new_package(config, pkg_name, target_directory=target_dir)
-            pkg_dir = Path(res.package_dir)
+            pkg_dir = Path(res.source_directory)
             self.assertEqual(res.target_directory, target_dir)
             
             config_file = pkg_dir / "drift_package.toml"

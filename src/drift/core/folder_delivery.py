@@ -215,7 +215,7 @@ def _plan_backup_or_delete(
             src_path=target,
             dst_path=backup_dst,
             reason=reason,
-            backup_pkg_root=context.backup_pkg_dir,
+            backup_package_dir=context.backup_pkg_dir,
         )
 
     action_type = FileActionType.DELETE_TREE if is_tree else FileActionType.DELETE_ITEM

@@ -523,7 +523,7 @@ def _assert_deletion_source_clean(
 def _build_static_adopt_patch(
     raw_diff: str,
     src_match: RenderSourceMatch,
-    patch_from: Path = Path(),
+    patch_from: Path,
 ) -> AdoptPatch:
     """Parses a static file's raw unified diff into structured CleanPatchHunks with conflict probing."""
     clean_hunks = parse_unified_patch_hunks(raw_diff)

@@ -155,18 +155,6 @@ def execute_package_adopt(
             plan=plan,
         )
 
-    if plan.has_divergent_drifts and not plan.prepare_source_already_triggered:
-        pkg_config = branch(
-            check_has_source_package_config(workspace_config, plan.src_pkg_dir),
-            lambda: PackageConfig.from_source_dir(plan.src_pkg_dir, workspace_config),
-            lambda: None,
-        )
-        if pkg_config is not None:
-            pkg_config.hooks.trigger_prepare_source(
-                render_cache=workspace_config.render_cache,
-                flags=opts.get_hook_flags(settings=workspace_config.settings),
-            )
-
     adopted_converged: List[str] = [p.as_posix() for p in plan.converged_files]
     adopted_additions: List[str] = []
     adopted_deletions: List[str] = []
@@ -182,90 +170,112 @@ def execute_package_adopt(
             f"{', '.join(p.as_posix() for p in plan.converged_files)}"
         )
 
-    for rel_path in plan.additions:
-        outcome = handle_single_addition(
-            plan.render_engines,
-            plan.src_pkg_dir,
-            plan.src_dir_to_render,
-            plan.install_pkg_dir,
-            rel_path,
-            opts.interactive,
-        )
-        if outcome == ItemAdoptOutcome.ADOPTED:
-            adopted_additions.append(rel_path.as_posix())
-            resolved_paths.append(rel_path)
-        elif outcome == ItemAdoptOutcome.CONFLICT:
-            conflicted_files.append(rel_path.as_posix())
-        else:
-            skipped_files.append(rel_path.as_posix())
-
-    for rel_path in plan.deletions:
-        outcome = handle_single_deletion(
-            plan.render_engines,
-            plan.src_dir_to_render,
-            rel_path,
-            opts.interactive,
-        )
-        if outcome == ItemAdoptOutcome.ADOPTED:
-            adopted_deletions.append(rel_path.as_posix())
-            resolved_paths.append(rel_path)
-        elif outcome == ItemAdoptOutcome.CONFLICT:
-            conflicted_files.append(rel_path.as_posix())
-        else:
-            skipped_files.append(rel_path.as_posix())
-
-    for old_rel_path, new_rel_path in plan.renames:
-        rename_key = get_rename_patch_key(old_rel_path, new_rel_path)
-        rename_patch = plan.mod_patches.get(rename_key)
-        if rename_patch is None:
-            raise SafeguardError(
-                f"Missing precomputed AdoptPatch for rename '{old_rel_path.as_posix()} -> {new_rel_path.as_posix()}' "
-                f"in package '{plan.package}'."
+    if plan.has_divergent_drifts:
+        if plan.src_pkg_dir is None or plan.src_dir_to_render is None or plan.install_pkg_dir is None:
+            raise ValueError(
+                f"PackageAdoptPlan for '{plan.package}' requires non-None src_pkg_dir, "
+                "src_dir_to_render, and install_pkg_dir to execute divergent drifts."
             )
-        outcome = handle_single_rename(
-            plan.render_engines,
-            plan.src_dir_to_render,
-            old_rel_path,
-            new_rel_path,
-            rename_patch,
-            opts.interactive,
-            opts.accept_conflicts,
-        )
-        if outcome == ItemAdoptOutcome.ADOPTED:
-            adopted_renames.append(f"{old_rel_path.as_posix()} -> {new_rel_path.as_posix()}")
-            resolved_paths.append(old_rel_path)
-            resolved_paths.append(new_rel_path)
-        elif outcome == ItemAdoptOutcome.CONFLICT:
-            conflicted_files.append(old_rel_path.as_posix())
-            conflicted_files.append(new_rel_path.as_posix())
-        else:
-            skipped_files.append(old_rel_path.as_posix())
-            skipped_files.append(new_rel_path.as_posix())
+        src_pkg_dir = plan.src_pkg_dir
+        src_dir_to_render = plan.src_dir_to_render
+        install_pkg_dir = plan.install_pkg_dir
 
-    for rel_path in plan.modifications:
-        key = rel_path.as_posix()
-        mod_patch = plan.mod_patches.get(key)
-        if mod_patch is None:
-            raise SafeguardError(
-                f"Missing precomputed AdoptPatch for modification '{rel_path.as_posix()}' "
-                f"in package '{plan.package}'."
+        if not plan.prepare_source_already_triggered:
+            pkg_config = branch(
+                check_has_source_package_config(workspace_config, src_pkg_dir),
+                lambda: PackageConfig.from_source_dir(src_pkg_dir, workspace_config),
+                lambda: None,
             )
-        outcome = handle_single_modification(
-            plan.render_engines,
-            plan.src_dir_to_render,
-            plan.install_pkg_dir,
-            rel_path,
-            mod_patch,
-            opts.interactive,
-            opts.accept_conflicts,
-        )
-        if outcome == ItemAdoptOutcome.ADOPTED:
-            adopted_modifications.append(rel_path.as_posix())
-            resolved_paths.append(rel_path)
-        elif outcome == ItemAdoptOutcome.CONFLICT:
-            conflicted_files.append(rel_path.as_posix())
-        else:
-            skipped_files.append(rel_path.as_posix())
+            if pkg_config is not None:
+                pkg_config.hooks.trigger_prepare_source(
+                    render_cache=workspace_config.render_cache,
+                    flags=opts.get_hook_flags(settings=workspace_config.settings),
+                )
+
+        for rel_path in plan.additions:
+            outcome = handle_single_addition(
+                plan.render_engines,
+                src_pkg_dir,
+                src_dir_to_render,
+                install_pkg_dir,
+                rel_path,
+                opts.interactive,
+            )
+            if outcome == ItemAdoptOutcome.ADOPTED:
+                adopted_additions.append(rel_path.as_posix())
+                resolved_paths.append(rel_path)
+            elif outcome == ItemAdoptOutcome.CONFLICT:
+                conflicted_files.append(rel_path.as_posix())
+            else:
+                skipped_files.append(rel_path.as_posix())
+
+        for rel_path in plan.deletions:
+            outcome = handle_single_deletion(
+                plan.render_engines,
+                src_dir_to_render,
+                rel_path,
+                opts.interactive,
+            )
+            if outcome == ItemAdoptOutcome.ADOPTED:
+                adopted_deletions.append(rel_path.as_posix())
+                resolved_paths.append(rel_path)
+            elif outcome == ItemAdoptOutcome.CONFLICT:
+                conflicted_files.append(rel_path.as_posix())
+            else:
+                skipped_files.append(rel_path.as_posix())
+
+        for old_rel_path, new_rel_path in plan.renames:
+            rename_key = get_rename_patch_key(old_rel_path, new_rel_path)
+            rename_patch = plan.mod_patches.get(rename_key)
+            if rename_patch is None:
+                raise SafeguardError(
+                    f"Missing precomputed AdoptPatch for rename '{old_rel_path.as_posix()} -> {new_rel_path.as_posix()}' "
+                    f"in package '{plan.package}'."
+                )
+            outcome = handle_single_rename(
+                plan.render_engines,
+                src_dir_to_render,
+                old_rel_path,
+                new_rel_path,
+                rename_patch,
+                opts.interactive,
+                opts.accept_conflicts,
+            )
+            if outcome == ItemAdoptOutcome.ADOPTED:
+                adopted_renames.append(f"{old_rel_path.as_posix()} -> {new_rel_path.as_posix()}")
+                resolved_paths.append(old_rel_path)
+                resolved_paths.append(new_rel_path)
+            elif outcome == ItemAdoptOutcome.CONFLICT:
+                conflicted_files.append(old_rel_path.as_posix())
+                conflicted_files.append(new_rel_path.as_posix())
+            else:
+                skipped_files.append(old_rel_path.as_posix())
+                skipped_files.append(new_rel_path.as_posix())
+
+        for rel_path in plan.modifications:
+            key = rel_path.as_posix()
+            mod_patch = plan.mod_patches.get(key)
+            if mod_patch is None:
+                raise SafeguardError(
+                    f"Missing precomputed AdoptPatch for modification '{rel_path.as_posix()}' "
+                    f"in package '{plan.package}'."
+                )
+            outcome = handle_single_modification(
+                plan.render_engines,
+                src_dir_to_render,
+                install_pkg_dir,
+                rel_path,
+                mod_patch,
+                opts.interactive,
+                opts.accept_conflicts,
+            )
+            if outcome == ItemAdoptOutcome.ADOPTED:
+                adopted_modifications.append(rel_path.as_posix())
+                resolved_paths.append(rel_path)
+            elif outcome == ItemAdoptOutcome.CONFLICT:
+                conflicted_files.append(rel_path.as_posix())
+            else:
+                skipped_files.append(rel_path.as_posix())
 
     if resolved_paths:
         stage_args = [(Path(plan.package) / p).as_posix() for p in resolved_paths]

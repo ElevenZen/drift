@@ -796,7 +796,7 @@ class TestListFolderPaths(unittest.TestCase):
         (self.root / "sub" / "file2.txt").write_text("2", encoding="utf-8")
         (self.root / "empty_dir").mkdir()
 
-        paths = list_folder_paths(self.root, dir_mode="only-empty-dir")
+        paths = list_folder_paths(self.root, dir_mode="only_empty_dir")
         self.assertEqual(paths, [Path("empty_dir"), Path("file1.txt"), Path("sub/file2.txt")])
         paths_enum = list_folder_paths(self.root, dir_mode=DirMode.ONLY_EMPTY_DIR)
         self.assertEqual(paths_enum, [Path("empty_dir"), Path("file1.txt"), Path("sub/file2.txt")])
@@ -807,7 +807,7 @@ class TestListFolderPaths(unittest.TestCase):
         (self.root / "sub" / "file2.txt").write_text("2", encoding="utf-8")
         (self.root / "empty_dir").mkdir()
 
-        paths = list_folder_paths(self.root, dir_mode="no-dir")
+        paths = list_folder_paths(self.root, dir_mode="no_dir")
         self.assertEqual(paths, [Path("file1.txt"), Path("sub/file2.txt")])
         paths_enum = list_folder_paths(self.root, dir_mode=DirMode.NO_DIR)
         self.assertEqual(paths_enum, [Path("file1.txt"), Path("sub/file2.txt")])
@@ -818,7 +818,7 @@ class TestListFolderPaths(unittest.TestCase):
         (self.root / "sub" / "file2.txt").write_text("2", encoding="utf-8")
         (self.root / "empty_dir").mkdir()
 
-        paths = list_folder_paths(self.root, dir_mode="all-dirs")
+        paths = list_folder_paths(self.root, dir_mode="all_dirs")
         self.assertEqual(paths, [Path("empty_dir"), Path("file1.txt"), Path("sub"), Path("sub/file2.txt")])
         paths_enum = list_folder_paths(self.root, dir_mode=DirMode.ALL_DIRS)
         self.assertEqual(paths_enum, [Path("empty_dir"), Path("file1.txt"), Path("sub"), Path("sub/file2.txt")])
@@ -906,7 +906,7 @@ class TestListFolderPaths(unittest.TestCase):
                     src_dir=host_plugins,
                     base_rel=Path("plugins"),
                     dest_dir=dest_dir,
-                    dir_mode="no-dir",
+                    dir_mode="no_dir",
                 )
         finally:
             set_test_mode(True, enable_logging=False)
@@ -1085,7 +1085,7 @@ class TestCompareFoldersDirMode(unittest.TestCase):
             [Path("empty_sub"), Path("root_file.txt"), Path("sub"), Path("sub/file.txt")]
         )
         # Deleted (src is empty, dst has hierarchy)
-        diff_rev = compare_folders(self.dst, self.src, dir_mode="all-dirs")
+        diff_rev = compare_folders(self.dst, self.src, dir_mode="all_dirs")
         self.assertEqual(
             diff_rev.deleted,
             [Path("empty_sub"), Path("root_file.txt"), Path("sub"), Path("sub/file.txt")]
@@ -1100,7 +1100,7 @@ class TestCompareFoldersDirMode(unittest.TestCase):
             [Path("empty_sub"), Path("root_file.txt"), Path("sub/file.txt")]
         )
         # Deleted
-        diff_rev = compare_folders(self.dst, self.src, dir_mode="only-empty-dir")
+        diff_rev = compare_folders(self.dst, self.src, dir_mode="only_empty_dir")
         self.assertEqual(
             diff_rev.deleted,
             [Path("empty_sub"), Path("root_file.txt"), Path("sub/file.txt")]
@@ -1115,16 +1115,17 @@ class TestCompareFoldersDirMode(unittest.TestCase):
             [Path("root_file.txt"), Path("sub/file.txt")]
         )
         # Deleted
-        diff_rev = compare_folders(self.dst, self.src, dir_mode="no-dir")
+        diff_rev = compare_folders(self.dst, self.src, dir_mode="no_dir")
         self.assertEqual(
             diff_rev.deleted,
             [Path("root_file.txt"), Path("sub/file.txt")]
         )
 
     def test_compare_folders_dir_mode_invalid(self) -> None:
-        with self.assertRaises(ValueError) as ctx:
-            compare_folders(self.src, self.dst, dir_mode="invalid-mode")
-        self.assertIn("Invalid dir_mode", str(ctx.exception))
+        for invalid in ("invalid-mode", "no-dir", "only-empty-dir", "all-dirs"):
+            with self.assertRaises(ValueError) as ctx:
+                compare_folders(self.src, self.dst, dir_mode=invalid)
+            self.assertIn("Invalid dir_mode", str(ctx.exception))
 
     def test_compare_folders_single_empty_dir_across_modes(self) -> None:
         empty_dir = self.base / "empty_standalone"

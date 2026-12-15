@@ -26,7 +26,7 @@ class PackageReverseSyncPlan(SerializableModel):
     target_directory: str = ""
     actions: List[FileAction] = field(default_factory=list)
     status: str = "PENDING"  # "PENDING", "SKIPPED", "FAILED"
-    error: Optional[str] = None
+    error_message: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -70,8 +70,8 @@ class PackageReverseSyncPlan(SerializableModel):
         lines = [f"=== Reverse Sync Plan: {self.package} ==="]
         if self.status != "PENDING":
             lines.append(f"Status: {self.status}")
-        if self.error:
-            lines.append(f"Error: {self.error}")
+        if self.error_message:
+            lines.append(f"Error: {self.error_message}")
         display_actions = filter_display_actions(self.actions, verbose=verbose)
         if not display_actions:
             lines.append("  Reverse Sync Actions: (None)")
@@ -103,7 +103,7 @@ class PackageReverseSyncResult(SerializableModel):
     drifted_files: List[str] = field(default_factory=list)
     synced_files: List[str] = field(default_factory=list)
     status: str = "SUCCESS"
-    error: Optional[str] = None
+    error_message: Optional[str] = None
 
 
 @dataclass

@@ -136,7 +136,7 @@ Implemented in [`src/drift/hooks/lifecycle_hooks.py`](../../src/drift/hooks/life
 
 Defined in [`src/drift/models/workspace_models.py`](../../src/drift/models/workspace_models.py):
 
-* `CommandStepResult` (frozen): Captures `executable_path: Path`, `command: Tuple[str, ...]`, `cwd: Path`, `exit_code`, `duration_ms`, `stdout`, `stderr`, `timed_out`, and non-serialized `error: Optional[Exception]`, with `@property is_success` (`exit_code == 0 and not timed_out and error is None`).
+* `CommandStepResult` (frozen): Captures `executable_path: Path`, `command: Tuple[str, ...]`, `cwd: Path`, `exit_code`, `duration_ms`, `stdout`, `stderr`, `timed_out`, and non-serialized `error: Optional[Exception]`, with `@property is_success` (`exit_code == 0 and not timed_out and error is None`), `@property error_message`, `@property error_type`, and `.to_dict()` emitting `error_message` + `error_type`.
 * `HookResult(SerializableModel)`: Stores `package`, `hook_name`, `tier`, `package_tier_dir`, `status` (`"SUCCESS"` | `"SKIPPED"` | `"FAILED"`), `steps: List[CommandStepResult]`, and `error_message`. Derives `.duration_ms` (sum), `.exit_code` (last step or `0`), `.stdout` / `.stderr` (concatenated), `.timed_out` (any), `.hook_path` (`"; "`-joined POSIX `executable_path`s), and `__bool__` (`status == "SUCCESS"`).
 
 ---

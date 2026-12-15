@@ -247,14 +247,14 @@ def execute_plan_render_phase(
                 render_plans[pkg] = render_res
             elif not render_res.is_success:
                 render_plans[pkg] = render_res
-                render_errors[pkg] = render_res.error or f"Package '{pkg}' rendering failed."
+                render_errors[pkg] = render_res.error_message or f"Package '{pkg}' rendering failed."
             elif not check_has_compiled_package_config(workspace_config.render_path / pkg):
                 err_msg = (
                     f"Package '{pkg}' render failed to produce compiled configuration "
                     f"'{DRIFT_INTERNAL_DIR_NAME}/{PACKAGE_CONFIG_FILE_NAME}'."
                 )
                 render_errors[pkg] = err_msg
-                render_plans[pkg] = replace(render_res, status="FAILED", error=err_msg)
+                render_plans[pkg] = replace(render_res, status="FAILED", error_message=err_msg)
             else:
                 render_plans[pkg] = render_res
         except Exception as e:
@@ -265,7 +265,7 @@ def execute_plan_render_phase(
                 package=pkg,
                 drift_root=workspace_config.drift_root,
                 status="FAILED",
-                error=err_msg,
+                error_message=err_msg,
             )
 
     return render_plans, render_errors

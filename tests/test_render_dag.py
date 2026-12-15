@@ -270,7 +270,7 @@ class TestRenderDAG(unittest.TestCase):
                     src_path=old_base / "obsolete.conf",
                     dst_path=old_base / ".bak/obsolete.conf",
                     reason="pruned",
-                    backup_pkg_root=old_base / ".bak",
+                    backup_package_dir=old_base / ".bak",
                 ),
             ],
             rendered_paths=[old_base / "app.conf", ext_src],

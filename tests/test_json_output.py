@@ -22,6 +22,8 @@ from drift.models import (
     UninstallResult,
     PackageUninstallResult,
     PackageUninstallPlan,
+    PackageReverseSyncPlan,
+    PackageReverseSyncResult,
     GcResult,
     AdoptResult,
     NewPackageResult,
@@ -174,6 +176,55 @@ class TestResultModels(unittest.TestCase):
         self.assertEqual(uninstalled, ["pkg_a"])
         self.assertEqual(len(un), 1)
 
+        # Verify error_message serialization and formatting across UninstallResult, InstallResult, ReverseSync, and NextActionType
+        failed_un = UninstallResult(
+            status="FAILED",
+            packages=[
+                PackageUninstallResult(
+                    plan=PackageUninstallPlan(
+                        package="pkg_b",
+                        drift_root=ws_root,
+                        install_method=InstallMethod.COPY,
+                        target_directory=host_test.as_posix(),
+                    ),
+                    status="FAILED",
+                    error_message="uninstall failed",
+                ),
+            ],
+            error_message="uninstall failed",
+        )
+        self.assertIn("Error: uninstall failed", failed_un.format_text())
+        un_pkg_dict = failed_un.to_dict()["packages"][0]
+        self.assertEqual(un_pkg_dict["error_message"], "uninstall failed")
+        self.assertNotIn("error", un_pkg_dict)
+
+        failed_inst = InstallResult(status="FAILED", error_message="batch apply failed")
+        self.assertIn("Error: batch apply failed", failed_inst.format_text())
+        self.assertEqual(failed_inst.to_dict()["error_message"], "batch apply failed")
+
+        rs_plan = PackageReverseSyncPlan(
+            package="pkg_rs",
+            drift_root=ws_root,
+            target_directory=host_test.as_posix(),
+            status="FAILED",
+            error_message="reverse sync boom",
+        )
+        self.assertIn("Error: reverse sync boom", rs_plan.format_text())
+        rs_plan_dict = rs_plan.to_dict()
+        self.assertEqual(rs_plan_dict["error_message"], "reverse sync boom")
+        self.assertNotIn("error", rs_plan_dict)
+
+        rs_pkg_dict = PackageReverseSyncResult(
+            package="pkg_rs",
+            target_directory=host_test.as_posix(),
+            status="FAILED",
+            error_message="reverse sync boom",
+        ).to_dict()
+        self.assertEqual(rs_pkg_dict["error_message"], "reverse sync boom")
+        self.assertNotIn("error", rs_pkg_dict)
+
+        self.assertEqual(NextActionType.MANUAL_INSPECTION.value, "manual_inspection")
+
     def test_add_resource_result_serialization(self) -> None:
         ws_root = Path("/workspace").resolve()
         host_home = Path("/home/user").resolve()
@@ -281,6 +332,7 @@ class TestCLIJsonOutput(TestCaseUtilityMixin, unittest.TestCase):
     def test_status_json(self) -> None:
         res = self._run_cli_json(["-C", self.drift_root, "status", "--json"])
         self.assertEqual(res["command"], "status")
+        self.assertEqual(res["status"], "SUCCESS")
         self.assertIn("overall_status", res)
         self.assertIn("packages", res)
         self.assertTrue(any(p["package"] == "pkg_a" for p in res["packages"]))
@@ -289,6 +341,7 @@ class TestCLIJsonOutput(TestCaseUtilityMixin, unittest.TestCase):
         self._run_cli_json(["-C", self.drift_root, "deploy", "pkg_a", "--json"])
         res = self._run_cli_json(["-C", self.drift_root, "status", "-l", "--json"])
         self.assertEqual(res["command"], "status")
+        self.assertEqual(res["status"], "SUCCESS")
         self.assertEqual(res["overall_status"], "UNKNOWN")
         self.assertTrue(res["list_only"])
         self.assertIn("packages", res)
@@ -298,6 +351,7 @@ class TestCLIJsonOutput(TestCaseUtilityMixin, unittest.TestCase):
     def test_diff_json(self) -> None:
         res = self._run_cli_json(["-C", self.drift_root, "diff", "--json"])
         self.assertEqual(res["command"], "diff")
+        self.assertEqual(res["status"], "SUCCESS")
         self.assertIn("packages", res)
 
     def test_deploy_json_success(self) -> None:
@@ -315,6 +369,8 @@ class TestCLIJsonOutput(TestCaseUtilityMixin, unittest.TestCase):
         self.assertEqual(res["command"], "new")
         self.assertEqual(res["status"], "SUCCESS")
         self.assertEqual(res["package"], "pkg_c")
+        self.assertTrue(os.path.isdir(res["source_directory"]))
+        self.assertNotIn("package_dir", res)
         self.assertTrue(os.path.exists(res["config_file"]))
 
     def test_gc_json(self) -> None:
@@ -327,7 +383,9 @@ class TestCLIJsonOutput(TestCaseUtilityMixin, unittest.TestCase):
         res = self._run_cli_json(["-C", self.drift_root, "repair", "--json"])
         self.assertEqual(res["command"], "repair")
         self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(res["overall_health"], "GOOD")
         self.assertIn("checks", res)
+        self.assertTrue(all(c["status"] in ("GOOD", "BROKEN", "NOT_FOUND") for c in res["checks"]))
 
     def test_deploy_sentinel_drift_failure_json(self) -> None:
         # First deploy pkg_a
@@ -521,7 +579,10 @@ failure_is_fatal = true
                 out_st = StringIO()
                 with patch("sys.stdout", out_st), patch("sys.stderr", StringIO()):
                     runner(["-C", ws_dir.as_posix(), "stage", "pkg_j", "--json"])
-                self.assertEqual(json.loads(out_st.getvalue().strip())["command"], "stage")
+                st_json = json.loads(out_st.getvalue().strip())
+                self.assertEqual(st_json["command"], "stage")
+                self.assertNotIn("plans", st_json)
+                self.assertEqual(st_json["packages"][0]["package"], "pkg_j")
 
                 out_ic = StringIO()
                 with patch("sys.stdout", out_ic), patch("sys.stderr", StringIO()):

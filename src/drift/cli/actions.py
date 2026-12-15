@@ -300,7 +300,7 @@ def execute_stage(
     if not res:
         logger.info("No changes staged. All files are up-to-date.")
     else:
-        for plan in res.plans:
+        for plan in res.packages:
             logger.info(f"✨ Package '{plan.package}' staged successfully.")
 
 
@@ -953,8 +953,9 @@ def execute_install_stub(packages: Sequence[str] = (), json_mode: bool = False) 
     import json
     if json_mode:
         data = {
-            "status": "ERROR",
-            "error": "'drift install' is not a Drift command.",
+            "command": "install",
+            "status": "FAILED",
+            "error_message": "'drift install' is not a Drift command.",
             "hint": "Use 'drift deploy' for end-to-end deployment from source, or 'drift apply' to deploy already-staged files from install/.",
             "alternatives": {
                 "deploy": "Compiles templates (render), stages deltas (stage), and deploys configurations to your host system.",

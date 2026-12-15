@@ -111,7 +111,7 @@
 ---
 
 ## 5. Related Feature Docs & Targeted Tests
-* **Feature Specifications**: [`docs/internals/configuration_and_hooks.md`](../../../docs/internals/configuration_and_hooks.md), [`docs/internals/lifecycle_hooks.md`](../../../docs/internals/lifecycle_hooks.md), [`docs/internals/env_modeling.md`](../../../docs/internals/env_modeling.md)
+* **Feature Specifications**: [`docs/internals/configuration_and_hooks.md`](../../../docs/internals/configuration_and_hooks.md), [`docs/internals/lifecycle_hooks.md`](../../../docs/internals/lifecycle_hooks.md), [`docs/internals/env_modeling.md`](../../../docs/internals/env_modeling.md), [`docs/internals/naming_conventions.md`](../../../docs/internals/naming_conventions.md)
 * **Targeted Unit Tests**:
   ```bash
   PYTHONPATH=src python3 -m unittest tests/test_config.py

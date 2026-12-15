@@ -216,6 +216,7 @@ The codebase under `src/drift/` is organized into 9 subpackages ordered strictly
 | **Environment Precedence** | [`env_modeling.md`](internals/env_modeling.md) | 6-tier precedence, `SystemFacts`, Kahn's DAG, secret masking |
 | **Empty Folders** | [`empty_folder_dataflow.md`](internals/empty_folder_dataflow.md) | `.drift_keep` synthesis, `ENSURE_DIR`, FCD & `adopt` handling |
 | **CLI & Tab-Completion** | [`tab_completion.md`](internals/tab_completion.md) | Declarative `schema.py`, Argparse/Typer backends, Bash/Zsh/Fish/Nushell compilers |
+| **Naming Conventions** | [`naming_conventions.md`](internals/naming_conventions.md) | Public `--json` fields, two-tier enum/state casing, TOML keys, `drift_*` env vars, API prefixes |
 
 ### 6.2 Top-Level Reference & Project Documents (`docs/`)
 * **Product Overview & Five-Minute Tour**: [`README.md`](../README.md)

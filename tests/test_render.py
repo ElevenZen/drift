@@ -1850,8 +1850,11 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         self.assertEqual(result.error_package, "collision_pkg")
         pkg_res = result.packages[0]
         self.assertEqual(pkg_res.status, "FAILED")
-        self.assertIn("Render collision", pkg_res.error or "")
-        self.assertIn("app.yml", pkg_res.error or "")
+        self.assertIn("Render collision", pkg_res.error_message or "")
+        self.assertIn("app.yml", pkg_res.error_message or "")
+        pkg_dict = pkg_res.to_dict()
+        self.assertNotIn("error", pkg_dict)
+        self.assertIn("Render collision", pkg_dict["error_message"])
 
     def test_render_options_defaults_and_hook_flags(self) -> None:
         """Verifies RenderOptions default values and conversion to HookExecFlags."""

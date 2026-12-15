@@ -126,7 +126,7 @@ def run_primitive_10_create_new_package(
         command="new",
         status="SUCCESS",
         package=package_name,
-        package_dir=package_dir.as_posix(),
+        source_directory=package_dir.as_posix(),
         config_file=config_file.as_posix(),
         target_directory=eff_target_dir or workspace_config.default_target_path.as_posix(),
         install_method=final_install_method,

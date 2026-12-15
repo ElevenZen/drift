@@ -272,6 +272,17 @@ class TestPackageDeployPreview(unittest.TestCase):
         self.assertEqual(preview.error_type, "RenderError")
         self.assertIn("syntax error in template: line 42", preview.error_message or "")
 
+        bare_preview = PackageDeployPreview(package="bare", drift_root=self.drift_root, error=RuntimeError())
+        self.assertEqual(bare_preview.error_message, "RuntimeError")
+        self.assertEqual(bare_preview.error_type, "RuntimeError")
+        bare_dict = bare_preview.to_dict()
+        self.assertNotIn("error", bare_dict)
+        self.assertEqual(bare_dict["error_message"], "RuntimeError")
+        self.assertEqual(bare_dict["error_type"], "RuntimeError")
+        bare_text = bare_preview.format_text()
+        self.assertIn("ERROR: RuntimeError", bare_text)
+        self.assertIn("❌ Error: RuntimeError", bare_text)
+
 
 class TestWorkspaceDeployPreview(unittest.TestCase):
     def setUp(self) -> None:
@@ -358,7 +369,12 @@ class TestWorkspaceDeployPreview(unittest.TestCase):
         self.assertEqual(parsed["status"], "SUCCESS")
         self.assertEqual(parsed["packages_install_order"], ["zsh", "tmux", "git"])
         self.assertEqual(parsed["package_previews"]["zsh"]["package"], "zsh")
-        self.assertIn("Engine failed", parsed["package_previews"]["tmux"]["error"])
+        self.assertNotIn("error", parsed["package_previews"]["zsh"])
+        self.assertIsNone(parsed["package_previews"]["zsh"]["error_message"])
+        self.assertIsNone(parsed["package_previews"]["zsh"]["error_type"])
+        self.assertNotIn("error", parsed["package_previews"]["tmux"])
+        self.assertIn("Engine failed", parsed["package_previews"]["tmux"]["error_message"])
+        self.assertEqual(parsed["package_previews"]["tmux"]["error_type"], "RenderError")
 
     def test_format_text_summary(self) -> None:
         preview = WorkspaceDeployPreview(

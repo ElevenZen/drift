@@ -199,7 +199,7 @@ class TestRollback(unittest.TestCase):
                     src_path=self.system_target_dir / "existing_host_file.txt",
                     dst_path=pkg_backup_root / "overwritten" / "existing_host_file.txt",
                     reason="Colliding regular file",
-                    backup_pkg_root=pkg_backup_root,
+                    backup_package_dir=pkg_backup_root,
                 ),
                 NormalFileAction(
                     action_type=FileActionType.CREATE_COPY,
@@ -624,14 +624,14 @@ class TestRollback(unittest.TestCase):
                     src_path=host_shared,
                     dst_path=prior_overwritten,
                     reason="Colliding file",
-                    backup_pkg_root=pkg_backup_root,
+                    backup_package_dir=pkg_backup_root,
                 ),
                 BackupFileAction(
                     action_type=FileActionType.BACKUP_PRUNE,
                     src_path=host_pruned,
                     dst_path=prior_deleted,
                     reason="Orphan prune",
-                    backup_pkg_root=pkg_backup_root,
+                    backup_package_dir=pkg_backup_root,
                 ),
             ],
         )

@@ -552,15 +552,18 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
         self.assertIn("drift deploy [pkgs]", output)
         self.assertIn("drift apply [pkgs]", output)
 
-        # 4. JSON mode output
-        stderr_capture = StringIO()
-        with patch("sys.stderr", stderr_capture):
-            with self.assertRaises(SystemExit) as ctx:
-                run_argparse_cli(["--json", "install"])
-            self.assertEqual(ctx.exception.code, 1)
-        output = stderr_capture.getvalue()
-        self.assertIn('"status": "ERROR"', output)
-        self.assertIn("'drift install' is not a Drift command.", output)
+        # 4. JSON mode output across both backends
+        for runner in (run_argparse_cli, main):
+            stderr_capture = StringIO()
+            with patch("sys.stderr", stderr_capture):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner(["--json", "install"])
+                self.assertEqual(ctx.exception.code, 1)
+            payload = json.loads(stderr_capture.getvalue())
+            self.assertEqual(payload["command"], "install")
+            self.assertEqual(payload["status"], "FAILED")
+            self.assertEqual(payload["error_message"], "'drift install' is not a Drift command.")
+            self.assertNotIn("error", payload)
 
     def test_cli_apply_dry_run_flag_across_backends(self) -> None:
         """Verifies that --dry-run and -n flags on apply pass dry_run=True to execute_apply."""
@@ -1453,7 +1456,7 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
                 ReverseSyncResult(
                     packages=[
                         PackageReverseSyncResult(package="pkg_skip", target_directory="/tmp", status="SKIPPED"),
-                        PackageReverseSyncResult(package="pkg_fail", target_directory="", status="FAILED", error="bad toml"),
+                        PackageReverseSyncResult(package="pkg_fail", target_directory="", status="FAILED", error_message="bad toml"),
                     ]
                 )
             )[1],

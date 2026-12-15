@@ -85,7 +85,7 @@ class PackageRenderResult(SerializableModel):
     rendered_files: List[str] = field(default_factory=list)
     copied_static_files: List[str] = field(default_factory=list)
     skip_reason: Optional[str] = None
-    error: Optional[str] = None
+    error_message: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.validate()

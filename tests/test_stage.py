@@ -1518,7 +1518,7 @@ class TestStageDependencies(unittest.TestCase):
         self.assertFalse(empty_res.has_changes)
         self.assertFalse(bool(empty_res))
         self.assertEqual(len(empty_res), 0)
-        self.assertEqual(empty_res.plan_map, {})
+        self.assertEqual(empty_res.package_map, {})
         self.assertNotIn("pkg_a", empty_res)
         self.assertIsNone(empty_res.get("pkg_a"))
         self.assertEqual(list(empty_res.keys()), [])
@@ -1541,11 +1541,12 @@ class TestStageDependencies(unittest.TestCase):
         )
         res = StageResult(
             packages_changed=["pkg_a"],
-            plans=[plan_a],
+            packages=[plan_a],
         )
         self.assertTrue(res.has_changes)
         self.assertTrue(bool(res))
         self.assertEqual(len(res), 1)
+        self.assertEqual(res.package_map, {"pkg_a": plan_a})
         self.assertIn("pkg_a", res)
         self.assertNotIn("pkg_b", res)
         self.assertEqual(res["pkg_a"], plan_a)
@@ -1568,10 +1569,11 @@ class TestStageDependencies(unittest.TestCase):
         # to_dict
         d = res.to_dict()
         self.assertEqual(d["packages_changed"], ["pkg_a"])
-        self.assertEqual(d["plans"][0]["package"], "pkg_a")
+        self.assertEqual(d["packages"][0]["package"], "pkg_a")
+        self.assertNotIn("plans", d)
 
         # Test dry-run format_text
-        dry_res = StageResult(packages_changed=["pkg_a"], plans=[plan_a], dry_run=True)
+        dry_res = StageResult(packages_changed=["pkg_a"], packages=[plan_a], dry_run=True)
         self.assertTrue(dry_res.dry_run)
         dry_text = dry_res.format_text()
         self.assertIn("[DRY-RUN]", dry_text)
@@ -1664,8 +1666,8 @@ class TestStageDependencies(unittest.TestCase):
         # 4. Execute staging on plan_both: only pkg_b is modified
         res_both = execute_stage_packages(self.workspace_config, plan=plan_both)
         self.assertEqual(res_both.packages_changed, ["pkg_b"])
-        self.assertEqual(len(res_both.plans), 1)
-        self.assertEqual(res_both.plans[0].package, "pkg_b")
+        self.assertEqual(len(res_both.packages), 1)
+        self.assertEqual(res_both.packages[0].package, "pkg_b")
 
     def test_execute_stage_packages_respects_topological_write_order(self) -> None:
         """Verifies that physical file writes during staging strictly respect topological dependency order."""

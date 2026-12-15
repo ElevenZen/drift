@@ -430,7 +430,7 @@ class TestWorkspaceRepair(unittest.TestCase):
 
         # 2. Pass 2 (Warm idempotent no-op): healthy workspace reports already healthy & omits drift_root from JSON
         res_warm = run_primitive_14_repair_workspace(self.drift_root)
-        self.assertEqual(res_warm.overall_health, "good")
+        self.assertEqual(res_warm.overall_health, ComponentStatus.GOOD)
         self.assertEqual(res_warm.actions_performed, [])
         self.assertIn(
             f"Workspace at '{self.drift_root.as_posix()}' is already complete and healthy. No repairs needed.",
@@ -438,14 +438,14 @@ class TestWorkspaceRepair(unittest.TestCase):
         )
         self.assertNotIn("drift_root", json.loads(res_warm.to_json()))
 
-        # 3. Post-repair --json on broken workspace reflects post-repair 'good' health
+        # 3. Post-repair --json on broken workspace reflects post-repair 'GOOD' health
         shutil.rmtree(self.drift_root / "install" / ".git")
         buf_json = StringIO()
         with patch("sys.stdout", buf_json), patch("sys.stderr", StringIO()):
             run_argparse_cli(["-C", self.drift_root.as_posix(), "repair", "--json"])
         payload = json.loads(buf_json.getvalue())
         self.assertEqual(payload["command"], "repair")
-        self.assertEqual(payload["overall_health"], "good")
+        self.assertEqual(payload["overall_health"], "GOOD")
         self.assertTrue(len(payload["actions_performed"]) >= 1)
 
     def test_init_refuses_partial_workspace_and_hints_repair(self) -> None:
@@ -769,7 +769,19 @@ class TestPackageMetadataStructureCheckAndRepair(unittest.TestCase):
         actions_gen = (f"action_{i}" for i in range(3))
         res = build_repair_result(report, actions=actions_gen, dry_run=False)
         self.assertEqual(res.actions_performed, ["action_0", "action_1", "action_2"])
-        self.assertEqual(res.overall_health, "good")
+        self.assertEqual(res.overall_health, ComponentStatus.GOOD)
+
+        # Verify BROKEN / NOT_FOUND uppercase serialization on RepairResult and RepairCheckDetail
+        broken_report = WorkspaceHealthReport(
+            checks=[
+                CheckResult(name="Config", status=ComponentStatus.BROKEN, details="Invalid TOML"),
+                CheckResult(name="Install Repo", status=ComponentStatus.NOT_FOUND, details="Missing"),
+            ],
+            overall_status=ComponentStatus.BROKEN,
+        )
+        broken_dict = broken_report.to_repair_result().to_dict()
+        self.assertEqual(broken_dict["overall_health"], "BROKEN")
+        self.assertEqual([c["status"] for c in broken_dict["checks"]], ["BROKEN", "NOT_FOUND"])
 
 
 class TestWorkspaceGitUserRepair(unittest.TestCase):

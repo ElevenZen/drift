@@ -124,65 +124,65 @@ class StageResult(SerializableModel):
     command: str = "stage"
     status: str = "SUCCESS"  # "SUCCESS", "FAILED"
     packages_changed: List[str] = field(default_factory=list)
-    plans: List[PackageStagePlan] = field(default_factory=list)
+    packages: List[PackageStagePlan] = field(default_factory=list)
     error_message: Optional[str] = None
     dry_run: bool = False
 
     @property
     def has_changes(self) -> bool:
         """Returns True if any package stage plan contains actions."""
-        return any(plan.has_changes for plan in self.plans)
+        return any(plan.has_changes for plan in self.packages)
 
     @property
-    def plan_map(self) -> Dict[str, PackageStagePlan]:
+    def package_map(self) -> Dict[str, PackageStagePlan]:
         """Provides a mapping from package name to PackageStagePlan."""
-        return {p.package: p for p in self.plans}
+        return {p.package: p for p in self.packages}
 
     def __getitem__(self, package: str) -> PackageStagePlan:
         """Allows direct dictionary-like indexing: result[pkg]."""
-        for p in self.plans:
+        for p in self.packages:
             if p.package == package:
                 return p
         raise KeyError(f"Package '{package}' not found in stage plans.")
 
     def __contains__(self, package: str) -> bool:
         """Allows 'pkg in result' checks."""
-        return any(p.package == package for p in self.plans)
+        return any(p.package == package for p in self.packages)
 
     def __iter__(self):
-        """Iterates over plans."""
-        return iter(self.plans)
+        """Iterates over staged package plans."""
+        return iter(self.packages)
 
     def __len__(self) -> int:
         """Returns count of changed package plans."""
-        return len(self.plans)
+        return len(self.packages)
 
     def __bool__(self) -> bool:
         """Returns True if any packages have changes."""
-        return bool(self.plans)
+        return bool(self.packages)
 
     def get(self, package: str, default: Any = None) -> Optional[PackageStagePlan]:
         """Dictionary-like get accessor."""
-        for p in self.plans:
+        for p in self.packages:
             if p.package == package:
                 return p
         return default
 
     def keys(self) -> List[str]:
         """Returns package names with changes."""
-        return [p.package for p in self.plans]
+        return [p.package for p in self.packages]
 
     def values(self) -> List[PackageStagePlan]:
         """Returns package stage plans."""
-        return list(self.plans)
+        return list(self.packages)
 
     def items(self) -> List[Tuple[str, PackageStagePlan]]:
         """Returns (package, plan) tuples."""
-        return [(p.package, p) for p in self.plans]
+        return [(p.package, p) for p in self.packages]
 
     def format_text(self, verbose: bool = False) -> str:
         """Formats the stage result for human-readable terminal output."""
-        if not self.plans:
+        if not self.packages:
             if self.dry_run:
                 return "🔍 [DRY-RUN] No changes to stage. All files are up-to-date."
             return "No changes staged. All files are up-to-date."
@@ -191,14 +191,14 @@ class StageResult(SerializableModel):
                 "🔍 [DRY-RUN] Planned Staging Operations (render/ -> install/):",
                 "=" * 60,
             ]
-            for plan in self.plans:
+            for plan in self.packages:
                 lines.append(plan.format_text(verbose=verbose))
                 lines.append("")
-            total_actions = sum(len(p.actions) for p in self.plans)
+            total_actions = sum(len(p.actions) for p in self.packages)
             lines.append("=" * 60)
             lines.append(
-                f"✨ [DRY-RUN] Staging simulation completed for {len(self.plans)} package(s). "
+                f"✨ [DRY-RUN] Staging simulation completed for {len(self.packages)} package(s). "
                 f"Total planned actions: {total_actions}."
             )
             return "\n".join(lines)
-        return "\n".join(plan.format_text(verbose=verbose) for plan in self.plans)
+        return "\n".join(plan.format_text(verbose=verbose) for plan in self.packages)

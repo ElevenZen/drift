@@ -186,7 +186,7 @@ def patch_and_edit(
                 f"Failed to apply patch to template file {target_file.name}. Please check manually."
             )
             return False
-    if patch_content.patch_from != Path() and patch_content.patch_from.exists():
+    if patch_content.patch_from is not None and patch_content.patch_from.exists():
         _sync_file_mode(target_file, patch_content.patch_from)
     if open_editor:
         try:

@@ -22,7 +22,7 @@ from ..core.folder_delivery import DeliveryInspectionContext
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
 from ..utils.config_utils import check_bool_fields, check_field_types
-from ..utils.func_utils import choose, when_none, when_not_none
+from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.path_utils import check_is_absolute_path, check_is_partially_anchored_path
 
 if TYPE_CHECKING:
@@ -356,7 +356,7 @@ class PackageInstallResult(SerializableModel):
     is_first_time: bool = False
     status: str = "SUCCESS"
     skip_reason: Optional[str] = None
-    error: Optional[str] = None
+    error_message: Optional[str] = None
 
     @property
     def package(self) -> str:
@@ -383,12 +383,17 @@ class InstallResult(SerializableModel):
     command: str = "apply"
     status: str = "SUCCESS"
     packages: List[PackageInstallResult] = field(default_factory=list)
+    error_message: Optional[str] = None
     dry_run: bool = False
 
     def format_text(self, verbose: bool = False) -> str:
         """Formats the install or simulation results for human-readable output."""
         if not self.packages:
-            return "No packages targeted."
+            return branch(
+                bool(self.error_message),
+                lambda: f"❌ Error: {self.error_message}",
+                lambda: "No packages targeted.",
+            )
 
         lines = []
         if self.dry_run:
@@ -419,6 +424,8 @@ class InstallResult(SerializableModel):
                 lines.append(f"  {status_icon} Package '{pkg_res.package}': {pkg_res.status}")
                 if pkg_res.skip_reason:
                     lines.append(f"     Skipped: {pkg_res.skip_reason}")
-                if pkg_res.error:
-                    lines.append(f"     Error: {pkg_res.error}")
+                if pkg_res.error_message:
+                    lines.append(f"     Error: {pkg_res.error_message}")
+        if self.error_message:
+            lines.append(f"❌ Error: {self.error_message}")
         return "\n".join(lines)

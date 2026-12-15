@@ -65,6 +65,7 @@ Layers (ordered bottom-up by dependency):
         _prompt_target_state_conflict_interactive
         _prompt_addition_collision_interactive
         _extract_display_diff
+        _require_patch_from
     Layer 2: Category-Specific Interactive Prompt Menus & Non-Interactive Executors
         _prompt_directory_addition_interactive
         _prompt_file_addition_interactive
@@ -483,6 +484,13 @@ def _extract_display_diff(patch_content: Optional[AdoptPatch]) -> str:
     return patch_content.display_diff.strip()
 
 
+def _require_patch_from(patch_content: AdoptPatch) -> Path:
+    """Returns patch_content.patch_from or raises ValueError when absent."""
+    if patch_content.patch_from is None:
+        raise ValueError("AdoptPatch is missing required 'patch_from' source file path.")
+    return patch_content.patch_from
+
+
 def handle_rename_non_interactive(
     render_engines: RenderEngineRegistry,
     src_dir_to_render: Path,
@@ -532,6 +540,7 @@ def _prompt_rename_clean_interactive(
     print("[5] Skip file")
     choice = input("Select option [1-5]: ").strip()
     if choice in ["1", "2", "3"]:
+        patch_from = branch(choice == "3", lambda: _require_patch_from(patch_content), lambda: None)
         new_src_file = adopt_rename(
             render_engines,
             src_dir_to_render,
@@ -549,8 +558,9 @@ def _prompt_rename_clean_interactive(
                 logger.warning(f"⚠️  Failed to open editor: {e}.")
                 return ItemAdoptOutcome.SKIPPED
         elif choice == "3":
+            assert patch_from is not None
             return choose(
-                fallback_side_by_side(new_src_file, patch_content.patch_from),
+                fallback_side_by_side(new_src_file, patch_from),
                 ItemAdoptOutcome.ADOPTED,
                 ItemAdoptOutcome.SKIPPED,
             )
@@ -582,6 +592,7 @@ def _prompt_rename_conflict_interactive(
     print("[6] Skip file")
     choice = input("Select option [1-6]: ").strip()
     if choice in ["1", "2", "3", "4"]:
+        patch_from = branch(choice in ["3", "4"], lambda: _require_patch_from(patch_content), lambda: None)
         apply_conflict_patch = choice in ["1", "2"]
         effective_patch = choose(
             apply_conflict_patch,
@@ -612,13 +623,15 @@ def _prompt_rename_conflict_interactive(
                 logger.warning(f"⚠️  Failed to open editor: {e}. Skipping file adoption.")
                 return ItemAdoptOutcome.SKIPPED
         if choice == "3":
+            assert patch_from is not None
             return choose(
-                fallback_side_by_side(new_src_file, patch_content.patch_from),
+                fallback_side_by_side(new_src_file, patch_from),
                 ItemAdoptOutcome.ADOPTED,
                 ItemAdoptOutcome.SKIPPED,
             )
         if choice == "4":
-            fallback_over_render(new_src_file, patch_content.patch_from)
+            assert patch_from is not None
+            fallback_over_render(new_src_file, patch_from)
             return ItemAdoptOutcome.ADOPTED
 
     return choose(choice == "5", ItemAdoptOutcome.ADOPTED, ItemAdoptOutcome.SKIPPED)
@@ -746,8 +759,9 @@ def handle_modification_non_interactive(
                 ItemAdoptOutcome.ADOPTED,
                 ItemAdoptOutcome.CONFLICT,
             )
-        copy_file(patch_content.patch_from, src_file)
-        _sync_file_mode(src_file, patch_content.patch_from)
+        patch_from = _require_patch_from(patch_content)
+        copy_file(patch_from, src_file)
+        _sync_file_mode(src_file, patch_from)
         return ItemAdoptOutcome.ADOPTED
 
     if accept_conflicts:
@@ -804,7 +818,7 @@ def _prompt_templated_modification_clean_interactive(
         )
     if choice == "3":
         return choose(
-            fallback_side_by_side(src_file, patch_content.patch_from),
+            fallback_side_by_side(src_file, _require_patch_from(patch_content)),
             ItemAdoptOutcome.ADOPTED,
             ItemAdoptOutcome.SKIPPED,
         )
@@ -833,8 +847,9 @@ def _prompt_static_modification_clean_interactive(
     print("[5] Skip file")
     choice = input("Select option [1-5]: ").strip()
     if choice in ["1", "2"]:
-        copy_file(patch_content.patch_from, src_file)
-        _sync_file_mode(src_file, patch_content.patch_from)
+        patch_from = _require_patch_from(patch_content)
+        copy_file(patch_from, src_file)
+        _sync_file_mode(src_file, patch_from)
         if choice == "2":
             try:
                 adopt_actions.launch_single_file_editor(src_file)
@@ -844,7 +859,7 @@ def _prompt_static_modification_clean_interactive(
         return ItemAdoptOutcome.ADOPTED
     if choice == "3":
         return choose(
-            fallback_side_by_side(src_file, patch_content.patch_from),
+            fallback_side_by_side(src_file, _require_patch_from(patch_content)),
             ItemAdoptOutcome.ADOPTED,
             ItemAdoptOutcome.SKIPPED,
         )
@@ -885,12 +900,12 @@ def _prompt_modification_conflict_interactive(
         )
     if choice == "3":
         return choose(
-            fallback_side_by_side(src_file, patch_content.patch_from),
+            fallback_side_by_side(src_file, _require_patch_from(patch_content)),
             ItemAdoptOutcome.ADOPTED,
             ItemAdoptOutcome.SKIPPED,
         )
     if choice == "4":
-        fallback_over_render(src_file, patch_content.patch_from)
+        fallback_over_render(src_file, _require_patch_from(patch_content))
         return ItemAdoptOutcome.ADOPTED
     return choose(choice == "5", ItemAdoptOutcome.ADOPTED, ItemAdoptOutcome.SKIPPED)
 

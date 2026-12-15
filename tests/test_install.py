@@ -2560,7 +2560,7 @@ class TestInstallRepo(unittest.TestCase):
             src_path=target_file,
             dst_path=self.backup_dir / pkg / "deleted" / "orphan.txt",
             reason="Orphaned file 'orphan.txt' prune",
-            backup_pkg_root=self.backup_dir / pkg,
+            backup_package_dir=self.backup_dir / pkg,
         )
         execute_single_action(context.file_action_context, action)
 
@@ -3906,7 +3906,7 @@ class TestInstallRepo(unittest.TestCase):
         self.assertEqual([p.package for p in res_both.packages], ["pkg_b", "pkg_a"])
         self.assertEqual(res_both.packages[0].status, "SUCCESS")
         self.assertEqual(res_both.packages[1].status, "SKIPPED")
-        self.assertIsNone(res_both.packages[1].error)
+        self.assertIsNone(res_both.packages[1].error_message)
         self.assertEqual(res_both.packages[1].skip_reason, "No changes detected and reinstall is False")
         self.assertIn("⏭️ Package 'pkg_a': SKIPPED", res_both.format_text())
         self.assertIn("Skipped: No changes detected and reinstall is False", res_both.format_text())
@@ -3972,19 +3972,22 @@ class TestInstallRepo(unittest.TestCase):
         # Pass 1 (`drift apply`): has_pending_state=True blocks can_skip -> runs post_update & finalizes "installed"
         res_pass1 = run_primitive_5_install(self.workspace_config, [pkg_name], options=silent_opts)
         self.assertEqual(res_pass1.packages[0].status, "SUCCESS")
-        self.assertIsNone(res_pass1.packages[0].error)
+        self.assertIsNone(res_pass1.packages[0].error_message)
         self.assertIsNone(res_pass1.packages[0].skip_reason)
         self.assertEqual(marker_file.read_text(encoding="utf-8"), "1")
         self.assertEqual(load_state_registry(state_file).get_package_state(pkg_name), "installed")
 
-        # Pass 2 (Warm `drift apply`): state == "installed" & 0 mutations -> SKIPPED with skip_reason, error=None
+        # Pass 2 (Warm `drift apply`): state == "installed" & 0 mutations -> SKIPPED with skip_reason, error_message=None
         res_pass2 = run_primitive_5_install(self.workspace_config, [pkg_name], options=silent_opts)
         self.assertEqual(res_pass2.packages[0].status, "SKIPPED")
-        self.assertIsNone(res_pass2.packages[0].error)
+        self.assertIsNone(res_pass2.packages[0].error_message)
         self.assertEqual(res_pass2.packages[0].skip_reason, "No changes detected and reinstall is False")
         self.assertEqual(marker_file.read_text(encoding="utf-8"), "1")
-        serialized = res_pass2.to_dict()["packages"][0]
-        self.assertIsNone(serialized["error"])
+        serialized_root = res_pass2.to_dict()
+        self.assertIsNone(serialized_root["error_message"])
+        serialized = serialized_root["packages"][0]
+        self.assertNotIn("error", serialized)
+        self.assertIsNone(serialized["error_message"])
         self.assertEqual(serialized["skip_reason"], "No changes detected and reinstall is False")
 
         # Also verify HookExecFlags(load_envs=False) is respected during install & uninstall

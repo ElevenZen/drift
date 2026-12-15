@@ -37,7 +37,7 @@ class NextActionType(str, Enum):
     ROLLBACK = "rollback"                # Midway crash during install/staging (rollback required)
     INSTALL_COMMIT = "install_commit"    # Deployed to host, but install/ git commit failed
     RESOLVE_GIT = "resolve_git"          # Git repo corrupt/bare or merge conflict
-    MANUAL_INSPECTION = "manual_check"   # Unclassified failure requiring manual intervention
+    MANUAL_INSPECTION = "manual_inspection"  # Unclassified failure requiring manual intervention
 
     def __str__(self) -> str:
         return self.value
@@ -128,7 +128,7 @@ class PackageDeployPreview(SerializableModel):
     stage_plan: Optional[PackageStagePlan] = None
     install_plan: Optional[PackageInstallPlan] = None
     drift_warning: Optional[str] = None
-    error: Optional[Exception] = None
+    error: Optional[Exception] = field(default=None, metadata={"serialize": False})
 
     def __post_init__(self) -> None:
         self.validate()
@@ -157,7 +157,7 @@ class PackageDeployPreview(SerializableModel):
 
     @property
     def error_message(self) -> Optional[str]:
-        return when_not_none(self.error, str)
+        return when_not_none(self.error, lambda e: str(e) or type(e).__name__)
 
     @property
     def error_type(self) -> Optional[str]:
@@ -172,7 +172,7 @@ class PackageDeployPreview(SerializableModel):
         is_render_skipped = self.render_plan is not None and self.render_plan.status == "SKIPPED"
         status_parts = [
             branch(
-                self.error is not None, lambda: f"ERROR: {self.error}",
+                self.error is not None, lambda: f"ERROR: {self.error_message}",
                 is_render_skipped, lambda: "SKIPPED",
                 self.has_changes, lambda: "CHANGES",
                 lambda: "UNCHANGED",
@@ -183,8 +183,8 @@ class PackageDeployPreview(SerializableModel):
         status_str = f" [{', '.join(status_parts)}]"
         lines = [f"📦 Package: {self.package}{status_str}"]
 
-        if self.error:
-            lines.append(f"  ❌ Error: {self.error}")
+        if self.error is not None:
+            lines.append(f"  ❌ Error: {self.error_message}")
         elif is_render_skipped and self.render_plan is not None and self.render_plan.skip_reason:
             lines.append(f"  ⏭️  Skipped: {self.render_plan.skip_reason}")
 
@@ -281,6 +281,7 @@ class PackageDeployPreview(SerializableModel):
         data["has_changes"] = self.has_changes
         data["has_drift"] = self.has_drift
         data["error_message"] = self.error_message
+        data["error_type"] = self.error_type
         return data
 
 

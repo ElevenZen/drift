@@ -300,7 +300,7 @@ def plan_package_reverse_sync(
             drift_root=workspace_config.drift_root,
             target_directory="",
             status="FAILED",
-            error=str(e),
+            error_message=str(e),
         )
 
     target_dir_path = metadata.get_target_directory()
@@ -411,7 +411,7 @@ def execute_package_reverse_sync(
             package=plan.package,
             target_directory=plan.target_directory,
             status="FAILED",
-            error=plan.error,
+            error_message=plan.error_message,
         )
 
     if plan.status == "SKIPPED":
