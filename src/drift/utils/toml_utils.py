@@ -13,8 +13,9 @@ Supported TOML Features:
     - Array of tables (`[[array.of.tables]]`) including nested subtables (`[arr.subtab]`).
     - Multiline strings: triple-quoted basic strings (\"\"\"...\"\"\") with line continuation
       and escape decoding, and triple-quoted literal strings ('''...''') with verbatim content.
-    - Scalars: double-quoted strings (with standard escapes: \\n, \\t, \\r, \\", \\\\),
-      single-quoted literal strings, integers, floats, booleans (true/false).
+    - Scalars: double-quoted strings (with single-pass TOML v1.0 escape decoding: \\n, \\t,
+      \\r, \\b, \\f, \\", \\\\, \\uXXXX, \\UXXXXXXXX), single-quoted literal strings (verbatim),
+      integers, floats, booleans (true/false).
     - Arrays: single-line, multiline, nested arrays, trailing commas, and inline comments.
     - Inline tables: single and nested inline tables ({ a = { b = 1 } }), arrays of inline tables.
 
@@ -23,7 +24,6 @@ Explicit Specification Boundaries & Unsupported Features:
     - Alternate number bases (hex 0x, octal 0o, binary 0b), scientific notation (1e5),
       and numeric underscores (1_000_000).
     - Special float literals (inf, -inf, nan).
-    - Unicode escape sequences (\\uXXXX, \\UXXXXXXXX).
     - Left-hand side dotted assignment keys (a.b = 1 within a table stores "a.b" flatly
       rather than creating a nested dictionary; section headers [a.b] work normally).
     - Duplicate key collision guarding (later definitions overwrite earlier keys rather than raising errors).
@@ -71,8 +71,10 @@ Layers (ordered bottom-up by dependency):
         - Cross-Module Lexical & Key Helpers (shared with `toml_edit.py`):
             * _find_unquoted(raw, targets, start) -> int:
               Finds first char in targets outside quoted strings, or -1
-            * _unescape_string(inner) -> str:
-              Decodes standard double-quoted TOML string escapes
+            * _decode_toml_escape(match, *, allow_line_continuation=False) -> str:
+              Decodes one TOML basic-string escape token (including \\uXXXX / \\UXXXXXXXX / line continuations)
+            * _unescape_string(inner, *, allow_line_continuation=False) -> str:
+              Single-pass left-to-right decoder for double-quoted TOML string escapes
             * _unquote_simple_key(key) -> str:
               Strips outer basic/literal quotes from a key (decoding basic escapes)
             * _split_dotted_table_keys(raw) -> List[str]:
@@ -133,7 +135,8 @@ from dataclasses import dataclass
 from itertools import chain, starmap
 from pathlib import Path
 import re
-from typing import Any, List, Optional
+from types import MappingProxyType
+from typing import Any, List, Mapping, Match, Optional
 
 from .func_utils import branch, choose, star_partition, when_not_none
 from .path_utils import as_posix
@@ -407,27 +410,62 @@ def _unquote_simple_key(key: str) -> str:
     return key
 
 
-def _unescape_string(inner: str) -> str:
-    """Unescapes double-quoted TOML string escape sequences.
+_TOML_BASIC_ESCAPES: Mapping[str, str] = MappingProxyType({
+    '"': '"',
+    "\\": "\\",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+})
+_TOML_BASIC_ESCAPE_RE = re.compile(
+    r'\\(["\\bfnrt]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.|\Z)'
+)
+_TOML_MULTILINE_ESCAPE_RE = re.compile(
+    r'\\([ \t]*\r?\n[ \t\r\n]*|["\\bfnrt]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.|\Z)'
+)
 
-    Supports standard TOML escape characters: quotes, newlines, tabs, carriage returns,
-    backspaces, formfeeds, and backslashes.
+
+def _decode_toml_escape(match: Match[str], *, allow_line_continuation: bool = False) -> str:
+    """Decodes a single matched TOML basic-string escape sequence in one left-to-right pass."""
+    token = match.group(1)
+    if not token:
+        raise ValueError("Unescaped '\\' at end of TOML string.")
+    if allow_line_continuation and ("\n" in token or "\r" in token):
+        return ""
+    if token in _TOML_BASIC_ESCAPES:
+        return _TOML_BASIC_ESCAPES[token]
+    if token.startswith(("u", "U")) and len(token) in (5, 9):
+        code_point = int(token[1:], 16)
+        if code_point > 0x10FFFF or 0xD800 <= code_point <= 0xDFFF:
+            raise ValueError(f"Escaped character '\\{token}' is not a Unicode scalar value.")
+        return chr(code_point)
+    raise ValueError(f"Illegal character '\\' in TOML escape sequence '\\{token}'.")
+
+
+def _unescape_string(inner: str, *, allow_line_continuation: bool = False) -> str:
+    """Unescapes double-quoted TOML string escape sequences in a single left-to-right pass.
+
+    Supports standard TOML v1.0 escapes (\\b, \\t, \\n, \\f, \\r, \\", \\\\, \\uXXXX, \\UXXXXXXXX)
+    and optional multiline line-ending backslash continuations without corrupting escaped
+    backslashes followed by escape letters (e.g. Windows paths like `C:\\\\Users\\\\runneradmin\\\\tmp`).
 
     Args:
         inner: String content stripped of outer quotation marks.
+        allow_line_continuation: When True, strips line-ending backslashes (`\\` + optional
+            horizontal whitespace + newline + following whitespace) per TOML multiline basic strings.
 
     Returns:
         Unescaped Python string.
+
+    Raises:
+        ValueError: On unrecognized escape sequences or invalid Unicode scalar values.
     """
-    return (
-        inner
-        .replace('\\"', '"')
-        .replace('\\n', '\n')
-        .replace('\\r', '\r')
-        .replace('\\t', '\t')
-        .replace('\\b', '\b')
-        .replace('\\f', '\f')
-        .replace('\\\\', '\\')
+    pattern = choose(allow_line_continuation, _TOML_MULTILINE_ESCAPE_RE, _TOML_BASIC_ESCAPE_RE)
+    return pattern.sub(
+        lambda m: _decode_toml_escape(m, allow_line_continuation=allow_line_continuation),
+        inner,
     )
 
 
@@ -435,7 +473,8 @@ def _parse_multiline_basic_string(val_str: str) -> str:
     """Parses a multiline basic TOML string (\"\"\"...\"\"\").
 
     Trims an immediate first newline per TOML specification, resolves line-continuation
-    backslashes (`\\` followed by newline and optional whitespace), and decodes escapes.
+    backslashes (`\\` followed by newline and optional whitespace), and decodes escapes
+    in a single left-to-right pass.
 
     Args:
         val_str: Raw multiline string token starting and ending with `\"\"\"`.
@@ -449,9 +488,7 @@ def _parse_multiline_basic_string(val_str: str) -> str:
     elif inner.startswith('\n'):
         inner = inner[1:]
 
-    # Line continuation: backslash followed by newline and following whitespace
-    inner = re.sub(r'\\\r?\n[\t ]*', '', inner)
-    return _unescape_string(inner)
+    return _unescape_string(inner, allow_line_continuation=True)
 
 
 def _parse_multiline_literal_string(val_str: str) -> str:
@@ -550,14 +587,12 @@ def parse_toml_value(val_str: str) -> Any:
         return _parse_multiline_literal_string(val_str)
 
     # 5. Double-quoted string
-    if val_str.startswith('"') and val_str.endswith('"'):
+    if len(val_str) >= 2 and val_str.startswith('"') and val_str.endswith('"'):
         return _unescape_string(val_str[1:-1])
 
-    # 6. Single-quoted literal string
-    if val_str.startswith("'") and val_str.endswith("'"):
-        inner = val_str[1:-1]
-        inner = inner.replace("\\'", "'")
-        return inner.replace('\\\\', '\\')
+    # 6. Single-quoted literal string (TOML v1.0: verbatim, zero escape processing)
+    if len(val_str) >= 2 and val_str.startswith("'") and val_str.endswith("'"):
+        return val_str[1:-1]
 
     # 7. Scalars (bool, int, float, fallback string)
     return _parse_scalar_value(val_str)

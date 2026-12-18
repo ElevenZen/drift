@@ -3056,6 +3056,8 @@ post_render = "drift_hooks/dyn_post.sh"
             )
             bin_path.chmod(0o755)
 
+        from drift.utils.toml_utils import escape_toml_string
+
         pkg_src = self.drift_root / "src" / "pkg_zero_env_mut"
         pkg_src.mkdir(parents=True, exist_ok=True)
         augmented_path = f"{custom_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"
@@ -3063,7 +3065,7 @@ post_render = "drift_hooks/dyn_post.sh"
             '[package]\nname = "pkg_zero_env_mut"\n'
             '[env.override]\n'
             'CUSTOM_HOOK_VAR = "from_override"\n'
-            f'PATH = "{augmented_path.replace(chr(92), chr(92) * 2)}"\n'
+            f'PATH = "{escape_toml_string(augmented_path)}"\n'
             '[env.secrets]\n'
             'HOOK_API_TOKEN = "hook_secret_xyz_789"\n'
             '[hooks]\n'

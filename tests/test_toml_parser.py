@@ -546,6 +546,62 @@ literal \\value
         with self.assertRaises(ValueError):
             _parse_toml_fallback(bad_array)
 
+    def test_single_pass_escape_decoding_preserves_windows_paths_and_rejects_bad_escapes(self) -> None:
+        """Verifies _parse_toml_fallback preserves escaped backslashes before r/t/n/b/f/quotes and matches TOML v1.0."""
+        win_path = (
+            r"C:\Users\runneradmin\AppData\Local\Temp\tmp12345\bin\new\files\quote_end\\"
+            r";D:\tools\runtime"
+        )
+        data = {
+            "env": {
+                "override": {
+                    "PATH": win_path,
+                    "MIXED": "a\\nb\nc\\td\te\\rf\rg\\bh\bi\\fj\fk\\\"l\"m\\\\n",
+                    "UNICODE": "A=\u0041;S=\U0001F600",
+                }
+            }
+        }
+        dumped = dump_toml(data)
+        for parser in self.parsers:
+            with self.subTest(parser=parser.__name__):
+                self.assertEqual(parser(dumped), data)
+
+        # Direct double-quoted Windows path + Unicode escapes + single-quoted literal verbatim backslashes
+        raw_toml = (
+            'win_basic = "C:\\\\Users\\\\runneradmin\\\\AppData\\\\Local\\\\Temp\\\\tmp123\\\\bin\\\\new\\\\file"\n'
+            'unicode_basic = "\\u0041\\U0001F600"\n'
+            "win_literal = 'C:\\Users\\runneradmin\\tmp\\new'\n"
+            "doubled_literal = 'a\\\\b'\n"
+            'ml_escaped_bs = """foo\\\\\nbar"""\n'
+            'ml_triple_bs = """foo\\\\\\\n   bar"""\n'
+            'ml_line_cont = """foo\\   \n\n  bar"""\n'
+        )
+        for parser in self.parsers:
+            with self.subTest(raw_parser=parser.__name__):
+                parsed = parser(raw_toml)
+                self.assertEqual(
+                    parsed["win_basic"],
+                    r"C:\Users\runneradmin\AppData\Local\Temp\tmp123\bin\new\file",
+                )
+                self.assertEqual(parsed["unicode_basic"], "A\U0001F600")
+                self.assertEqual(parsed["win_literal"], r"C:\Users\runneradmin\tmp\new")
+                self.assertEqual(parsed["doubled_literal"], r"a\\b")
+                self.assertEqual(parsed["ml_escaped_bs"], "foo\\\nbar")
+                self.assertEqual(parsed["ml_triple_bs"], "foo\\bar")
+                self.assertEqual(parsed["ml_line_cont"], "foobar")
+
+        # Invalid escapes & invalid Unicode surrogates raise ValueError across both parsers
+        for bad_toml in (
+            'bad = "C:\\Users\\test"\n',
+            'bad = "\\q"\n',
+            'bad = "\\uD800"\n',
+            'bad = "\\U00110000"\n',
+        ):
+            for parser in self.parsers:
+                with self.subTest(bad_toml=bad_toml, parser=parser.__name__):
+                    with self.assertRaises(ValueError):
+                        parser(bad_toml)
+
 
 class TestDumpToml(unittest.TestCase):
     """Unit tests for dump_toml serialization, multiline escaping, and roundtrip parsing."""
