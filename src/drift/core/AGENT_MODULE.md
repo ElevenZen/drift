@@ -70,6 +70,7 @@
 * `plan_folder_delivery(context: DeliveryInspectionContext, deployable_files: Sequence[Path], deployed_files: Sequence[Path] = (), empty_dirs: AbstractSet[Path] = frozenset()) -> List[FileAction]`: Pure, side-effect-free planner inspecting ancestor directories (shallowest-first), leaf files/symlinks/empty dirs, and historical orphans.
 * `plan_backup_restoration(backup_overwritten_dir, target_dir, drift_root, backup_pkg_dir) -> List[FileAction]`: Compiles backup restoration actions (routing any ancestor collision backups to `deleted/`).
 * `plan_symlink_conversions(deployed_files, target_dir, install_pkg_dir) -> List[FileAction]`: Compiles symlink-to-copy actions for `drift uninstall --detach`.
+* `HostFileDriftKind(str, Enum)` & `inspect_host_file_drift(rel_path, target_dir, install_pkg_dir, install_method) -> Optional[HostFileDriftKind]`: Typed divergence classification (`SYMLINK_POINTS_ELSEWHERE`, `SYMLINK_REPLACED_BY_FILE`, `FILE_REPLACED_BY_SYMLINK`, `REPLACED_BY_DIRECTORY`, `CONTENT_MODIFIED` with `.description`), reusing `_check_symlink_points_to_source()` (Windows `\\?\` & relative-link aware) and `_check_contents_differ()` (exception-safe).
 * `plan_file_removals(deployed_files, target_dir) -> List[FileAction]`: Compiles `DELETE_ITEM` actions for uninstalled files/dirs (deepest-first).
 * `plan_actions_from_folder_diff(diff: FolderDiff, src_dir: Path, dst_dir: Path) -> List[FileAction]`: Compiles staging actions from a `FolderDiff`.
 

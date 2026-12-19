@@ -131,6 +131,8 @@ from .file_action import (
 )
 from .folder_delivery import (
     DeliveryInspectionContext,
+    HostFileDriftKind,
+    inspect_host_file_drift,
     plan_folder_delivery,
     plan_backup_restoration,
     plan_file_removals,
@@ -280,6 +282,8 @@ __all__ = [
     "BackupFileAction",
     "FileActionExecutionContext",
     "DeliveryInspectionContext",
+    "HostFileDriftKind",
+    "inspect_host_file_drift",
     "format_action_line",
     "format_action_summary",
     "is_mutating_action",

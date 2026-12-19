@@ -436,6 +436,13 @@ def backup_item(
             move_tree(target_src, target_dst, sudo, resolve_symlinks=True)
 
     if is_concrete_dir(src):
+        empty_subdirs = sorted(
+            (p for p in src.rglob("*") if is_concrete_dir(p)),
+            key=lambda p: len(p.parts),
+            reverse=True,
+        )
+        for sub_dir in empty_subdirs:
+            remove_file_or_empty_dir(sub_dir, sudo)
         remove_file_or_empty_dir(src, sudo)
 
 

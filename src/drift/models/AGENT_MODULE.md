@@ -42,7 +42,7 @@
 * `PackageInstallResult(plan: PackageInstallPlan, is_first_time=False, status="SUCCESS", skip_reason=None, error_message=None)` & `InstallResult(..., error_message=None)`: Execution result containers separating benign `skip_reason` (`SKIPPED` rendered with `⏭️`) from `error_message` and counting only mutating actions in dry-run totals.
 
 ### [`uninstall_models.py`](uninstall_models.py) — Primitive 7 (`drift uninstall`) Models
-* `UninstallOptions(force=False, adhoc=False, dry_run=False, detach=False, no_deps=False, flags=None)`: Controls package uninstallation or symlink detachment (`adhoc` allows uninstalling enabled packages without bypassing reverse-dependency guards).
+* `UninstallOptions(force=False, adhoc=False, dry_run=False, detach=False, no_deps=False, keep_modified=False, remove_modified=False, flags=None)`: Controls package uninstallation or symlink detachment (`force` composes `adhoc`, `no_deps`, and `remove_modified` unless `keep_modified` is set; `keep_modified` preserves locally modified files/foreign symlinks on the host; `remove_modified` backs them up to `backup/<pkg>/deleted/` before removal).
 * `PackageUninstallContext`: Self-contained uninstallation context built from `StateRegistry` and required `pkg_config: PackageConfig` (`from_package_state(..., pkg_config: PackageConfig, ...)`), retaining `sudo`, `target_dir`, `install_method`, `deployed_files`, and `hooks: PackageHooks` even if `install/<pkg>/` is missing, with `.file_action_context`.
 * `PackageUninstallPlan(package, drift_root, ...)` (requiring `drift_root: Path`, omitted from JSON, with self-contained `.format_text(verbose=False)`), `UninstallPlan`, `RestoredBackup`, `PackageUninstallResult(plan: PackageUninstallPlan, ...)` (required `plan`), `UninstallResult`.
 

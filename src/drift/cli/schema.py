@@ -567,7 +567,19 @@ def build_completion_schema() -> CompletionSchema:
                 options=[
                     OptionSpec(
                         flags=["-f", "--force"],
-                        description="Force uninstallation bypassing all safeguards (includes --adhoc enabled-package check and --no-deps reverse-dependency check)"
+                        description="Force uninstallation bypassing all safeguards (includes --adhoc, --no-deps, and --remove-modified unless --keep-modified is set)"
+                    ),
+                    OptionSpec(
+                        flags=["--keep-modified"],
+                        description="Keep locally modified files or foreign symlinks on the host instead of aborting or removing them",
+                        dest="keep_modified",
+                        mutex_group="modified_mode",
+                    ),
+                    OptionSpec(
+                        flags=["--remove-modified"],
+                        description="Back up locally modified files or foreign symlinks to backup/<pkg>/deleted/ and remove them",
+                        dest="remove_modified",
+                        mutex_group="modified_mode",
                     ),
                     OptionSpec(
                         flags=["--adhoc", "--ad-hoc"],

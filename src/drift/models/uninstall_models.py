@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from ..core.constants import InstallMethod
 from ..core.file_action import (
+    BACKUP_ACTION_TYPES,
     DELETE_ACTION_TYPES,
     FileAction,
     FileActionExecutionContext,
@@ -19,7 +20,9 @@ from ..core.file_action import (
 )
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
-from ..utils.func_utils import pluralize
+from ..utils.func_utils import choose, pluralize
+
+_REMOVE_ACTION_TYPES = DELETE_ACTION_TYPES | {FileActionType.BACKUP_PRUNE}
 
 if TYPE_CHECKING:
     from ..config.package_config import PackageConfig
@@ -37,6 +40,8 @@ class UninstallOptions(AlwaysTruthy):
     dry_run: bool = False
     detach: bool = False
     no_deps: bool = False
+    keep_modified: bool = False
+    remove_modified: bool = False
     flags: Optional[HookExecFlags] = None
 
     def get_hook_flags(self, settings: Optional[SettingsConfig] = None) -> HookExecFlags:
@@ -62,12 +67,15 @@ class PackageUninstallContext:
     drift_root: Path
     hooks: PackageHooks
     detach: bool = False
+    keep_modified: bool = False
     is_missing_install_dir: bool = False
 
     @property
     def file_action_context(self) -> FileActionExecutionContext:
+        # Preserve symlinks during BACKUP_PRUNE / restore so foreign symlinks are never dereferenced.
         return FileActionExecutionContext(
             sudo=self.sudo,
+            resolve_symlinks=False,
         )
 
     @classmethod
@@ -78,6 +86,7 @@ class PackageUninstallContext:
         pkg_state: PackageState,
         pkg_config: PackageConfig,
         detach: bool = False,
+        keep_modified: bool = False,
     ) -> PackageUninstallContext:
         from ..config.package_context import PackageContext
         from ..config.package_hooks import PackageHooks
@@ -109,16 +118,14 @@ class PackageUninstallContext:
             ),
         )
         hooks = branch(
-            has_live_config,
-            lambda: branch(
-                pkg_config.hooks.tier == PackageTier.INSTALL,
-                lambda: pkg_config.hooks,
-                lambda: pkg_config.hooks.with_context(pkg_config.ctx, tier=PackageTier.INSTALL),
-            ),
+            not has_live_config,
             lambda: PackageHooks(
                 tier=PackageTier.INSTALL,
                 ctx=PackageContext.create(package_name=pkg, workspace_config=workspace_config),
             ),
+            pkg_config.hooks.tier == PackageTier.INSTALL,
+            lambda: pkg_config.hooks,
+            lambda: pkg_config.hooks.with_context(pkg_config.ctx, tier=PackageTier.INSTALL),
         )
 
         return cls(
@@ -132,6 +139,7 @@ class PackageUninstallContext:
             drift_root=workspace_config.drift_root,
             hooks=hooks,
             detach=detach,
+            keep_modified=keep_modified,
             is_missing_install_dir=is_missing,
         )
 
@@ -146,6 +154,7 @@ class PackageUninstallPlan(SerializableModel):
     detach_mode: bool = False
     actions: List[FileAction] = field(default_factory=list)
     hooks_to_trigger: List[str] = field(default_factory=list)
+    kept_files: List[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.validate()
@@ -159,8 +168,12 @@ class PackageUninstallPlan(SerializableModel):
         return [a for a in self.actions if a.action_type in DELETE_ACTION_TYPES]
 
     @property
+    def backed_up(self) -> List[FileAction]:
+        return list(filter(lambda a: a.action_type in BACKUP_ACTION_TYPES, self.actions))
+
+    @property
     def removed(self) -> List[FileAction]:
-        return self.deleted
+        return list(filter(lambda a: a.action_type in _REMOVE_ACTION_TYPES, self.actions))
 
     @property
     def restored(self) -> List[FileAction]:
@@ -189,29 +202,37 @@ class PackageUninstallPlan(SerializableModel):
         """Formats the uninstallation plan for human-readable terminal output."""
         lines = [f"📦 Package '{self.package}':"]
         lines.append(f"  Target: {self.target_directory}")
-        mode_label = "detach (convert to host copies)" if self.detach_mode else "uninstall"
+        mode_label = choose(self.detach_mode, "detach (convert to host copies)", "uninstall")
         lines.append(f"  Mode: {mode_label}")
 
         display_actions = filter_display_actions(self.actions, verbose=verbose)
-        if not display_actions:
+        if not display_actions and not self.kept_files:
             lines.append("  Planned Actions: (None - directory missing or no deployed files)")
-        else:
+        elif display_actions:
             lines.append("  Planned Actions:")
             lines.extend(format_action_line(action, drift_root=self.drift_root) for action in display_actions)
+
+        if self.kept_files:
+            lines.append("  Kept (locally modified / foreign):")
+            lines.extend(f"    ⏭️ [KEEP]            {p}" for p in self.kept_files)
 
         if self.hooks_to_trigger:
             hooks_str = ", ".join(self.hooks_to_trigger)
             lines.append(f"  Lifecycle Hooks: {hooks_str}")
 
-        summary_parts = []
-        if self.ensured_dirs:
-            summary_parts.append(f"{len(self.ensured_dirs)} {pluralize(len(self.ensured_dirs), 'directory', 'directories')}")
-        if self.removed:
-            summary_parts.append(f"{len(self.removed)} to remove")
-        if self.restored:
-            summary_parts.append(f"{len(self.restored)} to restore")
-        if self.converted:
-            summary_parts.append(f"{len(self.converted)} to convert to host copies")
+        summary_parts = tuple(
+            filter(
+                None,
+                (
+                    choose(bool(self.ensured_dirs), f"{len(self.ensured_dirs)} {pluralize(len(self.ensured_dirs), 'directory', 'directories')}", None),
+                    choose(bool(self.deleted), f"{len(self.deleted)} to remove", None),
+                    choose(bool(self.backed_up), f"{len(self.backed_up)} to backup", None),
+                    choose(bool(self.kept_files), f"{len(self.kept_files)} kept (modified)", None),
+                    choose(bool(self.restored), f"{len(self.restored)} to restore", None),
+                    choose(bool(self.converted), f"{len(self.converted)} to convert to host copies", None),
+                ),
+            )
+        )
         lines.append(f"  Summary: {', '.join(summary_parts) if summary_parts else '0 actions'}")
         return "\n".join(lines)
 
@@ -291,23 +312,25 @@ class UninstallResult(SerializableModel):
 
         lines = []
         if self.dry_run:
-            mode_header = "Detachment" if self.detach_mode else "Uninstallation"
+            mode_header = choose(self.detach_mode, "Detachment", "Uninstallation")
             lines.append(f"🔍 [DRY-RUN] Package {mode_header} Simulation Plan")
             lines.append("=" * 60)
             for pkg_res in self.packages:
                 lines.append(pkg_res.plan.format_text(verbose=verbose))
                 lines.append("")
-            total_actions = sum(len(p.plan.actions) for p in self.packages)
+            total_actions = sum(
+                map(lambda p: len(tuple(filter(is_mutating_action, p.plan.actions))), self.packages)
+            )
             lines.append("=" * 60)
             lines.append(
-                f"✨ [DRY-RUN] Simulation completed for {len(self.packages)} package(s). "
+                f"✨ [DRY-RUN] Simulation completed for {len(self.packages)} {pluralize(len(self.packages), 'package')}. "
                 f"Total planned actions: {total_actions} (zero host mutations performed)."
             )
         else:
-            action_desc = "Detached" if self.detach_mode else "Uninstalled"
+            action_desc = choose(self.detach_mode, "Detached", "Uninstalled")
             lines.append(f"✨ {action_desc} Summary:")
             for pkg_res in self.packages:
-                status_icon = "✨" if pkg_res.status == "SUCCESS" else "❌"
+                status_icon = choose(pkg_res.status == "SUCCESS", "✨", "❌")
                 lines.append(f"  {status_icon} Package '{pkg_res.package}': {pkg_res.status}")
                 if pkg_res.error_message:
                     lines.append(f"     Error: {pkg_res.error_message}")

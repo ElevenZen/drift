@@ -685,7 +685,7 @@ fi
         )
         self.assertIsNotNone(ctx.hooks)
         self.assertTrue(ctx.is_missing_install_dir)
-        plan = plan_package_uninstall(ctx)
+        plan = plan_package_uninstall(ctx, ((), ()))
         res = uninstall_missing_package(
             context=ctx,
             plan=plan,
@@ -772,7 +772,7 @@ fi
             detach=False,
         )
 
-        plan = plan_package_uninstall(context)
+        plan = plan_package_uninstall(context, ((Path("app.conf"), Path("tools/cli.sh")), ()))
         self.assertEqual(plan.package, pkg)
         self.assertEqual(len(plan.removed), 2)
         self.assertTrue(any(a.action_type == FileActionType.DELETE_ITEM and a.dst_path == self.system_target_dir / "app.conf" for a in plan.actions))
@@ -812,7 +812,7 @@ fi
             detach=False,
         )
 
-        plan = plan_package_uninstall(context)
+        plan = plan_package_uninstall(context, ((), ()))
         # Should plan BACKUP_OVERWRITE on the blocking file, ENSURE_DIR, then CREATE_COPY
         self.assertTrue(any(a.action_type == FileActionType.BACKUP_OVERWRITE and a.src_path == self.system_target_dir / "deeply" for a in plan.actions))
         self.assertTrue(any(a.action_type == FileActionType.ENSURE_DIR and a.dst_path == self.system_target_dir / "deeply" for a in plan.actions))
@@ -854,7 +854,7 @@ fi
             detach=False,
         )
 
-        plan = plan_package_uninstall(context)
+        plan = plan_package_uninstall(context, ((), ()))
         expected_backup_dst = self.backup_dir / pkg / BackupSubfolder.DELETED.value / "settings.json"
 
         # Verify plan: BACKUP_OVERWRITE of colliding file into deleted, then CREATE_COPY of restored file
@@ -1010,7 +1010,7 @@ fi
             hooks=PackageConfig.default(pkg, self.workspace_config, tier=PackageTier.INSTALL).hooks,
             detach=True,
         )
-        plan = plan_package_uninstall(context)
+        plan = plan_package_uninstall(context, ((), ()))
         self.assertEqual(plan.actions, [])
 
         # 2. Execution via Primitive 7: host file intact, package removed from state.toml
@@ -1409,6 +1409,401 @@ fi
                 self.assertTrue(any("🗑️  Uninstalling 1 package: u_pkg_a" in m for m in cm_live.output))
         finally:
             set_test_mode(True, enable_logging=False)
+
+    def _setup_installed_pkg_for_drift_test(
+        self,
+        pkg: str,
+        files: dict,
+        install_method: InstallMethod = InstallMethod.COPY,
+        enabled: bool = False,
+    ) -> Path:
+        self.workspace_config.packages_enable[pkg] = enabled
+        pkg_dir = self.install_dir / pkg
+        (pkg_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (pkg_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg}"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n'
+            f'install_method = "{install_method.value}"\n',
+            encoding="utf-8",
+        )
+        deployed: list = []
+        for rel, content in files.items():
+            src = pkg_dir / rel
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text(content, encoding="utf-8")
+            dst = self.system_target_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if install_method == InstallMethod.SYMLINK:
+                dst.symlink_to(src)
+            else:
+                dst.write_text(content, encoding="utf-8")
+            deployed.append(Path(rel))
+        state_file = self.install_dir / "state.toml"
+        reg = load_state_registry(state_file)
+        reg.packages[pkg] = PackageState(
+            state="installed",
+            target_directory=self.system_target_dir,
+            install_method=install_method,
+            deployed_files=deployed,
+        )
+        save_state_registry(reg)
+        subprocess.run(["git", "add", "."], cwd=self.install_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"Add {pkg}"], cwd=self.install_dir, check=True, capture_output=True)
+        return pkg_dir
+
+    def test_uninstall_modified_copy_file_aborts_force_backs_up_keep_preserves(self) -> None:
+        """Verifies default uninstall aborts on modified host copy files, --force backs up to backup/<pkg>/deleted/, and --keep-modified preserves them."""
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.core.constants import set_test_mode
+        from drift.core.exceptions import DriftDetectedError
+
+        pkg = "pkg_mod_copy"
+        self._setup_installed_pkg_for_drift_test(pkg, {"clean.txt": "clean\n", "edited.txt": "orig\n"})
+        host_clean = self.system_target_dir / "clean.txt"
+        host_edited = self.system_target_dir / "edited.txt"
+        host_edited.write_text("user local edit\n", encoding="utf-8")
+
+        # 1. Default uninstall aborts BEFORE mutating host or state.toml
+        with self.assertRaises(DriftDetectedError) as cm:
+            run_primitive_7_uninstall_packages(self.workspace_config, [pkg])
+        msg = str(cm.exception)
+        self.assertIn("edited.txt", msg)
+        self.assertIn("--keep-modified", msg)
+        self.assertIn("--remove-modified", msg)
+        self.assertIn("--force", msg)
+        self.assertTrue(host_clean.exists())
+        self.assertTrue(host_edited.exists())
+        self.assertIn(pkg, load_state_registry(self.install_dir / "state.toml").packages)
+
+        # 1b. Mutual exclusivity guard between keep_modified and remove_modified
+        with self.assertRaises(ConfigError):
+            run_primitive_7_uninstall_packages(
+                self.workspace_config, [pkg], options=UninstallOptions(keep_modified=True, remove_modified=True)
+            )
+
+        # 2. --keep-modified removes clean.txt, keeps edited.txt on host with warning
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with self.assertLogs("drift", level="WARNING") as cm_keep:
+                    res_keep = run_primitive_7_uninstall_packages(
+                        self.workspace_config, [pkg], options=UninstallOptions(keep_modified=True)
+                    )
+        finally:
+            set_test_mode(True, enable_logging=False)
+        self.assertEqual(res_keep.status, "SUCCESS")
+        self.assertFalse(host_clean.exists())
+        self.assertTrue(host_edited.exists())
+        self.assertEqual(host_edited.read_text(encoding="utf-8"), "user local edit\n")
+        self.assertTrue(any("Kept 1 modified/foreign file" in m for m in cm_keep.output))
+        self.assertNotIn(pkg, load_state_registry(self.install_dir / "state.toml").packages)
+
+        # 3. --remove-modified backs up modified file to backup/<pkg>/deleted/ without needing --force
+        pkg_rm = "pkg_mod_copy_rm"
+        self._setup_installed_pkg_for_drift_test(pkg_rm, {"clean.txt": "clean\n", "edited.txt": "orig\n"})
+        (self.system_target_dir / "edited.txt").write_text("user rm backup\n", encoding="utf-8")
+        res_rm = run_primitive_7_uninstall_packages(
+            self.workspace_config, [pkg_rm], options=UninstallOptions(remove_modified=True)
+        )
+        self.assertEqual(res_rm.status, "SUCCESS")
+        self.assertFalse((self.system_target_dir / "clean.txt").exists())
+        self.assertFalse((self.system_target_dir / "edited.txt").exists())
+        rm_backup = self.backup_dir / pkg_rm / "deleted" / "edited.txt"
+        self.assertTrue(rm_backup.is_file())
+        self.assertEqual(rm_backup.read_text(encoding="utf-8"), "user rm backup\n")
+
+        # 4. --force composes --adhoc + --no-deps + --remove-modified
+        pkg_force = "pkg_mod_copy_force"
+        self._setup_installed_pkg_for_drift_test(pkg_force, {"clean.txt": "clean\n", "edited.txt": "orig\n"})
+        (self.system_target_dir / "edited.txt").write_text("user force backup\n", encoding="utf-8")
+        res_force = run_primitive_7_uninstall_packages(
+            self.workspace_config, [pkg_force], options=UninstallOptions(force=True)
+        )
+        self.assertEqual(res_force.status, "SUCCESS")
+        self.assertFalse((self.system_target_dir / "clean.txt").exists())
+        self.assertFalse((self.system_target_dir / "edited.txt").exists())
+        backup_file = self.backup_dir / pkg_force / "deleted" / "edited.txt"
+        self.assertTrue(backup_file.is_file())
+        self.assertEqual(backup_file.read_text(encoding="utf-8"), "user force backup\n")
+        self.assertIn("edited.txt", res_force.packages[0].removed_files)
+
+    @unittest.skipUnless(check_can_symlink(), "Symlinks require elevated privileges on Windows")
+    def test_uninstall_and_detach_foreign_symlink_protection(self) -> None:
+        """Verifies foreign symlinks abort uninstall/detach by default, are preserved with --keep-modified, and backed up with --force."""
+        from drift.core.exceptions import DriftDetectedError
+
+        foreign_target = self.system_target_dir / "foreign_real.txt"
+        foreign_target.write_text("foreign content\n", encoding="utf-8")
+
+        pkg = "pkg_foreign_sym"
+        self._setup_installed_pkg_for_drift_test(
+            pkg, {"good.txt": "good\n", "hijacked.txt": "orig\n"}, install_method=InstallMethod.SYMLINK
+        )
+        host_hijacked = self.system_target_dir / "hijacked.txt"
+        host_hijacked.unlink()
+        host_hijacked.symlink_to(foreign_target)
+
+        # 1. Standard uninstall aborts
+        with self.assertRaises(DriftDetectedError) as cm_u:
+            run_primitive_7_uninstall_packages(self.workspace_config, [pkg])
+        self.assertIn("symlink points elsewhere", str(cm_u.exception))
+        self.assertTrue(host_hijacked.is_symlink())
+
+        # 2. Detach also aborts and suggests --detach in remediation commands
+        with self.assertRaises(DriftDetectedError) as cm_d:
+            run_primitive_7_uninstall_packages(self.workspace_config, [pkg], options=UninstallOptions(detach=True))
+        self.assertIn("symlink points elsewhere", str(cm_d.exception))
+        self.assertIn("--detach --keep-modified", str(cm_d.exception))
+        self.assertIn("--detach --remove-modified", str(cm_d.exception))
+
+        # 3. Detach with --keep-modified converts good.txt to copy and leaves hijacked.txt symlink untouched
+        res_detach_keep = run_primitive_7_uninstall_packages(
+            self.workspace_config, [pkg], options=UninstallOptions(detach=True, keep_modified=True)
+        )
+        self.assertEqual(res_detach_keep.status, "SUCCESS")
+        self.assertTrue((self.system_target_dir / "good.txt").is_file())
+        self.assertFalse((self.system_target_dir / "good.txt").is_symlink())
+        self.assertTrue(host_hijacked.is_symlink())
+        self.assertEqual(host_hijacked.resolve(), foreign_target.resolve())
+
+    def test_uninstall_cli_keep_modified_flag_both_backends(self) -> None:
+        """Verifies --keep-modified works on both Typer and Argparse CLI backends."""
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.cli import main
+        from drift.cli.argparse_backend import run_argparse_cli
+        from drift.core.constants import ExitCode
+        from drift.primitives.workspace_init import init_drift_workspace
+
+        init_drift_workspace(self.drift_root, force=True)
+        for sub in ("render", "install"):
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=self.drift_root / sub, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.drift_root / sub, check=True, capture_output=True)
+
+        for idx, runner in enumerate((main, run_argparse_cli)):
+            pkg = f"pkg_cli_keep_{idx}"
+            self._setup_installed_pkg_for_drift_test(pkg, {"cfg.txt": "orig\n"})
+            host_cfg = self.system_target_dir / "cfg.txt"
+            host_cfg.write_text(f"edited_{idx}\n", encoding="utf-8")
+
+            # Without flag: exits with DRIFT_DETECTED (3)
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with self.assertRaises(SystemExit) as cm_fail:
+                    runner(["-C", self.drift_root.as_posix(), "uninstall", pkg])
+                self.assertEqual(cm_fail.exception.code, ExitCode.DRIFT_DETECTED)
+            self.assertTrue(host_cfg.exists())
+
+            # With --keep-modified: succeeds and preserves edited file
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                runner(["-C", self.drift_root.as_posix(), "uninstall", pkg, "--keep-modified"])
+            self.assertTrue(host_cfg.exists())
+            self.assertEqual(host_cfg.read_text(encoding="utf-8"), f"edited_{idx}\n")
+
+    def test_inspect_host_file_drift_enum_variants_and_exception_safety(self) -> None:
+        """Verifies inspect_host_file_drift returns typed HostFileDriftKind variants and treats unreadable comparisons as CONTENT_MODIFIED."""
+        from unittest.mock import patch
+        from drift.core.folder_delivery import HostFileDriftKind, inspect_host_file_drift
+
+        install_pkg = self.install_dir / "pkg_enum_drift"
+        install_pkg.mkdir(parents=True, exist_ok=True)
+        (install_pkg / "a.txt").write_text("base\n", encoding="utf-8")
+        (self.system_target_dir / "a.txt").write_text("base\n", encoding="utf-8")
+
+        # Clean copy -> None
+        self.assertIsNone(
+            inspect_host_file_drift(Path("a.txt"), self.system_target_dir, install_pkg, InstallMethod.COPY)
+        )
+        # Modified copy -> CONTENT_MODIFIED
+        (self.system_target_dir / "a.txt").write_text("changed\n", encoding="utf-8")
+        self.assertEqual(
+            inspect_host_file_drift(Path("a.txt"), self.system_target_dir, install_pkg, InstallMethod.COPY),
+            HostFileDriftKind.CONTENT_MODIFIED,
+        )
+        # Exception during contents_differ -> treated safely as CONTENT_MODIFIED
+        with patch("drift.core.folder_delivery.contents_differ", side_effect=OSError("unreadable")):
+            self.assertEqual(
+                inspect_host_file_drift(Path("a.txt"), self.system_target_dir, install_pkg, InstallMethod.COPY),
+                HostFileDriftKind.CONTENT_MODIFIED,
+            )
+        # Symlink mode with regular file on host -> SYMLINK_REPLACED_BY_FILE
+        self.assertEqual(
+            inspect_host_file_drift(Path("a.txt"), self.system_target_dir, install_pkg, InstallMethod.SYMLINK),
+            HostFileDriftKind.SYMLINK_REPLACED_BY_FILE,
+        )
+        # Replaced by concrete directory -> REPLACED_BY_DIRECTORY
+        (install_pkg / "d.txt").write_text("file\n", encoding="utf-8")
+        (self.system_target_dir / "d.txt").mkdir(parents=True, exist_ok=True)
+        self.assertEqual(
+            inspect_host_file_drift(Path("d.txt"), self.system_target_dir, install_pkg, InstallMethod.COPY),
+            HostFileDriftKind.REPLACED_BY_DIRECTORY,
+        )
+        # Copy mode with symlink on host -> FILE_REPLACED_BY_SYMLINK; symlink mode pointing elsewhere -> SYMLINK_POINTS_ELSEWHERE
+        if check_can_symlink():
+            (install_pkg / "s.txt").write_text("orig\n", encoding="utf-8")
+            (install_pkg / "other.txt").write_text("other\n", encoding="utf-8")
+            host_s = self.system_target_dir / "s.txt"
+            host_s.symlink_to(install_pkg / "other.txt")
+            self.assertEqual(
+                inspect_host_file_drift(Path("s.txt"), self.system_target_dir, install_pkg, InstallMethod.COPY),
+                HostFileDriftKind.FILE_REPLACED_BY_SYMLINK,
+            )
+            self.assertEqual(
+                inspect_host_file_drift(Path("s.txt"), self.system_target_dir, install_pkg, InstallMethod.SYMLINK),
+                HostFileDriftKind.SYMLINK_POINTS_ELSEWHERE,
+            )
+            host_s.unlink()
+            host_s.symlink_to(os.path.relpath(install_pkg / "s.txt", self.system_target_dir))
+            self.assertIsNone(
+                inspect_host_file_drift(Path("s.txt"), self.system_target_dir, install_pkg, InstallMethod.SYMLINK)
+            )
+        # Every enum member has a non-empty description
+        for kind in HostFileDriftKind:
+            self.assertTrue(bool(kind.description))
+
+    def test_audit_regressions_detach_refcount_keep_overwritten_empty_dir_and_format(self) -> None:
+        """Regression tests for logic-reuse-audit findings #1, #2, #3, #4, #5, #6, and #12."""
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.cli import main
+        from drift.cli.argparse_backend import run_argparse_cli
+        from drift.core.constants import ExitCode
+        from drift.core.folder_delivery import HostFileDriftKind, inspect_host_file_drift
+        from drift.primitives.workspace_init import init_drift_workspace
+
+        # Bug #2: --keep-modified must NOT overwrite a kept modified file with backup/<pkg>/overwritten/
+        pkg_keep_bk = "pkg_keep_overwritten"
+        self._setup_installed_pkg_for_drift_test(pkg_keep_bk, {"conf.txt": "installed_v1\n"})
+        host_conf = self.system_target_dir / "conf.txt"
+        host_conf.write_text("user_local_edit\n", encoding="utf-8")
+        bk_over = self.backup_dir / pkg_keep_bk / "overwritten" / "conf.txt"
+        bk_over.parent.mkdir(parents=True, exist_ok=True)
+        bk_over.write_text("pre_install_backup\n", encoding="utf-8")
+
+        dry_keep = run_primitive_7_uninstall_packages(
+            self.workspace_config, [pkg_keep_bk], options=UninstallOptions(keep_modified=True, dry_run=True)
+        )
+        dry_text = dry_keep.format_text()
+        self.assertNotIn("None - directory missing", dry_text)
+        self.assertIn("1 kept (modified)", dry_text)
+
+        run_primitive_7_uninstall_packages(
+            self.workspace_config, [pkg_keep_bk], options=UninstallOptions(keep_modified=True)
+        )
+        self.assertEqual(host_conf.read_text(encoding="utf-8"), "user_local_edit\n")
+        self.assertTrue(bk_over.is_file())
+
+        # Bug #4: REPLACED_BY_DIRECTORY containing an empty subdir succeeds cleanly under detach --remove-modified
+        pkg_dir_swap = "pkg_dir_with_empty_sub"
+        self._setup_installed_pkg_for_drift_test(
+            pkg_dir_swap, {"entry": "file_data\n"}, install_method=InstallMethod.SYMLINK if check_can_symlink() else InstallMethod.COPY
+        )
+        host_entry = self.system_target_dir / "entry"
+        if host_entry.is_symlink() or host_entry.is_file():
+            host_entry.unlink()
+        (host_entry / "empty_sub").mkdir(parents=True, exist_ok=True)
+        if check_can_symlink():
+            res_swap = run_primitive_7_uninstall_packages(
+                self.workspace_config, [pkg_dir_swap], options=UninstallOptions(detach=True, remove_modified=True)
+            )
+            self.assertEqual(res_swap.status, "SUCCESS")
+            self.assertTrue(host_entry.is_file())
+            self.assertEqual(host_entry.read_text(encoding="utf-8"), "file_data\n")
+            swap_plan_text = res_swap.packages[0].plan.format_text()
+            self.assertNotIn("1 to remove, 1 to backup", swap_plan_text)
+            self.assertIn("1 to backup", swap_plan_text)
+
+        # Bug #1 & #3 & #6 (symlink tests)
+        if check_can_symlink():
+            # Bug #1: mixed COPY + SYMLINK detach batch sharing shared.txt must preserve COPY's host file untouched
+            shared_host = self.system_target_dir / "shared.txt"
+            shared_host.write_text("copy_owned\n", encoding="utf-8")
+            pkg_copy = "pkg_mix_copy"
+            pkg_sym = "pkg_mix_sym"
+            for name, method in ((pkg_copy, InstallMethod.COPY), (pkg_sym, InstallMethod.SYMLINK)):
+                self.workspace_config.packages_enable[name] = False
+                pdir = self.install_dir / name
+                (pdir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+                (pdir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+                    f'[package]\nname = "{name}"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n'
+                    f'install_method = "{method.value}"\n',
+                    encoding="utf-8",
+                )
+                (pdir / "shared.txt").write_text(f"{name}_data\n", encoding="utf-8")
+            reg = load_state_registry(self.install_dir / "state.toml")
+            reg.packages[pkg_copy] = PackageState(
+                state="installed", target_directory=self.system_target_dir,
+                install_method=InstallMethod.COPY, deployed_files=[Path("shared.txt")],
+            )
+            reg.packages[pkg_sym] = PackageState(
+                state="installed", target_directory=self.system_target_dir,
+                install_method=InstallMethod.SYMLINK, deployed_files=[Path("shared.txt")],
+            )
+            save_state_registry(reg)
+            subprocess.run(["git", "add", "."], cwd=self.install_dir, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "Add mixed detach batch"], cwd=self.install_dir, check=True, capture_output=True)
+
+            res_mix = run_primitive_7_uninstall_packages(
+                self.workspace_config, [pkg_copy, pkg_sym], options=UninstallOptions(detach=True)
+            )
+            self.assertEqual(res_mix.status, "SUCCESS")
+            self.assertEqual(shared_host.read_text(encoding="utf-8"), "copy_owned\n")
+
+            # Bug #3: symlink-to-symlink baselines (broken diff targets & dir symlink)
+            inst_s = self.install_dir / "pkg_sym_base"
+            inst_s.mkdir(parents=True, exist_ok=True)
+            (inst_s / "broken").symlink_to(self.system_target_dir / "missing_a")
+            (self.system_target_dir / "broken").symlink_to(self.system_target_dir / "missing_b")
+            self.assertEqual(
+                inspect_host_file_drift(Path("broken"), self.system_target_dir, inst_s, InstallMethod.SYMLINK),
+                HostFileDriftKind.SYMLINK_POINTS_ELSEWHERE,
+            )
+            real_dir = self.system_target_dir / "real_target_dir"
+            real_dir.mkdir(parents=True, exist_ok=True)
+            (inst_s / "dlink").symlink_to(real_dir)
+            (self.system_target_dir / "dlink").symlink_to(real_dir)
+            self.assertIsNone(
+                inspect_host_file_drift(Path("dlink"), self.system_target_dir, inst_s, InstallMethod.SYMLINK)
+            )
+
+            # Bug #6: valid foreign symlink backed up via --remove-modified is preserved as a symlink (not dereferenced)
+            ext_real = self.system_target_dir / "ext_real.txt"
+            ext_real.write_text("ext\n", encoding="utf-8")
+            pkg_bk_sym = "pkg_bk_foreign_sym"
+            self._setup_installed_pkg_for_drift_test(pkg_bk_sym, {"lnk.txt": "orig\n"}, install_method=InstallMethod.SYMLINK)
+            host_lnk = self.system_target_dir / "lnk.txt"
+            host_lnk.unlink()
+            host_lnk.symlink_to(ext_real)
+            run_primitive_7_uninstall_packages(
+                self.workspace_config, [pkg_bk_sym], options=UninstallOptions(remove_modified=True)
+            )
+            bk_lnk = self.backup_dir / pkg_bk_sym / "deleted" / "lnk.txt"
+            self.assertTrue(bk_lnk.is_symlink())
+            self.assertEqual(bk_lnk.resolve(), ext_real.resolve())
+
+        # Low #12: dual-backend CLI --remove-modified and mutual exclusion --keep-modified --remove-modified
+        init_drift_workspace(self.drift_root, force=True)
+        for sub in ("render", "install"):
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=self.drift_root / sub, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.drift_root / sub, check=True, capture_output=True)
+
+        for idx, runner in enumerate((main, run_argparse_cli)):
+            pkg = f"pkg_cli_rm_{idx}"
+            self._setup_installed_pkg_for_drift_test(pkg, {"cfg.txt": "orig\n"})
+            host_cfg = self.system_target_dir / "cfg.txt"
+            host_cfg.write_text(f"edited_rm_{idx}\n", encoding="utf-8")
+
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                with self.assertRaises(SystemExit) as cm_mutex:
+                    runner(["-C", self.drift_root.as_posix(), "uninstall", pkg, "--keep-modified", "--remove-modified"])
+                self.assertEqual(cm_mutex.exception.code, ExitCode.CONFIG_ERROR)
+
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                runner(["-C", self.drift_root.as_posix(), "uninstall", pkg, "--remove-modified"])
+            self.assertFalse(host_cfg.exists())
+            self.assertEqual(
+                (self.backup_dir / pkg / "deleted" / "cfg.txt").read_text(encoding="utf-8"),
+                f"edited_rm_{idx}\n",
+            )
 
 
 if __name__ == "__main__":

@@ -65,6 +65,7 @@ Layers (ordered bottom-up by dependency):
         plan_folder_delivery(context, deployable_files, deployed_files) -> List[FileAction]
         plan_backup_restoration(backup_overwritten_dir, target_dir, drift_root) -> List[FileAction]
         plan_symlink_conversions(deployed_files, target_dir, install_pkg_dir) -> List[FileAction]
+        inspect_host_file_drift(rel_path, target_dir, install_pkg_dir, install_method) -> Optional[HostFileDriftKind]
         plan_file_removals(deployed_files, target_dir) -> List[FileAction]
         plan_actions_from_folder_diff(diff, source_dir, target_dir) -> List[FileAction]
 ===============================================================================
@@ -75,8 +76,9 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import List, Optional, Sequence, Set, Tuple
+from typing import Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 from .constants import BackupSubfolder, InstallMethod, DRIFT_KEEP_FILE_NAME
 from .exceptions import InstallCollisionError
@@ -89,6 +91,7 @@ from .file_action import (
 )
 from .folder_diff import FolderDiff
 from ..utils.file_inspect import contents_differ, permissions_differ, tree_files, is_concrete_dir
+from ..utils.func_utils import choose
 from ..utils.path_utils import (
     compute_relative_symlink_target,
     decode_dot_prefix,
@@ -100,8 +103,38 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
-# Delivery Context Models
+# Delivery Context Models & Drift Classification
 # =============================================================================
+
+class HostFileDriftKind(str, Enum):
+    """Classification of divergence between a host path and its install/ baseline."""
+
+    SYMLINK_POINTS_ELSEWHERE = "SYMLINK_POINTS_ELSEWHERE"
+    SYMLINK_REPLACED_BY_FILE = "SYMLINK_REPLACED_BY_FILE"
+    FILE_REPLACED_BY_SYMLINK = "FILE_REPLACED_BY_SYMLINK"
+    REPLACED_BY_DIRECTORY = "REPLACED_BY_DIRECTORY"
+    CONTENT_MODIFIED = "CONTENT_MODIFIED"
+
+    def __str__(self) -> str:
+        return self.value
+
+    @property
+    def description(self) -> str:
+        """Human-readable explanation for diagnostics and action reasons."""
+        desc = _HOST_FILE_DRIFT_DESCRIPTIONS.get(self)
+        if desc is None:
+            raise ValueError(f"Unhandled HostFileDriftKind variant: {self!r}")
+        return desc
+
+
+_HOST_FILE_DRIFT_DESCRIPTIONS: Dict[HostFileDriftKind, str] = {
+    HostFileDriftKind.SYMLINK_POINTS_ELSEWHERE: "symlink points elsewhere",
+    HostFileDriftKind.SYMLINK_REPLACED_BY_FILE: "symlink replaced by a regular file",
+    HostFileDriftKind.FILE_REPLACED_BY_SYMLINK: "regular file replaced by a symlink",
+    HostFileDriftKind.REPLACED_BY_DIRECTORY: "replaced by a directory",
+    HostFileDriftKind.CONTENT_MODIFIED: "content modified locally",
+}
+
 
 @dataclass(frozen=True)
 class DeliveryInspectionContext:
@@ -344,6 +377,14 @@ def _check_symlink_points_to_source(system_target: Path, source_file: Path) -> b
         return False
 
 
+def _check_contents_differ(source_file: Path, system_target: Path) -> bool:
+    """Read-only content comparison treating unreadable or broken targets as differing."""
+    try:
+        return contents_differ(source_file, system_target)
+    except Exception:
+        return True
+
+
 def _plan_file_creation(
     context: DeliveryInspectionContext,
     source_file: Path,
@@ -452,12 +493,7 @@ def _inspect_physical_file_leaf(
             ),
         ]
 
-    try:
-        differs = contents_differ(source_file, system_target)
-    except Exception:
-        differs = True
-
-    if differs:
+    if _check_contents_differ(source_file, system_target):
         return [NormalFileAction(
             action_type=FileActionType.UPDATE_COPY,
             src_path=effective_src,
@@ -782,6 +818,7 @@ def plan_backup_restoration(
     backup_overwritten_dir: Path,
     target_dir: Path,
     drift_root: Path,
+    exclude_targets: Collection[Path] = (),
 ) -> List[FileAction]:
     """Plans declarative actions for safely restoring historical backups to target_dir.
 
@@ -793,6 +830,11 @@ def plan_backup_restoration(
         return []
 
     backup_files = tree_files(backup_overwritten_dir)
+    if exclude_targets:
+        excluded_set = set(exclude_targets)
+        backup_files = list(
+            filter(lambda rel: (target_dir / encode_dot_prefix(rel)) not in excluded_set, backup_files)
+        )
     if not backup_files:
         return []
 
@@ -861,6 +903,61 @@ def plan_symlink_conversions(
         )
 
     return actions
+
+
+def _check_symlinks_same_target(link_a: Path, link_b: Path) -> bool:
+    """Returns True when two symlinks have identical raw targets (with Windows \\\\?\\ prefix stripped)."""
+    try:
+        raw_a = Path(os.readlink(link_a).removeprefix("\\\\?\\"))
+        raw_b = Path(os.readlink(link_b).removeprefix("\\\\?\\"))
+        return raw_a == raw_b
+    except Exception:
+        return False
+
+
+def inspect_host_file_drift(
+    rel_path: Path,
+    target_dir: Path,
+    install_pkg_dir: Path,
+    install_method: InstallMethod,
+) -> Optional[HostFileDriftKind]:
+    """Returns a HostFileDriftKind if the host path diverges from install_pkg_dir, else None.
+
+    `rel_path` is in repo (`dot-` prefixed) form. Missing host paths, missing install
+    baselines, and concrete directories return None.
+    """
+    host_path = target_dir / encode_dot_prefix(rel_path)
+    install_path = install_pkg_dir / rel_path
+    if not host_path.exists() and not host_path.is_symlink():
+        return None
+    if not install_path.exists() and not install_path.is_symlink():
+        return None
+    if is_concrete_dir(install_path):
+        return None
+    if is_concrete_dir(host_path):
+        return HostFileDriftKind.REPLACED_BY_DIRECTORY
+
+    # Packages shipping their own symlinks use symlink-vs-symlink comparison below instead.
+    if install_method == InstallMethod.SYMLINK and not install_path.is_symlink():
+        if not host_path.is_symlink():
+            return HostFileDriftKind.SYMLINK_REPLACED_BY_FILE
+        if _check_symlink_points_to_source(host_path, install_path):
+            return None
+        return HostFileDriftKind.SYMLINK_POINTS_ELSEWHERE
+
+    if install_path.is_symlink() != host_path.is_symlink():
+        return choose(
+            host_path.is_symlink(),
+            HostFileDriftKind.FILE_REPLACED_BY_SYMLINK,
+            HostFileDriftKind.SYMLINK_REPLACED_BY_FILE,
+        )
+    if install_path.is_symlink() and host_path.is_symlink():
+        if _check_symlinks_same_target(install_path, host_path) or _check_symlink_points_to_source(host_path, install_path):
+            return None
+        return HostFileDriftKind.SYMLINK_POINTS_ELSEWHERE
+    if _check_contents_differ(install_path, host_path):
+        return HostFileDriftKind.CONTENT_MODIFIED
+    return None
 
 
 def plan_file_removals(

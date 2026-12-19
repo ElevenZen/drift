@@ -72,7 +72,7 @@ Layers (ordered bottom-up by dependency):
             * handle_health(ctx, packages, timeout, from_tier)
               -- validates timeout via parse_hook_timeout; PackageTier.from_str
             * handle_uninstall(ctx, packages, force, adhoc, dry_run, detach,
-              no_hooks, no_deps)
+              no_hooks, no_deps, keep_modified, remove_modified)
             * handle_rollback(ctx, packages, force, no_hooks)
             * handle_status(ctx, packages, list_only)
             * handle_diff(ctx, packages, template, system, side_by_side, stat)
@@ -513,6 +513,8 @@ def handle_uninstall(
     detach: bool = False,
     no_hooks: bool = False,
     no_deps: bool = False,
+    keep_modified: bool = False,
+    remove_modified: bool = False,
 ) -> None:
     """Uninstall a package from the system and restore any backups."""
     cli_ctx = _extract_cli_context(ctx)
@@ -529,6 +531,8 @@ def handle_uninstall(
             json_mode=cli_ctx.json_mode,
             no_hooks=no_hooks,
             no_deps=no_deps,
+            keep_modified=keep_modified,
+            remove_modified=remove_modified,
             verbose=cli_ctx.verbose,
         )
 

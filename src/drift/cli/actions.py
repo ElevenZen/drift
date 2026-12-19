@@ -508,6 +508,8 @@ def execute_uninstall(
     json_mode: bool = False,
     no_hooks: bool = False,
     no_deps: bool = False,
+    keep_modified: bool = False,
+    remove_modified: bool = False,
     verbose: bool = False,
 ) -> None:
     """Core function to uninstall or detach packages (targeting all orphaned disabled packages when package_names is empty), shared by both CLI backends."""
@@ -525,6 +527,8 @@ def execute_uninstall(
         detach=detach,
         flags=flags,
         no_deps=no_deps,
+        keep_modified=keep_modified,
+        remove_modified=remove_modified,
     )
     res = run_primitive_7_uninstall_packages(
         workspace_config,
