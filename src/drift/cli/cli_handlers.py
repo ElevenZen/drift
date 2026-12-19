@@ -219,11 +219,12 @@ class DriftCLIContext(AlwaysTruthy):
             return
         if self.use_rich:
             try:
-                from rich import print as rprint
-                rprint(rich_text)
-                return
+                from rich.console import Console
             except ImportError:
                 pass
+            else:
+                Console(soft_wrap=True).print(rich_text)
+                return
         text = when_none(plain_text, lambda: re.sub(r"\[/?[\w\s=,#]+\]", "", rich_text))
         print(text)
 

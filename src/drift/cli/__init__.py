@@ -17,32 +17,30 @@ except ImportError:
 
 
 def setup_logging(level: int = logging.INFO) -> None:
-    """Sets up a beautiful, polished logging format across the application.
-    
-    Can be called multiple times to re-configure the level.
-    """
-    # Clear existing handlers to allow re-configuration
-    root = logging.getLogger()
-    if root.handlers:
-        for handler in root.handlers[:]:
-            root.removeHandler(handler)
+    """Configures application-wide logging to stderr, re-entrant across level changes.
 
+    Uses ``UnpaddedRichHandler`` when Rich is installed (emitting styled, unpadded
+    lines on ``Console(stderr=True, soft_wrap=True)`` with ``markup=False`` and
+    ``rich_tracebacks=True``), falling back seamlessly to stdlib ``StreamHandler``
+    on ``sys.stderr`` when Rich is absent.
+    """
     try:
-        from rich.logging import RichHandler
-        # We configure rich handler for high-signal formatted output (markup=False prevents swallowing [brackets])
-        handler = RichHandler(rich_tracebacks=True, markup=False, show_path=False)
+        from .rich_logging import UnpaddedRichHandler
+        handler = UnpaddedRichHandler(rich_tracebacks=True, markup=False, show_path=False)
         logging.basicConfig(
             level=level,
             format="%(message)s",
             datefmt="[%X]",
-            handlers=[handler]
+            handlers=[handler],
+            force=True,
         )
     except ImportError:
         logging.basicConfig(
             level=level,
             format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
-            stream=sys.stderr
+            stream=sys.stderr,
+            force=True,
         )
 
 

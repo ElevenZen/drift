@@ -10,10 +10,10 @@
 ---
 
 ## 2. Internal Dependency Order (Bottom-Up)
-1. **Declarative Schema & Help Assets**: [`schema.py`](schema.py), [`help_docs.py`](help_docs.py) (`help_docs/*.md`), [`error_boundary.py`](error_boundary.py)
+1. **Declarative Schema, Logging & Help Assets**: [`schema.py`](schema.py), [`help_docs.py`](help_docs.py) (`help_docs/*.md`), [`error_boundary.py`](error_boundary.py), [`rich_logging.py`](rich_logging.py)
 2. **Completion Code Generators & Operations**: [`completion/workspace_markers.py`](completion/workspace_markers.py) $\rightarrow$ [`completion/bash.py`](completion/bash.py), [`completion/zsh.py`](completion/zsh.py), [`completion/fish.py`](completion/fish.py), [`completion/nushell.py`](completion/nushell.py) $\rightarrow$ [`completion/completion_ops.py`](completion/completion_ops.py) $\rightarrow$ [`completion/__init__.py`](completion/__init__.py) (thin re-export facade)
 3. **Action Executors & Unified Handlers**: [`actions.py`](actions.py) $\rightarrow$ [`cli_handlers.py`](cli_handlers.py)
-4. **Dual Parser Backends & Entry Point**: [`argparse_backend.py`](argparse_backend.py), [`typer_backend.py`](typer_backend.py) $\rightarrow$ [`__init__.py`](__init__.py) (`main`)
+4. **Dual Parser Backends & Entry Point**: [`argparse_backend.py`](argparse_backend.py), [`typer_backend.py`](typer_backend.py) $\rightarrow$ [`__init__.py`](__init__.py) (`setup_logging`, `main`)
 
 ---
 
@@ -32,13 +32,15 @@
 * `handle_enable` / `handle_disable` share `_handle_packages_enable`; `execute_packages_enable(drift_root, packages, enabled, local, dry_run, json_mode) -> PackageEnableResult` loads the config with `quiet=True` and prints `res.to_json()`, the `--dry-run` diff via `print_unified_diff(diff, use_rich)` (Rich-colored `+`/`-`/`@@`/header lines, plain fallback; Rich strips styles on non-TTY), or `res.format_text()`.
 * `execute_<command>(...)` in [`actions.py`](actions.py): Loads `WorkspaceConfig`, invokes the corresponding primitive in `src/drift/primitives/`, formats Rich/text or `--json` output (including `InitResult` on `init --json` and `CommitResult` on `render-commit --json` / `install-commit --json`), and exits with the appropriate [`ExitCode`](../core/constants.py).
 
-### [`typer_backend.py`](typer_backend.py), [`argparse_backend.py`](argparse_backend.py) & [`__init__.py`](__init__.py) — Dual CLI Backends
+### [`typer_backend.py`](typer_backend.py), [`argparse_backend.py`](argparse_backend.py), [`rich_logging.py`](rich_logging.py) & [`__init__.py`](__init__.py) — Dual CLI Backends & Logging
+* `UnpaddedRichHandler(RichHandler)` ([`rich_logging.py`](rich_logging.py)): Optional Rich logging handler (imported lazily by `setup_logging()`) that replaces `LogRender`'s expanded `Table.grid(expand=True)` with flat `rich.text.Text` on `Console(stderr=True, soft_wrap=True)`, eliminating right-edge space padding and terminal width cropping while preserving color-coded levels, timestamps (`omit_repeated_times`), `ReprHighlighter`, `markup=False`, and `rich_tracebacks=True`.
+* `setup_logging(level: int = logging.INFO) -> None` ([`__init__.py`](__init__.py)): Re-entrantly configures root logging to `sys.stderr` via `UnpaddedRichHandler` (or stdlib `StreamHandler(sys.stderr)` when Rich is absent) using `force=True`.
 * `generate_typer_app() -> typer.Typer` ([`typer_backend.py`](typer_backend.py)): Dynamically builds the Typer/Rich CLI application from `build_completion_schema()`.
 * `generate_argparse_parser(schema: CompletionSchema) -> argparse.ArgumentParser` & `run_argparse_cli(argv=None) -> None` ([`argparse_backend.py`](argparse_backend.py)): Zero-dependency standard-library CLI backend compiled from the same `CompletionSchema`.
 * `main(argv=None) -> None` ([`__init__.py`](__init__.py)): Entry point dispatching to Typer when installed or falling back seamlessly to `run_argparse_cli`.
 
 ### [`error_boundary.py`](error_boundary.py) & [`help_docs.py`](help_docs.py) — Error Handling & Built-in Manual
-* `cli_error_boundary(json_mode: bool = False, use_rich: bool = False, raw_errors: bool = False)`: Context manager catching `DriftError` subclasses, formatting structured error panels or JSON payloads, and raising `SystemExit(exc.exit_code)`.
+* `cli_error_boundary(json_mode: bool = False, use_rich: bool = False, raw_errors: bool = False)`: Context manager catching `DriftError` subclasses, formatting soft-wrapped error messages to `sys.stderr` (`Console(stderr=True, soft_wrap=True)` when Rich is enabled, plain fallback otherwise), and raising `SystemExit(exc.exit_code)`.
 * `format_help_topics_list() -> str`, `resolve_help_topic(topic: Optional[str]) -> str`, `get_help_page(topic: Optional[str]) -> str` & `print_help_document(topic: Optional[str] = None, raw: bool = False, list_topics: bool = False) -> None`: Loads markdown manuals from [`help_docs/`](help_docs/) (`overall.md`, `quickstart.md`, `package.md`, `src.md`, `render.md`, `env.md`, `hooks.md`, `install.md`, `deploy.md`, `fcd.md`, `ignore.md`, `drift_package_toml.md`, `drift_workspace_toml.md`, `workspace.md`, `health.md`, `rollback.md`, `clone.md`, `faq.md`), supports grouped topic listing (`-l/--list`), renders on interactive TTYs via `glow -p` $\rightarrow$ Rich `Markdown` + `Console.pager` $\rightarrow$ `pydoc.pager` fallback, and prints raw Markdown on non-TTY pipes or `--raw`.
 
 ### [`completion/`](completion/) — Shell Tab-Completion Generators & Installer (`drift complete`)
@@ -63,6 +65,7 @@
 * **Targeted Unit Tests**:
   ```bash
   PYTHONPATH=src python3 -m unittest tests/test_cli.py
+  PYTHONPATH=src python3 -m unittest tests/test_rich_logging.py
   PYTHONPATH=src python3 -m unittest tests/test_completion.py
   PYTHONPATH=src python3 -m unittest tests/test_help.py
   ```

@@ -6,6 +6,22 @@ from ..core.exceptions import DriftError
 from ..core.constants import ExitCode
 
 
+def _print_error_message(message: str, use_rich: bool) -> None:
+    """Prints a formatted CLI error message to stderr without Rich hard-wrapping."""
+    if use_rich:
+        try:
+            from rich.console import Console
+            from rich.markup import escape
+        except ImportError:
+            pass
+        else:
+            Console(stderr=True, soft_wrap=True).print(
+                f"[bold red]❌ [ERROR][/bold red] [red]{escape(message)}[/red]"
+            )
+            return
+    print(f"❌ [ERROR] {message}", file=sys.stderr)
+
+
 @contextmanager
 def cli_error_boundary(json_mode: bool = False, use_rich: bool = False, raw_errors: bool = False):
     """Intercepts exceptions, formats user-facing error messages, and terminates with standard exit codes.
@@ -28,24 +44,14 @@ def cli_error_boundary(json_mode: bool = False, use_rich: bool = False, raw_erro
         sys.exit(code)
     except DriftError as de:
         if not json_mode:
-            if use_rich:
-                from rich import print as rprint
-                from rich.markup import escape
-                rprint(f"[bold red]❌ [ERROR][/bold red] [red]{escape(str(de))}[/red]", file=sys.stderr)
-            else:
-                print(f"❌ [ERROR] {de}", file=sys.stderr)
+            _print_error_message(str(de), use_rich=use_rich)
         if use_rich:
             import typer
             raise typer.Exit(code=de.exit_code)
         sys.exit(de.exit_code)
     except Exception as e:
         if not json_mode:
-            if use_rich:
-                from rich import print as rprint
-                from rich.markup import escape
-                rprint(f"[bold red]❌ [ERROR][/bold red] [red]{escape(str(e))}[/red]", file=sys.stderr)
-            else:
-                print(f"❌ [ERROR] {e}", file=sys.stderr)
+            _print_error_message(str(e), use_rich=use_rich)
         if use_rich:
             import typer
             raise typer.Exit(code=ExitCode.GENERAL_ERROR)
