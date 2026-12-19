@@ -6,6 +6,8 @@ from .func_utils import (
     choose,
     when_not_none,
     when_none,
+    pluralize,
+    format_counted_items,
 )
 from .path_utils import (
     as_posix,
@@ -332,5 +334,7 @@ __all__ = [
     "init_system_facts",
     "get_cached_system_facts",
     "load_python_module",
+    "pluralize",
+    "format_counted_items",
     "execute_python_hook",
 ]

@@ -811,6 +811,79 @@ exit 0
         res_override_off = run_primitive_health_checks(ws_short, package_names=[pkg_inherit], timeout_override=-1)
         self.assertEqual(res_override_off.packages[0].status, PackageHealthStatus.HEALTHY)
 
+    def test_metadata_probes_in_health_hook_add_and_adopt_do_not_leak_phase1_info_logs(self):
+        """Verifies non-render commands (health --from source, hook --from source, add, adopt) load source config silently."""
+        import logging
+        from io import StringIO
+        from drift.core.constants import set_test_mode
+        from drift.hooks.trigger_hook import run_primitive_trigger_hook
+        from drift.primitives.add_resource import prepare_add_resources
+        from drift.adopt.adopt_plan import _resolve_package_source_context
+        from drift.render.render_package import render_package
+
+        pkg = "pkg_quiet_probe"
+        pkg_src = self.source_dir / pkg
+        hooks_dir = pkg_src / "drift_hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        probe_py = hooks_dir / "probe.py"
+        probe_py.write_text("import sys\nprint('OK')\nsys.exit(0)\n", encoding="utf-8")
+        target_dir = self.base_path / "quiet_probe_target"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        sample_host_file = target_dir / "new_file.txt"
+        sample_host_file.write_text("hello\n", encoding="utf-8")
+
+        (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg}"\ntarget_directory = "{target_dir.as_posix()}"\n'
+            f'[hooks]\nhealth = "drift_hooks/probe.py"\n'
+            f'[hooks.custom]\nping = "drift_hooks/probe.py"\n',
+            encoding="utf-8",
+        )
+        # Pre-render once so subsequent source config compilations hit SKIP_IDENTICAL
+        render_package(self.workspace_config, pkg_src)
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                # 1. health --from source
+                with self.assertLogs("drift", level="DEBUG") as cm_health:
+                    res_h = run_one_package_health_probe(self.workspace_config, pkg, from_tier=PackageTier.SOURCE)
+                self.assertEqual(res_h.status, PackageHealthStatus.HEALTHY)
+                health_info = [r.getMessage() for r in cm_health.records if r.levelno >= logging.INFO]
+                self.assertFalse(any("SKIP_IDENTICAL" in m for m in health_info))
+
+                # 2. hook --from source
+                with self.assertLogs("drift", level="DEBUG") as cm_hook:
+                    res_hook = run_primitive_trigger_hook(
+                        self.workspace_config,
+                        pkg,
+                        "ping",
+                        from_tier=PackageTier.SOURCE,
+                        flags=HookExecFlags(streaming=False),
+                    )
+                self.assertEqual(res_hook.status, "SUCCESS")
+                hook_info = [r.getMessage() for r in cm_hook.records if r.levelno >= logging.INFO]
+                self.assertFalse(any("SKIP_IDENTICAL" in m for m in hook_info))
+
+                # 3. add_resource planning
+                with self.assertLogs("drift", level="DEBUG") as cm_add:
+                    add_plan = prepare_add_resources(
+                        self.workspace_config,
+                        pkg,
+                        [sample_host_file],
+                        dry_run=True,
+                    )
+                self.assertEqual(len(add_plan.actions), 1)
+                add_info = [r.getMessage() for r in cm_add.records if r.levelno >= logging.INFO]
+                self.assertFalse(any("SKIP_IDENTICAL" in m for m in add_info))
+
+                # 4. adopt source-context resolution (even with dry_run=False)
+                with self.assertLogs("drift", level="DEBUG") as cm_adopt:
+                    _resolve_package_source_context(self.workspace_config, pkg, dry_run=False)
+                adopt_info = [r.getMessage() for r in cm_adopt.records if r.levelno >= logging.INFO]
+                self.assertFalse(any("SKIP_IDENTICAL" in m for m in adopt_info))
+        finally:
+            set_test_mode(True, enable_logging=False)
+
 
 if __name__ == "__main__":
     unittest.main()

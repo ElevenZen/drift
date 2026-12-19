@@ -166,7 +166,7 @@ def _resolve_package_source_context(
             src_pkg_dir,
             workspace_config,
             dry_run=dry_run,
-            silent=dry_run,
+            silent=True,
         )
         return (
             pkg_config.get_source_directory_to_render(),

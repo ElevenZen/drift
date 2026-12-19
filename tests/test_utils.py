@@ -82,6 +82,20 @@ class TestTestUtils(TestCaseUtilityMixin, unittest.TestCase):
         self.assertEqual(add_envst("drift_package.toml"), "drift_package.envst.toml")
         self.assertEqual(add_envst(Path("config.bash")), "config.envst.bash")
 
+    def test_pluralize_and_format_counted_items(self) -> None:
+        from drift.utils.func_utils import format_counted_items, pluralize
+
+        self.assertEqual(pluralize(0, "package"), "packages")
+        self.assertEqual(pluralize(1, "package"), "package")
+        self.assertEqual(pluralize(2, "package"), "packages")
+        self.assertEqual(pluralize(1, "entry", "entries"), "entry")
+        self.assertEqual(pluralize(3, "entry", "entries"), "entries")
+
+        self.assertEqual(format_counted_items([], "package"), "0 packages")
+        self.assertEqual(format_counted_items(["mise"], "package"), "1 package: mise")
+        self.assertEqual(format_counted_items(["mise", "git"], "package"), "2 packages: mise, git")
+        self.assertEqual(format_counted_items(["a", "b"], "entry", "entries"), "2 entries: a, b")
+
 
 if __name__ == "__main__":
     unittest.main()

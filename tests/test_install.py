@@ -3301,7 +3301,7 @@ class TestInstallRepo(unittest.TestCase):
         self.assertIn("[UPDATE_PERMISSION]", formatted_line)
 
         summary = format_action_summary(plan.actions)
-        self.assertIn("1 permissions to update", summary)
+        self.assertIn("1 permission to update", summary)
 
         # Execute actions
         execute_package_actions(context, plan)
@@ -4068,6 +4068,51 @@ class TestInstallRepo(unittest.TestCase):
         )
         self.assertTrue(ctx_reinstall.reinstall)
         self.assertTrue(ctx_reinstall.delivery_context.reinstall)
+
+    def test_install_batch_and_per_package_headers(self) -> None:
+        """Verifies execute_install logs properly pluralized batch headers and per-package Installing/Updating headers."""
+        from io import StringIO
+        from drift.core.constants import set_test_mode
+
+        for pkg in ("pkg_log_a", "pkg_log_b"):
+            pkg_dir = self.install_dir / pkg
+            (pkg_dir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+            (pkg_dir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+                f'[package]\nname = "{pkg}"\ninstall_method = "copy"\n'
+                f'target_directory = "{self.system_target_dir.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            (pkg_dir / f"{pkg}.txt").write_text("v1\n", encoding="utf-8")
+            self.workspace_config.packages_enable[pkg] = True
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                # 1. Dry-run single package
+                with self.assertLogs("drift", level="INFO") as cm_dry:
+                    run_primitive_5_install(self.workspace_config, ["pkg_log_a"], options=InstallOptions(dry_run=True))
+                self.assertTrue(
+                    any("🔍 [DRY-RUN] Simulating installation for 1 package: pkg_log_a" in m for m in cm_dry.output)
+                )
+
+                # 2. First-time live install of 1 package -> singular batch header + "Installing package"
+                with self.assertLogs("drift", level="INFO") as cm_first:
+                    run_primitive_5_install(self.workspace_config, ["pkg_log_a"])
+                self.assertTrue(any("🚀 Installing 1 package: pkg_log_a" in m for m in cm_first.output))
+                self.assertTrue(any("🚀 Installing package 'pkg_log_a'..." in m for m in cm_first.output))
+
+                # 3. Update of pkg_log_a + first install of pkg_log_b -> plural batch header + Updating/Installing
+                (self.install_dir / "pkg_log_a" / "pkg_log_a.txt").write_text("v2\n", encoding="utf-8")
+                with self.assertLogs("drift", level="INFO") as cm_two:
+                    run_primitive_5_install(self.workspace_config, ["pkg_log_a", "pkg_log_b"])
+                batch_lines = [m for m in cm_two.output if "🚀 Installing 2 packages:" in m]
+                self.assertEqual(len(batch_lines), 1)
+                self.assertIn("pkg_log_a", batch_lines[0])
+                self.assertIn("pkg_log_b", batch_lines[0])
+                self.assertTrue(any("🚀 Updating package 'pkg_log_a'..." in m for m in cm_two.output))
+                self.assertTrue(any("🚀 Installing package 'pkg_log_b'..." in m for m in cm_two.output))
+        finally:
+            set_test_mode(True, enable_logging=False)
 
 
 class TestInstallDependencies(unittest.TestCase):

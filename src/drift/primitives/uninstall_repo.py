@@ -101,7 +101,7 @@ from ..models import (
 )
 from ..core.state_registry import PackageState, StateRegistry, load_state_registry
 from ..hooks.lifecycle_hooks import HookExecFlags
-from ..utils.func_utils import partition, star_filter
+from ..utils.func_utils import choose, format_counted_items, partition, pluralize, star_filter
 from ..utils.file_ops import prune_empty_parents, remove_tree
 from ..utils.path_utils import decode_dot_prefix, encode_dot_prefix, is_relative_to
 from ..utils.process_utils import assert_can_escalate
@@ -580,8 +580,21 @@ def execute_uninstall_packages(
     package_results: List[PackageUninstallResult] = []
     successfully_uninstalled: List[str] = []
 
-    if opts.dry_run:
-        logger.info(f"🔍 [DRY-RUN] Simulating uninstallation for {len(plan.ordered_packages)} package(s).")
+    if plan.ordered_packages:
+        batch_summary = format_counted_items(plan.ordered_packages, "package")
+        if opts.dry_run:
+            mode_noun = choose(opts.detach, "detachment", "uninstallation")
+            logger.info(f"🔍 [DRY-RUN] Simulating {mode_noun} for {batch_summary}")
+        else:
+            batch_header = choose(
+                opts.detach,
+                f"🔌 Detaching {batch_summary}",
+                f"🗑️  Uninstalling {batch_summary}",
+            )
+            logger.info(batch_header)
+    elif opts.dry_run:
+        mode_noun = choose(opts.detach, "detachment", "uninstallation")
+        logger.info(f"🔍 [DRY-RUN] Simulating {mode_noun} for 0 packages")
 
     hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
 
@@ -613,8 +626,8 @@ def execute_uninstall_packages(
     if successfully_uninstalled:
         plan.state_registry.save()
         from .install_repo import run_primitive_6_commit_install_repo
-        action_name = "Detach" if opts.detach else "Uninstall"
-        pkg_word = "package" if len(successfully_uninstalled) == 1 else "packages"
+        action_name = choose(opts.detach, "Detach", "Uninstall")
+        pkg_word = pluralize(len(successfully_uninstalled), "package")
         commit_msg = f"{action_name}: Removed {pkg_word} {', '.join(successfully_uninstalled)}"
         run_primitive_6_commit_install_repo(workspace_config, commit_msg, successfully_uninstalled)
         logger.info(f"✨ Successfully {action_name.lower()}ed {len(successfully_uninstalled)} {pkg_word}!")

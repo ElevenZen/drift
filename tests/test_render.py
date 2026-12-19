@@ -2129,6 +2129,99 @@ echo "CREATED_BY_${drift_package_name}" > generated_file.txt
         )
         self.assertTrue(all(a.action_type == FileActionType.SKIP_IDENTICAL for a in res_warm.actions))
 
+    def test_render_batch_and_package_headers_precede_phase1_logs(self) -> None:
+        """Verifies render_repo batch header and render_package per-package header log BEFORE Phase 1 actions across cold/warm/dry-run/silent/skipped modes."""
+        import logging
+        from drift.primitives.render_repo import run_primitive_2_render_packages
+        from drift.render.render_package import RenderOptions
+        from drift.core.constants import set_test_mode
+
+        for pkg in ("alpha", "beta"):
+            pkg_src = self.drift_root / "src" / pkg
+            pkg_src.mkdir(parents=True, exist_ok=True)
+            (pkg_src / PACKAGE_CONFIG_FILE_NAME).write_text(f'[package]\nname = "{pkg}"\n', encoding="utf-8")
+            (pkg_src / "file.txt").write_text(f"content-{pkg}\n", encoding="utf-8")
+
+        pkg_skip = self.drift_root / "src" / "gamma_skip"
+        pkg_skip.mkdir(parents=True, exist_ok=True)
+        (pkg_skip / PACKAGE_CONFIG_FILE_NAME).write_text(
+            '[package]\nname = "gamma_skip"\n[package.requirements]\nbinary = "definitely_missing_bin_xyz_999"\n',
+            encoding="utf-8",
+        )
+
+        workspace_config = WorkspaceConfig(
+            drift_root=self.drift_root,
+            packages_enable={"alpha": True, "beta": True, "gamma_skip": True},
+            packages_enable_default=False,
+        )
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                # 1. Cold single-package render: batch header (singular) -> per-package header -> Phase 1 WRITE_CONFIG
+                with self.assertLogs("drift", level="INFO") as cm_cold:
+                    res_cold = run_primitive_2_render_packages(workspace_config, target_pkgs=["alpha"])
+                self.assertEqual(res_cold.status, "SUCCESS")
+                batch_idx = next(i for i, m in enumerate(cm_cold.output) if "📦 Rendering 1 package: alpha" in m)
+                pkg_idx = next(i for i, m in enumerate(cm_cold.output) if "📦 Rendering package 'alpha'..." in m)
+                phase1_idx = next(i for i, m in enumerate(cm_cold.output) if "drift_package.toml" in m)
+                self.assertLess(batch_idx, pkg_idx)
+                self.assertLess(pkg_idx, phase1_idx)
+
+                # 2. Warm single-package render: batch header -> per-package header -> Phase 1 SKIP_IDENTICAL
+                with self.assertLogs("drift", level="INFO") as cm_warm:
+                    res_warm = run_primitive_2_render_packages(workspace_config, target_pkgs=["alpha"])
+                self.assertEqual(res_warm.status, "SUCCESS")
+                w_batch_idx = next(i for i, m in enumerate(cm_warm.output) if "📦 Rendering 1 package: alpha" in m)
+                w_pkg_idx = next(i for i, m in enumerate(cm_warm.output) if "📦 Rendering package 'alpha'..." in m)
+                w_skip_idx = next(i for i, m in enumerate(cm_warm.output) if "SKIP_IDENTICAL" in m)
+                self.assertLess(w_batch_idx, w_pkg_idx)
+                self.assertLess(w_pkg_idx, w_skip_idx)
+
+                # 3. Multi-package dry-run: plural batch header + [DRY-RUN] per-package headers
+                with self.assertLogs("drift", level="INFO") as cm_dry:
+                    res_dry = run_primitive_2_render_packages(
+                        workspace_config,
+                        target_pkgs=["alpha", "beta"],
+                        options=RenderOptions(dry_run=True),
+                    )
+                self.assertEqual(res_dry.status, "SUCCESS")
+                self.assertTrue(any("🔍 [DRY-RUN] Simulating render for 2 packages: alpha, beta" in m for m in cm_dry.output))
+                self.assertTrue(any("📦 [DRY-RUN] Rendering package 'alpha'..." in m for m in cm_dry.output))
+                self.assertTrue(any("📦 [DRY-RUN] Rendering package 'beta'..." in m for m in cm_dry.output))
+
+                # 4. Skipped-by-requirements package still shows its header BEFORE [SKIP]
+                with self.assertLogs("drift", level="INFO") as cm_req:
+                    res_req = run_primitive_2_render_packages(workspace_config, target_pkgs=["gamma_skip"])
+                self.assertEqual(res_req.packages[0].status, "SKIPPED")
+                r_pkg_idx = next(i for i, m in enumerate(cm_req.output) if "📦 Rendering package 'gamma_skip'..." in m)
+                r_skip_idx = next(i for i, m in enumerate(cm_req.output) if "[SKIP] Skipping package 'gamma_skip'" in m)
+                self.assertLess(r_pkg_idx, r_skip_idx)
+
+                # 5. silent=True suppresses INFO headers (demoted to DEBUG)
+                with self.assertLogs("drift", level="DEBUG") as cm_silent:
+                    run_primitive_2_render_packages(
+                        workspace_config,
+                        target_pkgs=["alpha"],
+                        options=RenderOptions(silent=True),
+                    )
+                info_or_higher = [rec for rec in cm_silent.records if rec.levelno >= logging.INFO]
+                self.assertFalse(any("Rendering 1 package" in r.getMessage() for r in info_or_higher))
+                self.assertFalse(any("Rendering package 'alpha'" in r.getMessage() for r in info_or_higher))
+
+                # 6. Empty active package list logs clear skip notice
+                ws_empty = WorkspaceConfig(
+                    drift_root=self.drift_root,
+                    packages_enable={},
+                    packages_enable_default=False,
+                )
+                with self.assertLogs("drift", level="INFO") as cm_empty:
+                    res_empty = run_primitive_2_render_packages(ws_empty)
+                self.assertEqual(res_empty.packages, [])
+                self.assertTrue(any("No active packages selected for rendering. Skipping." in m for m in cm_empty.output))
+        finally:
+            set_test_mode(True, enable_logging=False)
+
 
 if __name__ == "__main__":
     unittest.main()

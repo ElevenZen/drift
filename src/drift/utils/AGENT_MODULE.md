@@ -26,6 +26,7 @@
 * `choose(pred1, val1, ..., default_val) -> T`: Eager counterpart of `branch()`; returns the first matching `val_k` or `default_val` verbatim (callable values are never invoked). Use `branch()` when any candidate is expensive, side-effecting, or only valid under its condition.
 * `when_not_none(a: Optional[S], b: Union[Callable[[S], Optional[T]], Callable[[], Optional[T]], Optional[T]]) -> Optional[T]`: Chooses/invokes `b` when `a is not None`, otherwise returns `None`.
 * `when_none(a: Optional[S], b: Union[Callable[[], T], T]) -> Union[S, T]`: Chooses/invokes fallback `b` when `a is None`, otherwise returns `a`.
+* `pluralize(count: int, singular: str, plural: Optional[str] = None) -> str` & `format_counted_items(items: Sequence[str], singular: str, plural: Optional[str] = None) -> str`: Singular/plural noun selection and counted comma-separated list formatting (e.g. `'1 package: mise'`, `'2 packages: a, b'`, `'0 packages'`).
 
 ### [`path_utils.py`](path_utils.py) — 3-State Path Taxonomy, String Formatting & Dot-Prefix Translation
 * `as_posix(path: Union[str, PurePath]) -> str`: Converts a `Path`, `PurePath`, or string into a POSIX path string.

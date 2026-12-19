@@ -183,7 +183,7 @@ def execute_package_adopt(
         if not plan.prepare_source_already_triggered:
             pkg_config = branch(
                 check_has_source_package_config(workspace_config, src_pkg_dir),
-                lambda: PackageConfig.from_source_dir(src_pkg_dir, workspace_config),
+                lambda: PackageConfig.from_source_dir(src_pkg_dir, workspace_config, silent=True),
                 lambda: None,
             )
             if pkg_config is not None:

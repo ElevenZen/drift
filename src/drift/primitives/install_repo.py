@@ -127,7 +127,7 @@ from .package_assertions import (
     resolve_target_package_order,
 )
 from ..utils.process_utils import assert_can_escalate
-from ..utils.func_utils import choose, partition
+from ..utils.func_utils import choose, format_counted_items, partition, pluralize
 from ..core.file_action import (
     FileActionType,
     FileAction,
@@ -195,15 +195,7 @@ def plan_package_install(
     else:
         active_deployed_files = deployed_files
 
-    # 2. Informational banner indicating package install begins
-    actions.append(
-        NormalFileAction(
-            action_type=FileActionType.INFO_MESSAGE,
-            reason=f"🚀 Installing package: {context.pkg_name}",
-        )
-    )
-
-    # 3. Plan folder delivery actions to current target directory
+    # 2. Plan folder delivery actions to current target directory
     folder_actions = plan_folder_delivery(
         context=context.delivery_context,
         deployable_files=deployable_files,
@@ -286,6 +278,8 @@ def execute_package_install_impl(
     options: InstallOptions,
 ) -> PackageInstallResult:
     """Performs state transition, hooks, physical file actions, and registry updates under active package envs."""
+    action_verb = choose(context.is_first_time, "Installing", "Updating")
+    logger.info(f"🚀 {action_verb} package '{context.pkg_name}'...")
     clear_package_wal(context.backup_pkg_dir, sudo=context.sudo)
     state_registry.set_package_state(context.pkg_name, "installing")
     state_registry.save()
@@ -430,7 +424,8 @@ def install_one_package(
     )
 
     if opts.dry_run:
-        logger.info(f"🔍 [DRY-RUN] Planned {len(plan.actions)} actions for package '{context.pkg_name}'.")
+        action_word = pluralize(len(plan.actions), "action")
+        logger.info(f"🔍 [DRY-RUN] Planned {len(plan.actions)} {action_word} for package '{context.pkg_name}'.")
         return PackageInstallResult(
             plan=plan,
             is_first_time=context.is_first_time,
@@ -709,9 +704,10 @@ def execute_install(
         InstallResult with detailed per-package install results.
     """
     opts = plan.options
+    batch_candidates = [*plan.packages_install_order, *plan.skipped_packages]
 
     if opts.dry_run:
-        logger.info(f"🔍 [DRY-RUN] Simulating installation for {len(plan.packages_install_order)} package(s).")
+        logger.info(f"🔍 [DRY-RUN] Simulating installation for {format_counted_items(batch_candidates, 'package')}")
         package_results = [
             PackageInstallResult(
                 plan=plan.package_plans[pkg],
@@ -734,6 +730,9 @@ def execute_install(
             dry_run=True,
         )
 
+    if batch_candidates:
+        logger.info(f"🚀 Installing {format_counted_items(batch_candidates, 'package')}")
+
     # Check privilege escalation upfront ONLY if any non-skipped package requires sudo
     sudo_pkgs: Tuple[str, ...] = tuple(filter(lambda pkg: plan.contexts[pkg].sudo, plan.packages_install_order))
     if sudo_pkgs:
@@ -743,7 +742,6 @@ def execute_install(
     rollback_policy = opts.resolve_rollback_policy(settings=workspace_config.settings)
     results: List[PackageInstallResult] = []
     attempted_pkgs: List[str] = []
-    batch_candidates = [*plan.packages_install_order, *plan.skipped_packages]
 
     # 1. Execute physical installation strictly in topological packages_install_order
     for pkg in plan.packages_install_order:

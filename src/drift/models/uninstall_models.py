@@ -19,6 +19,7 @@ from ..core.file_action import (
 )
 from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
+from ..utils.func_utils import pluralize
 
 if TYPE_CHECKING:
     from ..config.package_config import PackageConfig
@@ -204,7 +205,7 @@ class PackageUninstallPlan(SerializableModel):
 
         summary_parts = []
         if self.ensured_dirs:
-            summary_parts.append(f"{len(self.ensured_dirs)} directories")
+            summary_parts.append(f"{len(self.ensured_dirs)} {pluralize(len(self.ensured_dirs), 'directory', 'directories')}")
         if self.removed:
             summary_parts.append(f"{len(self.removed)} to remove")
         if self.restored:

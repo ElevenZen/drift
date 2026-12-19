@@ -468,7 +468,6 @@ def _evaluate_requirements_and_prepare_source(
             False,
         )
 
-    logger.info(f"📦 Rendering package '{package_name}'...")
     prep_res = _trigger_prepare_source_with_notice(
         pkg_config=pkg_config,
         render_cache=workspace_config.render_cache,
@@ -486,6 +485,16 @@ def render_package(
     package_name = package_dir.name
     opts = RenderOptions.resolve(options)
     hook_flags = opts.get_hook_flags(settings=workspace_config.settings)
+
+    render_header = choose(
+        opts.dry_run,
+        f"📦 [DRY-RUN] Rendering package '{package_name}'...",
+        f"📦 Rendering package '{package_name}'...",
+    )
+    if opts.silent:
+        logger.debug(render_header)
+    else:
+        logger.info(render_header)
 
     real_render_pkg_dir = workspace_config.render_path / package_name
     had_render_dir = real_render_pkg_dir.exists()

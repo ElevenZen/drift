@@ -1529,6 +1529,26 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
         self.assertEqual(prev.status, "SUCCESS")
         self.assertTrue(marker.is_file())
 
+    def test_preview_deploy_logs_batch_header_without_phase1_info_noise(self) -> None:
+        """Verifies plan_repo logs a counted task header and does not leak Phase 1 SKIP_IDENTICAL/Rendering INFO noise."""
+        from drift.core.constants import set_test_mode
+
+        pkg_name = "pkg_plan_log"
+        self._setup_package(pkg_name, {"app.conf": "v=1\n"}, install_method="copy")
+        ws = load_workspace_config(self.drift_root)
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                with self.assertLogs("drift", level="INFO") as cm:
+                    prev = preview_deploy(ws, [pkg_name])
+                self.assertEqual(prev.status, "SUCCESS")
+                self.assertTrue(any("📋 Planning deployment for 1 package: pkg_plan_log" in m for m in cm.output))
+                self.assertFalse(any("SKIP_IDENTICAL" in m for m in cm.output))
+                self.assertFalse(any("📦 Rendering package" in m for m in cm.output))
+        finally:
+            set_test_mode(True, enable_logging=False)
+
 
 if __name__ == "__main__":
     unittest.main()

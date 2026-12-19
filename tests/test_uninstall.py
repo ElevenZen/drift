@@ -1353,6 +1353,63 @@ fi
             )
         self.assertEqual(ctx_recorded.install_method, InstallMethod.SYMLINK)
 
+    def test_uninstall_and_detach_batch_headers_singular_and_plural(self) -> None:
+        """Verifies uninstall_repo logs counted batch headers with proper singular/plural for uninstall and detach (dry-run & live)."""
+        from io import StringIO
+        from unittest.mock import patch
+        from drift.core.constants import set_test_mode
+
+        state_file = self.install_dir / "state.toml"
+        reg = load_state_registry(state_file)
+        for pkg in ("u_pkg_a", "u_pkg_b"):
+            self.workspace_config.packages_enable[pkg] = False
+            pdir = self.install_dir / pkg
+            (pdir / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+            (pdir / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(
+                f'[package]\nname = "{pkg}"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            (self.system_target_dir / f"{pkg}.txt").write_text("x", encoding="utf-8")
+            reg.packages[pkg] = PackageState(
+                state="installed",
+                target_directory=self.system_target_dir,
+                install_method=InstallMethod.COPY,
+                deployed_files=[Path(f"{pkg}.txt")],
+            )
+        save_state_registry(reg)
+        subprocess.run(["git", "add", "."], cwd=self.install_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Add u_pkg_a and u_pkg_b"], cwd=self.install_dir, check=True, capture_output=True)
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                # 1. Dry-run uninstall (1 package) & dry-run detach (2 packages)
+                with self.assertLogs("drift", level="INFO") as cm_dry_u:
+                    run_primitive_7_uninstall_packages(
+                        self.workspace_config, ["u_pkg_a"], options=UninstallOptions(dry_run=True)
+                    )
+                self.assertTrue(
+                    any("🔍 [DRY-RUN] Simulating uninstallation for 1 package: u_pkg_a" in m for m in cm_dry_u.output)
+                )
+
+                with self.assertLogs("drift", level="INFO") as cm_dry_d:
+                    run_primitive_7_uninstall_packages(
+                        self.workspace_config,
+                        ["u_pkg_a", "u_pkg_b"],
+                        options=UninstallOptions(dry_run=True, detach=True),
+                    )
+                detach_lines = [m for m in cm_dry_d.output if "🔍 [DRY-RUN] Simulating detachment for 2 packages:" in m]
+                self.assertEqual(len(detach_lines), 1)
+                self.assertIn("u_pkg_a", detach_lines[0])
+                self.assertIn("u_pkg_b", detach_lines[0])
+
+                # 2. Live uninstall of 1 package
+                with self.assertLogs("drift", level="INFO") as cm_live:
+                    run_primitive_7_uninstall_packages(self.workspace_config, ["u_pkg_a"])
+                self.assertTrue(any("🗑️  Uninstalling 1 package: u_pkg_a" in m for m in cm_live.output))
+        finally:
+            set_test_mode(True, enable_logging=False)
+
 
 if __name__ == "__main__":
     unittest.main()

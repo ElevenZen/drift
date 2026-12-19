@@ -68,7 +68,7 @@ from ..core.state_registry import (
 )
 from ..hooks.lifecycle_hooks import HookExecFlags
 from ..models import RollbackResult
-from ..utils.func_utils import partition
+from ..utils.func_utils import format_counted_items, partition, pluralize
 from ..utils.file_ops import remove_tree
 from .install_repo import InstallOptions, run_primitive_5_install, run_primitive_6_commit_install_repo
 from .package_assertions import resolve_package_uninstall_order
@@ -344,7 +344,7 @@ def run_primitive_8_rollback_recovery(
         install_base=install_base,
     )
 
-    logger.info(f"Reverting local state database for packages: {packages_to_rollback}")
+    logger.info(f"Reverting local state database for {format_counted_items(packages_to_rollback, 'package')}")
     # 3. Classify packages into previously committed (reinstallable) vs first-time (uninstallable)
     packages_to_reinstall, packages_to_uninstall = partition(
         lambda pkg: is_package_committed_in_install_head(install_base, pkg),
@@ -368,14 +368,14 @@ def run_primitive_8_rollback_recovery(
 
     # 6. Commit state database and file restorations in install repo
     if packages_to_rollback:
-        pkg_word = "packages" if len(packages_to_rollback) > 1 else "package"
+        pkg_word = pluralize(len(packages_to_rollback), "package")
         commit_msg = f"Rollback: Restored clean state for {pkg_word} {', '.join(packages_to_rollback)}"
         run_primitive_6_commit_install_repo(workspace_config, commit_msg, packages_to_rollback)
 
     if packages_to_uninstall:
-        logger.info(f"🗑️ Cleanly uninstalled failed first-time package(s): {packages_to_uninstall}")
+        logger.info(f"🗑️ Cleanly uninstalled failed first-time {format_counted_items(packages_to_uninstall, 'package')}")
     if packages_to_reinstall:
-        logger.info(f"✨ Restored previously committed clean state for: {packages_to_reinstall}")
+        logger.info(f"✨ Restored previously committed clean state for {format_counted_items(packages_to_reinstall, 'package')}")
 
     logger.info("✨ Rollback recovery complete.")
     return RollbackResult(

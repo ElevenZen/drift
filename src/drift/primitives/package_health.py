@@ -220,6 +220,7 @@ def run_one_package_health_probe(
             pkg,
             tier,
             dry_run=hook_flags.dry_run,
+            silent=True,
         )
     except Exception as e:
         logger.warning(f"Failed to load package config for '{pkg}': {e}")

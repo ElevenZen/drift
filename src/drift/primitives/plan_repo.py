@@ -87,7 +87,7 @@ from ..core.constants import (
 )
 from ..core.file_action import filter_display_actions
 from ..core.state_registry import load_state_registry, StateRegistry
-from ..utils.func_utils import branch, star_filter
+from ..utils.func_utils import branch, format_counted_items, pluralize, star_filter
 from ..models import (
     PackageDeployPreview,
     WorkspaceDeployPreview,
@@ -492,8 +492,9 @@ def assemble_package_deploy_preview(
     if reverse_sync_plan is not None and reverse_sync_plan.has_changes:
         mutating_actions = filter_display_actions(reverse_sync_plan.actions, verbose=False)
         mutations_count = len(mutating_actions)
+        file_word = pluralize(mutations_count, "file")
         drift_warning = (
-            f"Host drift detected in '{pkg}' ({mutations_count} files modified on host). "
+            f"Host drift detected in '{pkg}' ({mutations_count} {file_word} modified on host). "
             "Live 'drift deploy' will halt unless '--force' or 'drift adopt' is used."
         )
 
@@ -597,6 +598,7 @@ def preview_deploy(
         )
 
     # 5. Phase 0 Audit: Non-destructive host drift inspection (pure read-only)
+    logger.info(f"📋 Planning deployment for {format_counted_items(packages_install_order, 'package')}")
     rev_sync_map = audit_host_drift(workspace_config, discovered_pkgs)
 
     # 6. Multi-Phase Planning (Phase 1 Render -> Phase 2 Stage -> Phase 3 Install)

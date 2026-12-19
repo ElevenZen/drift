@@ -45,6 +45,7 @@ from ..core.exceptions import (
 from ..models import PackageRenderResult, RenderOptions, RenderResult
 from ..render.render_core import RenderError
 from ..render.render_package import render_package
+from ..utils.func_utils import branch, format_counted_items
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,26 @@ def run_primitive_2_render_packages(
 
     # 1. Identify and render packages
     active_packages = workspace_config.filter_source_packages_by_target(target_packages=target_pkgs or None)
+    if not active_packages:
+        if not opts.silent:
+            logger.info("No active packages selected for rendering. Skipping.")
+        return RenderResult(
+            status="SUCCESS",
+            packages=[],
+            dry_run=opts.dry_run,
+        )
+
+    batch_summary = format_counted_items(active_packages, "package")
+    batch_header = branch(
+        opts.dry_run,
+        lambda: f"🔍 [DRY-RUN] Simulating render for {batch_summary}",
+        lambda: f"📦 Rendering {batch_summary}",
+    )
+    if opts.silent:
+        logger.debug(batch_header)
+    else:
+        logger.info(batch_header)
+
     for package_name in active_packages:
         package_dir = workspace_config.source_path / package_name
         try:

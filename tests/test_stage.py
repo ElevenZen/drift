@@ -1999,6 +1999,61 @@ pre_install = "{ext_hook_on_host.as_posix()}"
         with self.assertRaises(DriftDetectedError):
             prepare_stage_packages(self.workspace_config, target_pkgs=[pkg_name])
 
+    def test_stage_batch_header_lists_target_packages_with_proper_pluralization(self) -> None:
+        """Verifies stage_repo logs accurate package count, singular/plural noun, and target package names even when unchanged."""
+        from io import StringIO
+        from drift.core.constants import set_test_mode
+
+        self._create_render_package("mise")
+        (self.render_dir / "mise" / "config.toml").write_text("k=1\n", encoding="utf-8")
+        self._create_render_package("git")
+        (self.render_dir / "git" / "gitconfig").write_text("[user]\n", encoding="utf-8")
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                # 1. Cold stage of 1 package -> singular "1 package: mise"
+                with self.assertLogs("drift", level="INFO") as cm_cold:
+                    res_cold = run_primitive_4_stage_render_to_install(self.workspace_config, ["mise"])
+                self.assertEqual(res_cold.packages_changed, ["mise"])
+                self.assertTrue(any("🔍 Staging 1 package: mise" in m for m in cm_cold.output))
+                self.assertFalse(any("1 packages" in m for m in cm_cold.output))
+
+                # 2. Warm re-stage of 1 UNCHANGED package -> still prints "1 package: mise" (NOT empty trailing colon!)
+                with self.assertLogs("drift", level="INFO") as cm_warm:
+                    res_warm = run_primitive_4_stage_render_to_install(self.workspace_config, ["mise"])
+                self.assertEqual(res_warm.packages_changed, [])
+                self.assertTrue(any("🔍 Staging 1 package: mise" in m for m in cm_warm.output))
+                self.assertTrue(any("No changes detected." in m for m in cm_warm.output))
+                self.assertFalse(any("1 packages" in m for m in cm_warm.output))
+
+                # 3. Multi-package stage where only 1 of 2 changed -> count matches printed list ("2 packages: git, mise" or "mise, git")
+                with self.assertLogs("drift", level="INFO") as cm_multi:
+                    res_multi = run_primitive_4_stage_render_to_install(self.workspace_config, ["mise", "git"])
+                self.assertEqual(res_multi.packages_changed, ["git"])
+                stage_headers = [m for m in cm_multi.output if "🔍 Staging 2 packages:" in m]
+                self.assertEqual(len(stage_headers), 1)
+                self.assertIn("mise", stage_headers[0])
+                self.assertIn("git", stage_headers[0])
+
+                # 4. Dry-run singular & plural
+                with self.assertLogs("drift", level="INFO") as cm_dry_one:
+                    run_primitive_4_stage_render_to_install(
+                        self.workspace_config, ["mise"], options=StageOptions(dry_run=True)
+                    )
+                self.assertTrue(any("🔍 [DRY-RUN] Simulating staging for 1 package: mise" in m for m in cm_dry_one.output))
+
+                with self.assertLogs("drift", level="INFO") as cm_dry_two:
+                    run_primitive_4_stage_render_to_install(
+                        self.workspace_config, ["mise", "git"], options=StageOptions(dry_run=True)
+                    )
+                dry_two_headers = [m for m in cm_dry_two.output if "🔍 [DRY-RUN] Simulating staging for 2 packages:" in m]
+                self.assertEqual(len(dry_two_headers), 1)
+                self.assertIn("mise", dry_two_headers[0])
+                self.assertIn("git", dry_two_headers[0])
+        finally:
+            set_test_mode(True, enable_logging=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,8 @@ Zero-dependency functional primitives used across all layers of Drift:
     choose(pred1, val1, ..., default_val) — Eager odd-arity when-then-else conditional selection.
     when_not_none(a, b) — Evaluates/returns b when a is not None, otherwise None.
     when_none(a, b) — Returns a when a is not None, otherwise evaluates/returns fallback b.
+    pluralize(count, singular, plural=None) — Singular/plural noun selection.
+    format_counted_items(items, singular, plural=None) — Counted comma-separated item label.
 
 ===============================================================================
 """
@@ -380,3 +382,27 @@ def splice_spans(
         starmap(lambda gap, span: (*gap, *span.replacement), zip(gaps[:-1], spans))
     )
     return (*interleaved, *gaps[-1])
+
+
+def pluralize(count: int, singular: str, plural: Optional[str] = None) -> str:
+    """Returns `singular` when `count == 1`, otherwise `plural` (defaulting to `f'{singular}s'`)."""
+    return branch(
+        count == 1,
+        lambda: singular,
+        lambda: when_none(plural, lambda: f"{singular}s"),
+    )
+
+
+def format_counted_items(
+    items: Sequence[str],
+    singular: str,
+    plural: Optional[str] = None,
+) -> str:
+    """Formats a count, pluralized noun, and comma-separated item list (e.g. `'1 package: mise'`)."""
+    count = len(items)
+    noun = pluralize(count, singular, plural)
+    return branch(
+        count > 0,
+        lambda: f"{count} {noun}: {', '.join(items)}",
+        lambda: f"0 {noun}",
+    )

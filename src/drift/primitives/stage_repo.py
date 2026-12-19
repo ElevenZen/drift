@@ -82,7 +82,7 @@ from ..core.folder_delivery import (
 )
 from ..models import PackageStagePlan, StageOptions, StagePlan, StageResult
 from ..utils.file_inspect import is_render_only_control_path
-from ..utils.func_utils import partition, star_filter
+from ..utils.func_utils import format_counted_items, partition, star_filter
 from ..utils.process_utils import assert_can_escalate
 from ..core.folder_diff import compare_folders
 from ..core.ignore import IgnoreHandler
@@ -365,11 +365,13 @@ def execute_stage_packages(
         return StageResult(command="stage", status="SUCCESS", packages_changed=[], packages=[], dry_run=dry_run)
 
     package_order = plan.packages_stage_order
+    target_packages: List[str] = list(plan.package_plans.keys()) or list(plan.pkg_metadata.keys())
+    batch_summary = format_counted_items(target_packages, "package")
 
     if dry_run:
-        logger.info(f"🔍 [DRY-RUN] Simulating staging for {len(plan.pkg_metadata)} packages: {', '.join(package_order)}")
+        logger.info(f"🔍 [DRY-RUN] Simulating staging for {batch_summary}")
     else:
-        logger.info(f"🔍 Staging {len(plan.pkg_metadata)} packages: {', '.join(package_order)}")
+        logger.info(f"🔍 Staging {batch_summary}")
 
     # Packages with physical changes in topological order
     packages_to_stage: List[PackageStagePlan] = list(map(plan.package_plans.__getitem__, package_order))

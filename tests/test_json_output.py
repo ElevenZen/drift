@@ -548,9 +548,11 @@ failure_is_fatal = true
                     subprocess.run(["git", "config", "user.name", "Test User"], cwd=ws_dir / sub, check=True, capture_output=True)
                     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=ws_dir / sub, check=True, capture_output=True)
 
-                # Create & enable package
+                # Create & enable package with an isolated target directory
+                target_dir = Path(td).resolve() / f"target_{idx}"
+                target_dir.mkdir(parents=True, exist_ok=True)
                 with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
-                    runner(["-C", ws_dir.as_posix(), "new", "pkg_j", "--json"])
+                    runner(["-C", ws_dir.as_posix(), "new", "pkg_j", "--target", target_dir.as_posix(), "--json"])
                 (ws_dir / "src" / "pkg_j" / "a.txt").write_text("hello", encoding="utf-8")
 
                 out_en = StringIO()

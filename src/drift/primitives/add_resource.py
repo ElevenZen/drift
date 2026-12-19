@@ -119,6 +119,7 @@ def resolve_package_import_context(
             package_dir=src_pkg_dir,
             workspace_config=workspace_config,
             dry_run=resolved_flags.dry_run,
+            silent=True,
         )
         src_dir_to_render = pkg_config.get_source_directory_to_render()
         target_directory = pkg_config.get_target_directory()

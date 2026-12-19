@@ -76,6 +76,7 @@ def _load_tier_package_config_for_trigger(
         package_name=package_name,
         tier=target_tier,
         dry_run=dry_run,
+        silent=True,
     )
 
 

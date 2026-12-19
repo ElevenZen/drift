@@ -90,6 +90,7 @@ from ..utils.file_ops import (
     remove_tree,
     write_file,
 )
+from ..utils.func_utils import pluralize
 from ..utils.path_utils import compute_relative_symlink_target, to_relative_posix, rebase_path
 
 logger = logging.getLogger(__name__)
@@ -328,7 +329,7 @@ def format_action_summary(actions: Sequence[FileAction]) -> str:
         counts.append(f"{len(updated)} to update")
     permissions = [a for a in actions if a.action_type == FileActionType.UPDATE_PERMISSION]
     if permissions:
-        counts.append(f"{len(permissions)} permissions to update")
+        counts.append(f"{len(permissions)} {pluralize(len(permissions), 'permission')} to update")
     skipped = [a for a in actions if a.action_type == FileActionType.SKIP_IDENTICAL]
     if skipped:
         counts.append(f"{len(skipped)} up-to-date")
@@ -340,7 +341,7 @@ def format_action_summary(actions: Sequence[FileAction]) -> str:
         counts.append(f"{len(backups)} to backup")
     ensured = [a for a in actions if a.action_type == FileActionType.ENSURE_DIR]
     if ensured:
-        counts.append(f"{len(ensured)} directories")
+        counts.append(f"{len(ensured)} {pluralize(len(ensured), 'directory', 'directories')}")
     return ", ".join(counts) if counts else "0 actions"
 
 

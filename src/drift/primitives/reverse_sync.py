@@ -92,6 +92,7 @@ from ..utils.path_utils import (
     decode_dot_prefix,
 )
 from ..utils.file_ops import prune_empty_parents
+from ..utils.func_utils import format_counted_items
 
 logger = logging.getLogger(__name__)
 
@@ -486,6 +487,9 @@ def execute_reverse_sync_plan(
 ) -> ReverseSyncResult:
     """Executes a compiled ReverseSyncPlan across all targeted packages."""
     install_base = workspace_config.install_path
+    if plan.plans:
+        target_pkgs: Tuple[str, ...] = tuple(map(lambda p: p.package, plan.plans))
+        logger.debug(f"🔄 Reverse-syncing {format_counted_items(target_pkgs, 'package')}")
     results: List[PackageReverseSyncResult] = [
         execute_package_reverse_sync(pkg_plan, install_base)
         for pkg_plan in plan.plans
