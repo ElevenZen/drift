@@ -410,7 +410,7 @@ Inside `execute_hook_spec`, two pure in-memory dictionary layers are merged and 
 * Defaults to `from_tier = PackageTier.INSTALL` (switchable via `--from`), resolving flags with `fallback=HookExecFlags(streaming=False)` and `override=HookExecFlags(raise_on_error=False)`.
 * Reports legacy root `drift_package.toml` in `render/` or `install/` explicitly as `PackageHealthStatus.ERROR` with a `drift repair` hint; missing config maps to `NO_HOOK` (`SOURCE`) or `NOT_INSTALLED` (`RENDER`/`INSTALL`).
 * Translates primitive `timeout_override` cleanly: `None` preserves the package's configured timeout (which itself falls back to `[settings] hook_timeout`, default unlimited), while any non-`None` override (including `-1` to disable) runs through `parse_hook_timeout` and `spec.with_timeout(...)`.
-* Maps `HookResult` and `HookMissingError` / `HookBinaryMissingError` into `PackageHealthStatus` (`HEALTHY`, `UNHEALTHY`, `TIMEOUT`, `MISSING_HOOK`, `NO_HOOK`, `NOT_INSTALLED`, `ERROR`) and exits with `ExitCode.HEALTH_CHECK_FAILED` (`6`) if any probe fails.
+* Maps `HookResult` and `HookMissingError` / `HookBinaryMissingError` into `PackageHealthStatus` (`HEALTHY`, `UNHEALTHY`, `TIMEOUT`, `MISSING_HOOK`, `NO_HOOK`, `SKIPPED`, `NOT_INSTALLED`, `ERROR`) and exits with `ExitCode.HEALTH_CHECK_FAILED` (`6`) if any probe fails.
 
 ### 6.4 Pipeline Integration Points
 

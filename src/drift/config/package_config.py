@@ -14,10 +14,13 @@ Pipeline Architecture:
             from `symlink` to `copy` on Windows when `enable_symlink_on_windows` is False.
 
     2. 4-Stage Package Configuration Assembly (PackageConfig.from_dict / create / default)
-       ├─ Stage 1: Parse `[package]` via `PackageSectionConfig.from_dict`.
+       ├─ Stage 1: Parse `[package.requirements]` (`PackageRequirements.from_dict`) so
+       │    cross-OS applicability is known before host `Path` binding, then parse
+       │    `[package]` via `PackageSectionConfig.from_dict`.
        ├─ Stage 2: Parse `[render.*]` overrides and overlay onto workspace engines.
-       ├─ Stage 3: Parse `[package.requirements]` and resolve `[env]` with package facts.
-       └─ Stage 4: Build `PackageContext`, parse `[hooks]` via `PackageHooks.from_dict`,
+       ├─ Stage 3: Resolve `[env]` with package facts (`EnvResolve`).
+       └─ Stage 4: Build `PackageContext`, parse `[hooks]` via `PackageHooks.from_dict`
+            (always syntax-validating cross-OS, binding host `HookCommand`s only when OS-compatible),
             and validate canonical invariants in `__post_init__` via `validate()`.
 
     3. Tier Loading, Immutable Rebinding & Runtime Helpers (PackageConfig)
@@ -60,7 +63,7 @@ import logging
 import sys
 from dataclasses import dataclass, field, replace
 from itertools import starmap
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import (
     Any,
     ClassVar,
@@ -149,19 +152,16 @@ class PackageDependency(AlwaysTruthy):
         """Validates PackageDependency invariants: `name` must be a non-empty trimmed `str`
         and `optional` must be a strict `bool` instance.
         """
-        errors = tuple(
-            filter(
-                None,
-                (
+        errors = tuple(filter(None, (
                     choose(
-                        not isinstance(self.name, str) or not self.name.strip(),
-                        "PackageDependency.name must be a non-empty string.",
+                        not isinstance(self.name, str)
+                        or not self.name.strip()
+                        or self.name != self.name.strip(),
+                        "PackageDependency.name must be a non-empty trimmed string.",
                         None,
                     ),
                     *check_bool_fields(self, ("optional",), prefix="PackageDependency."),
-                ),
-            )
-        )
+                )))
         if errors:
             raise ConfigError("\n".join(errors))
 
@@ -263,12 +263,9 @@ class PackageDependencies:
             None,
         )
         if not isinstance(self.items, tuple):
-            errors = tuple(
-                filter(
-                    None,
+            errors = tuple(filter(None,
                     (pkg_name_err, "PackageDependencies.items must be a tuple of PackageDependency instances."),
-                )
-            )
+                ))
             raise ConfigError("\n".join(errors))
 
         all_deps = all(isinstance(d, PackageDependency) for d in self.items)
@@ -361,6 +358,84 @@ class PackageDependencies:
         return validated_deps
 
 
+def _resolve_package_target_directory(
+    raw_target_dir: Any,
+    raw_win_target: Any,
+    package_name: str,
+    workspace_config: "WorkspaceConfig",
+    requirements: Optional[PackageRequirements] = None,
+) -> Union[Path, str]:
+    """Validates `target_directory` and `target_directory_windows` across platforms and selects the host target."""
+    if raw_win_target is not None:
+        if not isinstance(raw_win_target, (str, Path)):
+            raise ConfigError(
+                f"target_directory_windows for package '{package_name}' must be a Path or str, "
+                f"got {type(raw_win_target).__name__}."
+            )
+        win_text = as_posix(raw_win_target).strip()
+        win_path = PureWindowsPath(win_text)
+        if not win_text or win_path == PureWindowsPath(".") or check_is_partially_anchored_path(win_path):
+            raise ConfigError(
+                f"Package '{package_name}' target_directory_windows '{win_text}' must be a non-empty, "
+                "non-dot relative or valid Windows absolute path."
+            )
+
+    target_text = ""
+    if raw_target_dir is not None:
+        if not isinstance(raw_target_dir, (str, Path)):
+            raise ConfigError(
+                f"target_directory for package '{package_name}' must be a Path or str, "
+                f"got {type(raw_target_dir).__name__}."
+            )
+        target_text = as_posix(raw_target_dir).strip()
+        if not target_text or PurePosixPath(target_text) == PurePosixPath(".") or Path(target_text) == Path("."):
+            raise ConfigError(
+                f"target_directory for package '{package_name}' cannot be empty or '.'."
+            )
+
+    if sys.platform == "win32" and raw_win_target is not None:
+        return raw_win_target
+    if raw_target_dir is None:
+        return workspace_config.default_target_path
+    if requirements is not None and requirements.check_foreign_os_path_is_inactive_absolute(
+        target_text,
+        field_desc=f"Package '{package_name}' target_directory",
+    ):
+        return workspace_config.default_target_path
+    return raw_target_dir
+
+
+def _resolve_package_hook_file(
+    raw_hook_file: Any,
+    pkg_source_dir: Path,
+    package_name: str,
+    requirements: Optional[PackageRequirements] = None,
+) -> Optional[Path]:
+    """Validates `[package] hook_file` across platforms and resolves it against `pkg_source_dir` when active."""
+    if raw_hook_file is None:
+        return None
+    if not isinstance(raw_hook_file, (str, Path)):
+        raise ConfigError(
+            f"hook_file for package '{package_name}' must be a Path or str, got {type(raw_hook_file).__name__}."
+        )
+    hook_text = as_posix(raw_hook_file).strip()
+    if not hook_text or PurePosixPath(hook_text) == PurePosixPath(".") or Path(hook_text) == Path("."):
+        raise ConfigError(f"hook_file for package '{package_name}' cannot be empty or '.'.")
+    if requirements is not None and requirements.check_foreign_os_path_is_inactive_absolute(
+        hook_text,
+        field_desc=f"hook_file for package '{package_name}'",
+    ):
+        return None
+    return parse_optional_config_path(
+        raw_hook_file,
+        "hook_file",
+        empty_as_none=False,
+        allow_dot=False,
+        base_dir=pkg_source_dir,
+        context=f"for package '{package_name}'",
+    )
+
+
 @dataclass(frozen=True)
 class PackageSectionConfig(AlwaysTruthy):
     """Represents package-level metadata and behaviors configured inside the [package] section of drift_package.toml."""
@@ -431,26 +506,26 @@ class PackageSectionConfig(AlwaysTruthy):
         return cls(
             name=name,
             install_method=when_none(install_method, InstallMethod.DEFAULT),
-            target_directory=when_none(
-                parse_optional_config_path(
-                    target_directory,
-                    "target_directory",
-                    expand=True,
-                    dot_as_none=True,
-                    context=pkg_ctx,
-                ),
-                lambda: expand_path("~"),
+            target_directory=parse_config_path(
+                target_directory,
+                "target_directory",
+                default=Path("~"),
+                expand=True,
+                allow_dot=False,
+                context=pkg_ctx,
             ),
             source_directory=parse_config_path(
                 source_directory,
                 "source_directory",
                 default=Path("."),
+                allow_dot=True,
                 context=pkg_ctx,
             ),
             hook_file=parse_optional_config_path(
                 hook_file,
                 "hook_file",
-                dot_as_none=False,
+                empty_as_none=False,
+                allow_dot=False,
                 context=pkg_ctx,
             ),
             sudo=sudo,
@@ -465,7 +540,7 @@ class PackageSectionConfig(AlwaysTruthy):
         """Validates canonical PackageSectionConfig invariants (ordered per drift_package_default.toml):
         - `name` must be a non-empty `str`.
         - `install_method` must be an `InstallMethod` enum instance.
-        - `target_directory` must be a non-partially-anchored `Path`.
+        - `target_directory` must be a non-`.` non-partially-anchored `Path`.
         - `source_directory` must be a strictly relative `Path` that does not traverse outside the package root (`..`).
         - `hook_file` must be `None` or a strictly absolute `Path`.
         - `sudo`, `auto_rollback`, `enable_render`, and `enable_install` must be strict `bool` instances.
@@ -480,6 +555,8 @@ class PackageSectionConfig(AlwaysTruthy):
         def _check_target_dir() -> Optional[str]:
             if not isinstance(self.target_directory, Path):
                 return f"target_directory must be a Path for package '{pkg_label}'."
+            if self.target_directory == Path("."):
+                return f"Package '{pkg_label}' target_directory cannot be '.' or empty."
             if check_is_partially_anchored_path(self.target_directory):
                 return (
                     f"Package '{pkg_label}' target_directory '{self.target_directory.as_posix()}' "
@@ -545,10 +622,7 @@ class PackageSectionConfig(AlwaysTruthy):
             lambda: tuple(map(_check_fcd_entry, self.fully_controlled_dirs)),
             lambda: (f"fully_controlled_dirs must be a tuple for package '{pkg_label}'.",),
         )
-        errors = tuple(
-            filter(
-                None,
-                (
+        errors = tuple(filter(None, (
                     choose(
                         not name_ok,
                         "Package config must have a non-empty 'name'.",
@@ -568,9 +642,7 @@ class PackageSectionConfig(AlwaysTruthy):
                     *bool_errs,
                     *fcd_errs,
                     *_check_dependencies(),
-                ),
-            )
-        )
+                )))
         if errors:
             raise ConfigError("\n".join(errors))
 
@@ -580,6 +652,7 @@ class PackageSectionConfig(AlwaysTruthy):
         data: Any,
         package_name: str,
         workspace_config: "WorkspaceConfig",
+        requirements: Optional[PackageRequirements] = None,
     ) -> "PackageSectionConfig":
         """Builds a PackageSectionConfig instance from a parsed TOML [package] dictionary."""
         if not isinstance(data, dict):
@@ -606,7 +679,10 @@ class PackageSectionConfig(AlwaysTruthy):
                     f"[package] name '{raw_name}' does not match package directory '{package_name}'."
                 )
         name = str(raw_name or package_name)
-        pkg_ctx = choose(bool(name), f"for package '{name}'", "")
+        effective_requirements = when_none(
+            requirements,
+            lambda: PackageRequirements.from_dict(data.get("requirements"), package_name=name),
+        )
 
         raw_deps = data.get("dependencies", [])
         deps = PackageDependencies.from_list(raw_deps, package_name=name)
@@ -630,30 +706,19 @@ class PackageSectionConfig(AlwaysTruthy):
         if fcd_item_errs:
             raise ConfigError("\n".join(fcd_item_errs))
 
-        raw_win_target = data.get("target_directory_windows")
-        if raw_win_target is not None:
-            if not isinstance(raw_win_target, (str, Path)):
-                raise ConfigError(
-                    f"target_directory_windows for package '{name}' must be a Path or str, got {type(raw_win_target).__name__}."
-                )
-            win_text = as_posix(raw_win_target).strip()
-            if not win_text or check_is_partially_anchored_path(PureWindowsPath(win_text)):
-                raise ConfigError(
-                    f"Package '{name}' target_directory_windows '{win_text}' must be a relative or valid Windows absolute path."
-                )
-
-        raw_target_dir = branch(
-            sys.platform == "win32" and raw_win_target is not None,
-            lambda: raw_win_target,
-            lambda: data.get("target_directory"),
+        resolved_target_dir = _resolve_package_target_directory(
+            raw_target_dir=data.get("target_directory"),
+            raw_win_target=data.get("target_directory_windows"),
+            package_name=name,
+            workspace_config=workspace_config,
+            requirements=effective_requirements,
         )
         pkg_source_dir = workspace_config.source_path / name
-        resolved_hook_file = parse_optional_config_path(
-            data.get("hook_file"),
-            "hook_file",
-            dot_as_none=False,
-            base_dir=pkg_source_dir,
-            context=pkg_ctx,
+        resolved_hook_file = _resolve_package_hook_file(
+            raw_hook_file=data.get("hook_file"),
+            pkg_source_dir=pkg_source_dir,
+            package_name=name,
+            requirements=effective_requirements,
         )
 
         raw_install_method = data.get("install_method")
@@ -692,7 +757,7 @@ class PackageSectionConfig(AlwaysTruthy):
                 context=f"Package '{name}' [package] enable_install",
             ),
             install_method=parsed_install_method,
-            target_directory=when_none(raw_target_dir, lambda: workspace_config.default_target_path),
+            target_directory=resolved_target_dir,
             sudo=parse_bool_value(
                 data.get("sudo", False),
                 default=False,
@@ -998,7 +1063,19 @@ class PackageConfig(AlwaysTruthy):
         """
         return self.ctx.source_payload_dir
 
+    def assert_host_os_compatible(self, operation: str = "") -> None:
+        """Raises ConfigError if `[package.requirements] os` excludes the running host OS."""
+        reason = self.requirements.format_os_mismatch_reason()
+        if reason is not None:
+            prefix = choose(
+                bool(operation),
+                f"Cannot {operation} for package '{self.name}'",
+                f"Package '{self.name}' is not compatible with the running host OS",
+            )
+            raise ConfigError(f"{prefix}: {reason}.", packages=[self.name])
+
     def get_target_directory(self) -> Path:
+        self.assert_host_os_compatible("resolve target_directory")
         return self.package.target_directory
 
     def get_install_method(self, check_symlink: bool = True) -> InstallMethod:
@@ -1028,10 +1105,10 @@ class PackageConfig(AlwaysTruthy):
         """Builds a strongly-typed PackageConfig instance from a parsed TOML dictionary.
 
         Parses in 4 ordered stages so PackageContext and HookSpecs have full access to
-        target_directory, effective render engines, and [env.override] keys:
-            1. PackageSectionConfig ([package])
+        OS applicability, target_directory, effective render engines, and [env.override] keys:
+            1. PackageRequirements ([package.requirements]) & PackageSectionConfig ([package])
             2. RenderEngineRegistry ([render.*] overlaid onto workspace engines)
-            3. PackageRequirements & EnvResolve ([package.requirements] and [env])
+            3. EnvResolve ([env] with package facts)
             4. PackageContext & PackageHooks ([hooks] & [hooks.custom])
         """
         if not package_name or not isinstance(package_name, str):
@@ -1065,13 +1142,20 @@ class PackageConfig(AlwaysTruthy):
         env_data = data.get("env", {})
         render_data = data.get("render", {})
 
+        if not isinstance(package_data, dict):
+            raise ConfigError(f"[package] must be a TOML table for package '{package_name}'.")
+
         pkg_base = workspace_config.source_path / package_name
 
-        # Step 1: Parse [package] section
+        # Step 1: Parse declarative [package.requirements] first so cross-OS applicability is
+        # known before binding host paths in [package] and [hooks], then parse [package].
+        requirements = PackageRequirements.from_dict(package_data.get("requirements"), package_name=package_name)
+        os_mismatch_reason = requirements.format_os_mismatch_reason()
         package_section = PackageSectionConfig.from_dict(
             package_data,
             package_name=package_name,
             workspace_config=workspace_config,
+            requirements=requirements,
         )
 
         # Step 2: Parse package-level [render.*] overrides and compute effective engines
@@ -1081,8 +1165,7 @@ class PackageConfig(AlwaysTruthy):
         )
         effective_engines = workspace_config.render_engine_configs.overlay(render_engine_overrides)
 
-        # Step 3: Parse declarative requirements and compute effective environment resolution
-        requirements = PackageRequirements.from_dict(package_data.get("requirements"), package_name=package_name)
+        # Step 3: Compute effective environment resolution with package facts
         parsed_env = parse_env_dict(env_data, context_desc=f"package '{package_name}'")
         pkg_facts = cls._build_drift_package_facts(
             package_section,
@@ -1110,6 +1193,7 @@ class PackageConfig(AlwaysTruthy):
             ctx=ctx,
             tier=tier,
             default_timeout=workspace_config.settings.hook_timeout,
+            host_os_mismatch_reason=os_mismatch_reason,
         )
         if isinstance(source_files, (str, bytes, bytearray)) or not isinstance(source_files, Sequence):
             raise ConfigError(f"source_files must be a sequence of Path objects for package '{package_name}'.")

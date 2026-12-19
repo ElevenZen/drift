@@ -253,6 +253,8 @@ Implemented in [`src/drift/core/ignore.py`](../../src/drift/core/ignore.py) and 
 
 ## 6. Cross-Platform 3-State Path Taxonomy & Boundary Validation
 
+> **Authoritative Path Specification**: See [`docs/internals/path_conventions.md`](path_conventions.md) for the complete 4-category config path table, `""` / `"."` policy, and target-platform vs. running-platform validation matrix (including `[package.requirements] os` foreign-OS handling).
+
 Implemented in [`src/drift/utils/path_utils.py`](../../src/drift/utils/path_utils.py). Across POSIX and Windows, every `pathlib.Path` falls into one of **3 mutually exclusive states**:
 
 | State | Classification | Predicate | Examples | `base_dir / p` Behavior |

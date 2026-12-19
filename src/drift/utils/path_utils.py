@@ -162,13 +162,17 @@ def check_is_absolute_path(path: PurePath) -> bool:
 
 
 def check_is_confined_relative_path(path: PurePath, allow_dot: bool = True) -> bool:
-    """Returns True if `path` is strictly relative (State 1) and does not escape upward via `..`
+    """Returns True if `path` is strictly relative across both POSIX and Windows (State 1,
+    with no leading `/`, `\\`, or Windows drive anchor) and does not escape upward via `..`
     (nor collapse to `.` when `allow_dot=False`).
     """
     if not check_is_relative_path(path):
         return False
-    norm = posixpath.normpath(as_posix(path).replace("\\", "/"))
-    if norm == ".." or norm.startswith("../"):
+    raw = as_posix(path)
+    if not check_is_relative_path(PureWindowsPath(raw)):
+        return False
+    norm = posixpath.normpath(raw.replace("\\", "/"))
+    if norm == ".." or norm.startswith(("../", "/")):
         return False
     return allow_dot or norm not in ("", ".")
 

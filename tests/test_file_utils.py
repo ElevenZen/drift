@@ -1394,6 +1394,33 @@ class TestWriteFilePermissions(unittest.TestCase):
         self.assertEqual(as_windows(r"C:\scripts\install.bat"), r"C:\scripts\install.bat")
 
 
+class TestConfinedRelativePathCrossOS(unittest.TestCase):
+    """Verifies check_is_confined_relative_path symmetry across POSIX and Windows anchors."""
+
+    def test_rejects_posix_and_windows_anchors_and_traversal(self) -> None:
+        from drift.utils.path_utils import check_is_confined_relative_path
+
+        for bad_path in (
+            Path("/etc/passwd"),
+            Path(r"\etc\passwd"),
+            Path(r"\foo"),
+            Path("\\"),
+            Path("C:/Windows/System32"),
+            Path("C:relative_drive"),
+            Path("../outside"),
+            Path("sub/../../outside"),
+            Path(r"sub\..\..\outside"),
+        ):
+            with self.subTest(bad_path=bad_path):
+                self.assertFalse(check_is_confined_relative_path(bad_path, allow_dot=True))
+                self.assertFalse(check_is_confined_relative_path(bad_path, allow_dot=False))
+
+        self.assertTrue(check_is_confined_relative_path(Path("."), allow_dot=True))
+        self.assertFalse(check_is_confined_relative_path(Path("."), allow_dot=False))
+        self.assertTrue(check_is_confined_relative_path(Path("sub/file.txt"), allow_dot=True))
+        self.assertTrue(check_is_confined_relative_path(Path("sub/file.txt"), allow_dot=False))
+
+
 if __name__ == "__main__":
     unittest.main()
 

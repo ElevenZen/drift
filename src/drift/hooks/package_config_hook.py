@@ -19,7 +19,7 @@ Layer 1: Low-Level Hook Loading, Path Resolution & Execution
 import os
 import logging
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Dict, Any, Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -33,9 +33,9 @@ from ..core.constants import (
 from ..core.exceptions import ConfigError
 from ..utils.env_utils import get_env_value
 from ..utils.func_utils import choose, star_filter
-from ..utils.path_utils import resolve_hybrid_path
+from ..utils.path_utils import as_posix, resolve_hybrid_path
 from ..utils.python_hook_utils import execute_python_hook
-from ..utils.config_utils import get_nested_from
+from ..utils.config_utils import get_nested_from, parse_config_path
 
 logger = logging.getLogger(__name__)
 
@@ -199,15 +199,40 @@ def resolve_package_hook_path(
         hook_path = package_dir / DEFAULT_PACKAGE_HOOK_FILE_NAME
         return choose(hook_path.is_file(), hook_path, None)
 
+    if not isinstance(custom_hook, (str, Path)):
+        raise ConfigError(
+            f"hook_file for package '{pkg_name}' must be a Path or str, got {type(custom_hook).__name__}."
+        )
+    hook_text = as_posix(custom_hook).strip()
+    if not hook_text or PurePosixPath(hook_text) == PurePosixPath(".") or Path(hook_text) == Path("."):
+        raise ConfigError(f"hook_file for package '{pkg_name}' cannot be empty or '.'.")
+
+    raw_reqs = get_nested_from(config_dict, "package.requirements")
+    if isinstance(raw_reqs, dict):
+        from ..config.package_requirements import PackageRequirements
+
+        reqs = PackageRequirements.from_dict(raw_reqs, package_name=pkg_name)
+        if reqs.check_foreign_os_path_is_inactive_absolute(
+            hook_text,
+            field_desc=f"Configured package hook_file for package '{pkg_name}'",
+        ):
+            return None
+
+    parsed_hook = parse_config_path(
+        custom_hook,
+        "hook_file",
+        allow_dot=False,
+        context=f"for package '{pkg_name}'",
+    )
     hook_path = resolve_hybrid_path(
-        Path(custom_hook),
+        parsed_hook,
         package_dir,
         field_desc=f"Configured package hook_file for package '{pkg_name}'",
         error_cls=ConfigError,
     )
     if not hook_path.is_file():
         raise ConfigError(
-            f"Configured package hook_file '{custom_hook}' not found at '{hook_path.as_posix()}' for package '{pkg_name}'."
+            f"Configured package hook_file '{hook_text}' not found at '{hook_path.as_posix()}' for package '{pkg_name}'."
         )
     return hook_path
 

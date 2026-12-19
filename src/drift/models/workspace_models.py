@@ -476,6 +476,7 @@ class PackageHealthStatus(str, Enum):
     TIMEOUT = "TIMEOUT"            # Process timed out
     MISSING_HOOK = "MISSING_HOOK"  # Specified hook file does not exist
     NO_HOOK = "NO_HOOK"            # Package does not define a health hook (skipped)
+    SKIPPED = "SKIPPED"            # Package skipped due to unmet host OS requirements
     NOT_INSTALLED = "NOT_INSTALLED"# Package is not present in install/ registry
     ERROR = "ERROR"                # Unexpected exception
 
@@ -538,6 +539,9 @@ class HealthResult(SerializableModel):
                 lines.append(f"  \033[33m{status_tag:<14}\033[0m {p.package:<20} (hook file missing: {p.hook_path})")
             elif status_val == "NO_HOOK":
                 lines.append(f"  \033[90m{status_tag:<14}\033[0m {p.package:<20} (no health hook defined)")
+            elif status_val == "SKIPPED":
+                reason_suffix = f" ({p.error_message})" if p.error_message else " (skipped)"
+                lines.append(f"  \033[90m{status_tag:<14}\033[0m {p.package:<20}{reason_suffix}")
             elif status_val == "NOT_INSTALLED":
                 lines.append(f"  \033[33m{status_tag:<14}\033[0m {p.package:<20} (not installed)")
             else:

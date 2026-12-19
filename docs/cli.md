@@ -352,7 +352,7 @@ Executes runtime health check probes on packages to verify if deployed services,
     - Evaluates packages from `install/<pkg>/` (`--from install`, default), `render/<pkg>/` (`--from render`), or `src/<pkg>/` (`--from source`).
     - Pass `-t / --timeout <seconds>` (`> 0` to enforce a deadline, or `-1` to disable timeout enforcement).
     - Executes `INTERNAL_SCRIPT` hooks (`drift_hooks/*`) with `cwd = script_path.parent` and `EXTERNAL_SCRIPT` / `SYSTEM_BINARY` hooks with `cwd = package_tier_dir` (`src/<pkg>`, `render/<pkg>`, or `install/<pkg>`), injecting all 6-tier package environment variables (`$drift_package_target_dir`, etc.).
-    - Exits with code `6` (`HEALTH_CHECK_FAILED`) if any evaluated package reports `UNHEALTHY`, `MISSING_HOOK`, `TIMEOUT`, or `ERROR` (including legacy root `drift_package.toml` in compiled tiers); packages with `NO_HOOK` or `NOT_INSTALLED` are cleanly skipped.
+    - Exits with code `6` (`HEALTH_CHECK_FAILED`) if any evaluated package reports `UNHEALTHY`, `MISSING_HOOK`, `TIMEOUT`, or `ERROR` (including legacy root `drift_package.toml` in compiled tiers); packages with `NO_HOOK`, `SKIPPED` (OS-incompatible `[package.requirements] os`), or `NOT_INSTALLED` are cleanly skipped.
 
 ---
 

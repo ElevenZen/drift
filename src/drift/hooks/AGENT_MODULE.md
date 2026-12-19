@@ -20,11 +20,11 @@
 
 ### [`workspace_config_hook.py`](workspace_config_hook.py) — Dynamic Python Workspace Preprocessor (`config/drift_workspace.py`)
 * `WorkspaceHookContext(config, drift_root, env=..., discovered_packages=...)`: Clean-room context passed to `configure_workspace(context) -> Dict[str, Any]` with `@property` `.facts`, convenience properties `.os`, `.arch`, `.distro`, `.hostname`, `.user`, and platform-aware `.get_env(key, default=None) -> Optional[str]` (delegating to `get_env_value`).
-* `apply_workspace_hook(drift_root: Path, config_dict: Dict[str, Any], secrets_file_dict: Optional[Mapping[str, str]] = None) -> Dict[str, Any]`: Resolves `[workspace] hook_file` (or default `config/drift_workspace.py`), builds an in-memory `real_env` snapshot via `merge_env_dicts` without touching `os.environ`, and returns the transformed workspace config dictionary.
+* `apply_workspace_hook(drift_root: Path, config_dict: Dict[str, Any], secrets_file_dict: Optional[Mapping[str, str]] = None) -> Dict[str, Any]`: Validates `[workspace] hook_file` / `source_directory` and `[env.secrets]` / `[env.override]` (`is_table=True`, raising `ConfigError` on malformed values), builds an in-memory `real_env` snapshot via `merge_env_dicts` without touching `os.environ`, and returns the transformed workspace config dictionary.
 
 ### [`package_config_hook.py`](package_config_hook.py) — Dynamic Python Package Preprocessor (`src/<pkg>/drift_package.py`)
 * `PackageHookContext(config, package_name, package_dir, drift_root=None, workspace_config=None, env=...)`: Clean-room context passed to `configure_package(context) -> Dict[str, Any]` with `@property` `.facts`, `.package_facts`, `.os`, `.arch`, `.distro`, `.hostname`, `.user`, and platform-aware `.get_env(key, default=None) -> Optional[str]` (delegating to `get_env_value`).
-* `resolve_package_hook_path(package_dir: Path, config_dict: Dict[str, Any]) -> Optional[Path]`: Resolves `[package] hook_file` (or default `src/<pkg>/drift_package.py`) using 3-state hybrid path validation.
+* `resolve_package_hook_path(package_dir: Path, config_dict: Dict[str, Any]) -> Optional[Path]`: Resolves `[package] hook_file` (or default `src/<pkg>/drift_package.py`) using 3-state hybrid path validation (rejecting `""`/`.` and skipping inactive foreign-OS absolute paths when `[package.requirements] os` excludes the running host OS).
 * `apply_package_hook(package_dir: Path, config_dict: Dict[str, Any], workspace_config: WorkspaceConfig) -> Tuple[Dict[str, Any], Optional[Path]]`: Executes `configure_package(context)` in-memory and returns `(transformed_dict, resolved_hook_path)`.
 
 ### [`lifecycle_hooks.py`](lifecycle_hooks.py) — Subprocess Lifecycle & Custom Hook Engine
@@ -51,7 +51,7 @@
 ---
 
 ## 5. Related Feature Docs & Targeted Tests
-* **Feature Specifications**: [`docs/internals/lifecycle_hooks.md`](../../../docs/internals/lifecycle_hooks.md), [`docs/internals/configuration_and_hooks.md`](../../../docs/internals/configuration_and_hooks.md), [`docs/internals/rollback_and_wal.md`](../../../docs/internals/rollback_and_wal.md)
+* **Feature Specifications**: [`docs/internals/lifecycle_hooks.md`](../../../docs/internals/lifecycle_hooks.md), [`docs/internals/configuration_and_hooks.md`](../../../docs/internals/configuration_and_hooks.md), [`docs/internals/path_conventions.md`](../../../docs/internals/path_conventions.md), [`docs/internals/rollback_and_wal.md`](../../../docs/internals/rollback_and_wal.md)
 * **Targeted Unit Tests**:
   ```bash
   PYTHONPATH=src python3 -m unittest tests/test_hook.py

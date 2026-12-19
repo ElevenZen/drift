@@ -63,9 +63,11 @@ def _validate_workspace_tier_path_field(pkg_name: str, field_name: str, val: Any
 
 
 def _validate_target_dir_field(pkg_name: str, val: Any) -> Optional[str]:
-    """Validates PackageContext.target_dir (Path and not partially anchored; install-time absoluteness checked by assert_packages_target_dirs_valid)."""
+    """Validates PackageContext.target_dir (non-'.' non-partially-anchored Path; install-time absoluteness checked by assert_packages_target_dirs_valid)."""
     if not isinstance(val, Path):
         return f"target_dir must be a Path for package '{pkg_name}', got {type(val).__name__}."
+    if val == Path("."):
+        return f"target_dir cannot be '.' or empty for package '{pkg_name}'."
     if check_is_partially_anchored_path(val):
         return f"target_dir '{val.as_posix()}' must be a relative or valid absolute path for package '{pkg_name}'."
     return None

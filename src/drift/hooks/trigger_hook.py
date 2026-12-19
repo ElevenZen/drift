@@ -122,6 +122,7 @@ def _resolve_trigger_target(
         target_tier=config_tier,
         dry_run=dry_run,
     )
+    pkg_config.assert_host_os_compatible(f"run hook '{hook_name}'")
     spec = pkg_config.hooks.get(hook_name)
     if spec is None:
         raise _build_missing_hook_error(package_name, hook_name, pkg_config)

@@ -135,7 +135,8 @@ def parse_render_input_file(
     return parse_optional_config_path(
         raw_input,
         field_name="input_file",
-        dot_as_none=False,
+        empty_as_none=False,
+        allow_dot=False,
         base_dir=base_dir,
         must_be_inside_base=True,
         context=ctx,
@@ -176,7 +177,7 @@ def _check_engine_command(render_command: Any, allow_empty: bool = False) -> Opt
 
 
 def _check_engine_input_file(input_file: Any, engine_name: str) -> Optional[str]:
-    """Returns an error message if optional input_file violates Path type or 3-state hybrid path discipline."""
+    """Returns an error message if optional input_file violates Path type, non-'.', or 3-state hybrid path discipline."""
     if input_file is None:
         return None
     if not isinstance(input_file, Path):
@@ -184,6 +185,8 @@ def _check_engine_input_file(input_file: Any, engine_name: str) -> Optional[str]
             f"Render engine '{engine_name}' input_file must be a Path or None, "
             f"got {type(input_file).__name__}."
         )
+    if input_file == Path("."):
+        return f"Render engine '{engine_name}' input_file cannot be '.' or empty."
     if check_is_partially_anchored_path(input_file):
         return (
             f"Render engine '{engine_name}' input_file '{input_file.as_posix()}' "
@@ -244,7 +247,8 @@ class RenderEngineOverride(AlwaysTruthy):
             input_file=parse_optional_config_path(
                 input_file,
                 field_name="input_file",
-                dot_as_none=True,
+                empty_as_none=False,
+                allow_dot=False,
             ),
             suffix=suffix,
             render_command=tuple(render_command),
@@ -256,7 +260,7 @@ class RenderEngineOverride(AlwaysTruthy):
         - `name` must be a non-empty `str`.
         - `suffix` must be a `str` (empty allowed; if non-empty, no `.` and not in `FORBIDDEN_RENDER_ENGINE_SUFFIXES`).
         - `render_command` must be a `tuple` of non-empty `str` tokens (empty tuple allowed).
-        - `input_file` must be `None` or a non-partially-anchored `Path`.
+        - `input_file` must be `None` or a non-`.` non-partially-anchored `Path`.
         - `use_env` must be `None` or a strict `bool`, and cannot be `False` when `render_command` is `('internal',)`.
         Collects all independent errors and raises ConfigError.
         """
@@ -347,7 +351,8 @@ class RenderEngineConfig(AlwaysTruthy):
             input_file=parse_optional_config_path(
                 input_file,
                 field_name="input_file",
-                dot_as_none=True,
+                empty_as_none=False,
+                allow_dot=False,
             ),
             suffix=suffix,
             render_command=tuple(render_command),
@@ -371,7 +376,7 @@ class RenderEngineConfig(AlwaysTruthy):
         - `name` must be a non-empty `str`.
         - `suffix` must be a non-empty `str` containing no `.` and not in `FORBIDDEN_RENDER_ENGINE_SUFFIXES`.
         - `render_command` must be a non-empty `tuple` of non-empty `str` tokens.
-        - `input_file` must be `None` or a non-partially-anchored `Path`, and is required when `%i` is used.
+        - `input_file` must be `None` or a non-`.` non-partially-anchored `Path`, and is required when `%i` is used.
         - `use_env` must be a strict `bool`, and cannot be `False` when `is_internal` is `True`.
         Collects all independent errors and raises ConfigError.
         """

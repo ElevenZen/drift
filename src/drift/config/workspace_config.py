@@ -75,7 +75,7 @@ import sys
 import logging
 from dataclasses import dataclass, field, replace
 from itertools import chain, starmap
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import (
     Any,
     ClassVar,
@@ -412,7 +412,12 @@ class WorkspaceSectionConfig(AlwaysTruthy):
                 expand=True,
             ),
             default_install_method=default_install_method,
-            hook_file=parse_optional_config_path(hook_file, "hook_file", dot_as_none=False),
+            hook_file=parse_optional_config_path(
+                hook_file,
+                "hook_file",
+                empty_as_none=False,
+                allow_dot=False,
+            ),
         )
 
     def validate(self) -> None:
@@ -421,7 +426,7 @@ class WorkspaceSectionConfig(AlwaysTruthy):
           non-empty, non-`.` `Path` instances that are either strictly relative or strictly absolute (sandboxed).
         - `default_target_directory` must be a non-`.` strictly absolute `Path`.
         - `default_install_method` must be an `InstallMethod` enum instance.
-        - `hook_file` must be `None` or a non-partially-anchored `Path`.
+        - `hook_file` must be `None` or a non-`.` non-partially-anchored `Path`.
         Collects all independent errors and raises ConfigError.
         """
         def _check_dir_field(field_name: str) -> Optional[str]:
@@ -444,6 +449,8 @@ class WorkspaceSectionConfig(AlwaysTruthy):
                 return None
             if not isinstance(self.hook_file, Path):
                 return f"hook_file must be a Path, got {type(self.hook_file).__name__}"
+            if self.hook_file == Path("."):
+                return "hook_file cannot be '.' or empty."
             if check_is_partially_anchored_path(self.hook_file):
                 return f"hook_file '{self.hook_file.as_posix()}' must be a relative or valid absolute path."
             return None
@@ -477,10 +484,15 @@ class WorkspaceSectionConfig(AlwaysTruthy):
         except ValueError as e:
             raise ConfigError(f"default_install_method must be 'symlink' or 'copy', got '{raw_install_method}'") from e
 
-        # TOML input rule: tier directories in drift_workspace.toml must be strictly relative to drift_root
-        anchored_fields = tuple(filter(
-                lambda f: isinstance(data.get(f), (str, Path)) and not check_is_relative_path(Path(as_posix(data[f]).strip())),
-                cls.DIRECTORY_FIELDS))
+        # TOML input rule: tier directories in drift_workspace.toml must be strictly relative on both POSIX and Windows
+        def _is_anchored_tier_dir(field_name: str) -> bool:
+            raw_val = data.get(field_name)
+            if not isinstance(raw_val, (str, Path)):
+                return False
+            raw_text = as_posix(raw_val).strip()
+            return not check_is_relative_path(Path(raw_text)) or not check_is_relative_path(PureWindowsPath(raw_text))
+
+        anchored_fields = tuple(filter(_is_anchored_tier_dir, cls.DIRECTORY_FIELDS))
         if anchored_fields:
             anchored_msgs = tuple(map(
                     lambda field_name: (
@@ -568,7 +580,12 @@ class WorkspaceConfig(AlwaysTruthy):
         self.env_resolve = when_none(env_resolve, EnvResolve)
         self.settings = when_none(settings, SettingsConfig)
         self.render_cache = when_none(render_cache, RenderCache)
-        self.install_path_mask = parse_optional_config_path(install_path_mask, "install_path_mask", dot_as_none=False)
+        self.install_path_mask = parse_optional_config_path(
+            install_path_mask,
+            "install_path_mask",
+            empty_as_none=False,
+            allow_dot=False,
+        )
         self.syntax_version = syntax_version
         self.validate()
 

@@ -7,6 +7,9 @@ Architecture & Call Chain Overview
 Layer 1: Declarative Requirements Model & Matchers
     PackageRequirements (Dataclass)
         - validate(): Functional multi-error validation of requirement tuple fields
+        - format_os_mismatch_reason(host_os=None) / check_is_os_compatible(host_os=None) /
+          is_posix_only / is_windows_only / check_foreign_os_path_is_inactive_absolute:
+          Pure OS-applicability predicates used for cross-OS path validation & fail-fast guards
         - check_requirements(): Evaluates declarative checks against genuine host facts & startup env
         - create() / from_dict(): Normalization and [package.requirements] table parsers
     match_ip_address(pattern, ip): Evaluates single IP against exact, CIDR, or wildcard
@@ -20,6 +23,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from itertools import product, starmap
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Callable, ClassVar, Iterable, Mapping, Optional, Tuple
 
 from ..core.exceptions import ConfigError
@@ -27,7 +31,8 @@ from ..core.mixins import AlwaysTruthy
 from ..utils.config_utils import load_known_table_fields, parse_string_or_list_field
 from ..utils.env_utils import get_env_path_value, get_env_value
 from ..utils.func_utils import branch, choose, star_filter, when_none
-from ..utils.host_facts import get_cached_system_facts
+from ..utils.host_facts import get_cached_system_facts, get_host_os
+from ..utils.path_utils import check_is_absolute_path, check_is_partially_anchored_path
 
 _FACT_REQUIREMENT_SPECS: Tuple[Tuple[str, str, str], ...] = (
     ("os", "drift_os", "Host OS"),
@@ -147,6 +152,60 @@ class PackageRequirements(AlwaysTruthy):
         )
         if errors:
             raise ConfigError("\n".join(errors))
+
+    def format_os_mismatch_reason(self, host_os: Optional[str] = None) -> Optional[str]:
+        """Returns a descriptive mismatch reason if `self.os` excludes `host_os`, else `None`."""
+        if not self.os:
+            return None
+        resolved_os = when_none(host_os, get_host_os)
+        if resolved_os in self.os:
+            return None
+        return f"Host OS '{resolved_os}' not in required list: {self.os}"
+
+    def check_is_os_compatible(self, host_os: Optional[str] = None) -> bool:
+        """Returns True if `self.os` is unset or includes the normalized running host OS."""
+        return self.format_os_mismatch_reason(host_os=host_os) is None
+
+    @property
+    def is_windows_only(self) -> bool:
+        """Returns True iff `self.os` is explicitly restricted exclusively to `'windows'`."""
+        return bool(self.os) and all(os_name == "windows" for os_name in self.os)
+
+    @property
+    def is_posix_only(self) -> bool:
+        """Returns True iff `self.os` is non-empty and explicitly excludes `'windows'`."""
+        return bool(self.os) and "windows" not in self.os
+
+    def check_foreign_os_path_is_inactive_absolute(
+        self,
+        raw_text: str,
+        field_desc: str,
+        host_os: Optional[str] = None,
+    ) -> bool:
+        """Validates `raw_text` for a foreign-OS package and returns True when it is a valid
+        foreign absolute path that cannot be bound to the running host's `Path` flavor.
+
+        - Returns `False` immediately when this package is compatible with `host_os`.
+        - When `is_posix_only` and running on Windows (`resolved_os == 'windows'`): returns
+          `True` iff `PurePosixPath(raw_text).is_absolute()` (so `/etc/...` is accepted as
+          an inactive foreign path, while `C:bad` or `\\bad` falls through to host validation).
+        - When `is_windows_only` (running on POSIX): rejects partially anchored
+          `PureWindowsPath` values (e.g. `/bad`, `\\bad`, `C:bad`) with `ConfigError`, and
+          returns `True` iff `PureWindowsPath(raw_text).is_absolute()` (e.g. `C:/...`).
+        """
+        resolved_os = when_none(host_os, get_host_os)
+        if self.check_is_os_compatible(host_os=resolved_os):
+            return False
+        if self.is_posix_only:
+            return resolved_os == "windows" and check_is_absolute_path(PurePosixPath(raw_text))
+        if self.is_windows_only:
+            win_p = PureWindowsPath(raw_text)
+            if check_is_partially_anchored_path(win_p):
+                raise ConfigError(
+                    f"{field_desc} '{raw_text}' must be a relative or valid Windows absolute path."
+                )
+            return check_is_absolute_path(win_p)
+        return False
 
     def check_requirements(
         self,

@@ -58,13 +58,13 @@ Layers (ordered bottom-up by dependency):
           Normalizes optional scalar str or list/tuple of non-empty strings
         - parse_command_tokens(raw_cmd, field_name, context) -> List[str]:
           Tokenizes command string (shlex.split posix=True) or validates string sequence
-        - parse_config_path(raw_val, field_name, default, expand, context) -> Path:
-          Coerces str/Path with optional ~/$VAR expansion via expand_path
+        - parse_config_path(raw_val, field_name, default, expand, allow_dot, context) -> Path:
+          Coerces str/Path with optional ~/$VAR expansion and empty/dot guards
         - resolve_path_within_base_dir(path, base_dir, field_name, context) -> Path:
           Rejects partially anchored paths and enforces strict containment inside base_dir
-        - parse_optional_config_path(raw_val, field_name, expand, dot_as_none,
+        - parse_optional_config_path(raw_val, field_name, expand, empty_as_none, allow_dot,
           base_dir, must_be_inside_base, context) -> Optional[Path]:
-          Composes parse_config_path, Path(".") filtering, 3-state checks, and base_dir resolution
+          Composes parse_config_path, optional empty-string clearing, 3-state checks, and base_dir resolution
         - parse_config_toml(content, source_path, *, is_rendered_template) -> dict:
           Parses TOML and wraps ValueError into ConfigError with backslash-escape hints
 
@@ -481,22 +481,29 @@ def parse_config_path(
     field_name: str = "path",
     default: Optional[Path] = None,
     expand: bool = False,
+    allow_dot: bool = False,
     context: str = "",
 ) -> Path:
     """Coerces a raw configuration value (str or Path) into a Path, using default when None.
+
+    Empty strings are always rejected (even when ``allow_dot=True``). Literal ``"."``
+    and ``Path(".")`` are rejected unless ``allow_dot=True``.
 
     Args:
         raw_val: Raw path value (None, str, or Path).
         field_name: Name of the configuration field for error reporting.
         default: Optional fallback Path when raw_val is None.
         expand: If True, expands '~' and environment variables via expand_path().
+        allow_dot: If False (default), rejects ``"."`` / ``Path(".")`` and values
+            expanding to ``Path(".")``.
         context: Optional context suffix (e.g. "for package 'zsh'", "under [workspace]").
 
     Returns:
         Coerced (and optionally expanded) Path object.
 
     Raises:
-        ConfigError: If raw_val is None without a default, or not a str or Path.
+        ConfigError: If raw_val is None without a default, not a str/Path, empty,
+            or ``"."`` when ``allow_dot=False``.
     """
     ctx = branch(bool(context), lambda: f" {context.strip()}", lambda: "")
     if raw_val is None:
@@ -505,12 +512,19 @@ def parse_config_path(
         return branch(expand, lambda: expand_path(default), lambda: default)
     if not isinstance(raw_val, (str, Path)):
         raise ConfigError(f"{field_name}{ctx} must be a Path or str, got {type(raw_val).__name__}.")
-    path = branch(
-        isinstance(raw_val, Path),
-        lambda: cast(Path, raw_val),
-        lambda: Path(cast(str, raw_val).strip()),
-    )
-    return branch(expand, lambda: expand_path(path), lambda: path)
+    if isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        if not stripped:
+            raise ConfigError(f"{field_name}{ctx} cannot be empty.")
+        path = Path(stripped)
+    else:
+        path = raw_val
+    if not allow_dot and path == Path("."):
+        raise ConfigError(f"{field_name}{ctx} cannot be '.' or empty.")
+    resolved = branch(expand, lambda: expand_path(path), lambda: path)
+    if not allow_dot and resolved == Path("."):
+        raise ConfigError(f"{field_name}{ctx} cannot resolve to '.' or empty.")
+    return resolved
 
 
 def resolve_path_within_base_dir(
@@ -555,7 +569,8 @@ def parse_optional_config_path(
     raw_val: Any,
     field_name: str = "path",
     expand: bool = False,
-    dot_as_none: bool = True,
+    empty_as_none: bool = False,
+    allow_dot: bool = False,
     base_dir: Optional[Path] = None,
     must_be_inside_base: bool = False,
     context: str = "",
@@ -566,7 +581,11 @@ def parse_optional_config_path(
         raw_val: Raw optional path value (None, str, or Path).
         field_name: Name of the configuration field for error reporting.
         expand: If True, expands '~' and environment variables via expand_path().
-        dot_as_none: If True, treats empty strings "" or "." (Path(".")) as None.
+        empty_as_none: If True, treats empty/whitespace-only strings ``""`` as None
+            (for optional TOML clear/unset semantics where TOML has no ``null``).
+            Does NOT treat literal ``"."`` or ``Path(".")`` as None.
+        allow_dot: If False (default), rejects ``"."`` / ``Path(".")`` (a concrete
+            path is required).
         base_dir: Optional base directory to resolve relative paths against.
         must_be_inside_base: If True (requires base_dir), enforces that the resolved path
             resides strictly inside base_dir and is not base_dir itself.
@@ -576,12 +595,19 @@ def parse_optional_config_path(
         Coerced Path (or resolved Path against base_dir), or None.
 
     Raises:
-        ConfigError: If raw_val is not None/str/Path, or fails base_dir containment checks.
+        ConfigError: If raw_val is not None/str/Path, empty (when ``empty_as_none=False``),
+            ``"."`` (when ``allow_dot=False``), or fails base_dir containment checks.
     """
     def _coerce(val: Any) -> Optional[Path]:
-        path = parse_config_path(val, field_name=field_name, expand=expand, context=context)
-        if dot_as_none and path == Path("."):
+        if isinstance(val, str) and not val.strip() and empty_as_none:
             return None
+        path = parse_config_path(
+            val,
+            field_name=field_name,
+            expand=expand,
+            allow_dot=allow_dot,
+            context=context,
+        )
         if base_dir is None:
             return path
         resolved_base: Path = base_dir

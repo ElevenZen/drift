@@ -356,6 +356,96 @@ class TestPackageProbeAndRenderPipeline(unittest.TestCase):
         render_dest = self.drift_root / "render" / "sway_pkg" / "config.txt"
         self.assertFalse(render_dest.exists())
 
+    def test_render_package_skipped_with_foreign_os_absolute_paths_and_hooks(self) -> None:
+        """Verifies OS-excluded packages declaring foreign absolute paths and hooks skip cleanly through render_package."""
+        pkg_dir = self.drift_root / "src" / "foreign_abs_pkg"
+        pkg_dir.mkdir(parents=True)
+
+        host_os = get_cached_system_facts()["drift_os"]
+        if host_os == "windows":
+            foreign_os = "linux"
+            foreign_target = "/etc/systemd/system"
+            foreign_hook_file = "/opt/hooks/foreign_pkg.py"
+            foreign_hook_cmd = "/usr/bin/systemctl daemon-reload"
+        else:
+            foreign_os = "windows"
+            foreign_target = "C:/ProgramData/ForeignApp"
+            foreign_hook_file = "C:/tools/foreign_pkg.py"
+            foreign_hook_cmd = "C:/Windows/System32/cmd.exe /c echo hi"
+
+        (pkg_dir / "drift_package.toml").write_text(
+            f"""
+            [package]
+            target_directory = "{foreign_target}"
+            hook_file = "{foreign_hook_file}"
+
+            [package.requirements]
+            os = ["{foreign_os}"]
+
+            [hooks]
+            post_install = "{foreign_hook_cmd}"
+            """,
+            encoding="utf-8",
+        )
+        (pkg_dir / "config.txt").write_text("Foreign OS Config", encoding="utf-8")
+
+        res = render_package(self.workspace_config, pkg_dir)
+        self.assertEqual(res.status, "SKIPPED")
+        self.assertIsNotNone(res.skip_reason)
+        self.assertIn(foreign_os, res.skip_reason or "")
+        self.assertFalse((self.drift_root / "render" / "foreign_abs_pkg").exists())
+
+        # Fail-fast guards across downstream primitives on an OS-incompatible source package:
+        # 1. drift hook --from source fails loudly with OS mismatch instead of "No hooks are configured"
+        from drift.core.constants import PackageTier
+        from drift.core.exceptions import ConfigError
+        from drift.hooks.trigger_hook import run_primitive_trigger_hook
+        from drift.models import PackageHealthStatus
+        from drift.primitives.add_resource import prepare_add_resources
+        from drift.primitives.package_health import run_one_package_health_probe, run_primitive_health_checks
+
+        with self.assertRaises(ConfigError) as cm_hook:
+            run_primitive_trigger_hook(
+                self.workspace_config,
+                package_name="foreign_abs_pkg",
+                hook_name="post_install",
+                from_tier=PackageTier.SOURCE,
+            )
+        self.assertIn(f"Host OS '{host_os}' not in required list", str(cm_hook.exception))
+        self.assertNotIn("No hooks are configured", str(cm_hook.exception))
+
+        # 2. drift health --from source reports SKIPPED (not misleading NO_HOOK or ERROR)
+        one_health = run_one_package_health_probe(
+            self.workspace_config,
+            pkg="foreign_abs_pkg",
+            from_tier=PackageTier.SOURCE,
+        )
+        self.assertEqual(one_health.status, PackageHealthStatus.SKIPPED)
+        self.assertIn(f"Host OS '{host_os}' not in required list", one_health.error_message or "")
+
+        all_health = run_primitive_health_checks(
+            self.workspace_config,
+            package_names=["foreign_abs_pkg"],
+            from_tier=PackageTier.SOURCE,
+        )
+        self.assertEqual(all_health.status, "SUCCESS")
+        self.assertEqual(all_health.skipped_count, 1)
+        self.assertEqual(all_health.unhealthy_count, 0)
+        self.assertIn("[SKIPPED]", all_health.format_text())
+        self.assertIn(foreign_os, all_health.format_text())
+
+        # 3. drift add refuses to use placeholder target_directory on an OS-incompatible package
+        dummy_host_file = Path(self.temp_dir.name) / "dummy_host.txt"
+        dummy_host_file.write_text("host", encoding="utf-8")
+        with self.assertRaises(ConfigError) as cm_add:
+            prepare_add_resources(
+                self.workspace_config,
+                package_name="foreign_abs_pkg",
+                import_paths=[dummy_host_file],
+                dry_run=True,
+            )
+        self.assertIn(f"Host OS '{host_os}' not in required list", str(cm_add.exception))
+
     def test_render_package_succeeds_when_declarative_os_requirement_matches(self) -> None:
         """Verifies package renders successfully when host OS matches requirement."""
         pkg_dir = self.drift_root / "src" / "matching_os_pkg"

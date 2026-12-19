@@ -2146,7 +2146,14 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
                 {"test": {"suffix": "t", "render_command": "cmd", "input_file": "."}},
                 base_dir=dummy_base,
             )
-        self.assertIn("cannot be the base directory itself", str(ctx.exception))
+        self.assertIn("cannot be '.' or empty", str(ctx.exception))
+
+        with self.assertRaises(ConfigError) as ctx_self:
+            RenderEngineRegistry.from_dict(
+                {"test": {"suffix": "t", "render_command": "cmd", "input_file": dummy_base.as_posix()}},
+                base_dir=dummy_base,
+            )
+        self.assertIn("cannot be the base directory itself", str(ctx_self.exception))
 
         # Valid relative input_file inside base_dir
         valid_reg = RenderEngineRegistry.from_dict(
@@ -2172,13 +2179,18 @@ class TestRenderEngineAndWorkspaceTemplate(unittest.TestCase):
         with self.assertRaises(ConfigError):
             RenderEngineConfig.from_dict("bad", "not_a_dict", base_dir=dummy_base)
 
-        # RenderEngineConfig preserves Path identity; RenderEngineConfig.create normalizes empty/dot/list inputs
+        # RenderEngineConfig preserves Path identity; rejects empty/dot input_file in both direct and create()
         explicit_path = Path("input.env")
         eng_with_path = RenderEngineConfig(name="p", input_file=explicit_path, suffix="p", render_command=("cmd",))
         self.assertIs(eng_with_path.input_file, explicit_path)
-        self.assertIsNone(RenderEngineConfig.create(name="p", input_file=Path("."), suffix="p", render_command=["cmd"]).input_file)
-        self.assertIsNone(RenderEngineConfig.create(name="p", input_file="", suffix="p", render_command=["cmd"]).input_file)
-        self.assertIsNone(RenderEngineConfig.create(name="p", input_file="  .  ", suffix="p", render_command=["cmd"]).input_file)
+        for bad_input in (Path("."), "", "   ", ".", "  .  "):
+            with self.subTest(bad_input=bad_input):
+                with self.assertRaises(ConfigError):
+                    RenderEngineConfig.create(name="p", input_file=bad_input, suffix="p", render_command=["cmd"])
+                with self.assertRaises(ConfigError):
+                    RenderEngineOverride.create(name="p", input_file=bad_input)
+        with self.assertRaises(ConfigError):
+            RenderEngineConfig(name="p", input_file=Path("."), suffix="p", render_command=("cmd",))
         with self.assertRaises(ConfigError):
             RenderEngineConfig(name="p", input_file="", suffix="p", render_command=("cmd",))  # type: ignore[arg-type]
 
@@ -4342,9 +4354,21 @@ class TestSecretsConfig(unittest.TestCase):
         self.assertEqual(SecretsConfig.from_dict(None), default_cfg)
         self.assertEqual(SecretsConfig.from_dict({}), default_cfg)
         self.assertEqual(
-            SecretsConfig.from_dict({"decrypt_command": "  ", "secrets_file": "", "key_file": "."}),
+            SecretsConfig.from_dict({"decrypt_command": "  ", "secrets_file": "", "key_file": "   "}),
             default_cfg,
         )
+        for bad_secrets in (
+            {"secrets_file": "."},
+            {"key_file": "."},
+            {"key_file": Path(".")},
+        ):
+            with self.subTest(bad_secrets=bad_secrets):
+                with self.assertRaises(ConfigError):
+                    SecretsConfig.from_dict(bad_secrets)
+        with self.assertRaises(ConfigError):
+            SecretsConfig(secrets_file=Path("."))
+        with self.assertRaises(ConfigError):
+            SecretsConfig(key_file=Path("."))
 
         # 2. String and list decrypt_command parsing
         self.assertEqual(parse_decrypt_command(None), [])
@@ -4436,23 +4460,40 @@ class TestSecretsConfig(unittest.TestCase):
             parse_optional_config_path,
         )
 
-        # 1. parse_config_path with defaults, expansion, and errors
+        # 1. parse_config_path with defaults, expansion, empty/dot guards, and errors
         self.assertEqual(parse_config_path(None, "src_dir", default=Path("src")), Path("src"))
         self.assertEqual(parse_config_path("  custom/dir  ", "src_dir"), Path("custom/dir"))
         self.assertEqual(
             parse_config_path("~/my_dir", "target_dir", expand=True),
             Path("~/my_dir").expanduser(),
         )
+        self.assertEqual(parse_config_path(".", "source_directory", allow_dot=True), Path("."))
+        self.assertEqual(parse_config_path(Path("."), "source_directory", allow_dot=True), Path("."))
+        for bad_val in (None, 123, "", "   ", ".", " . ", Path(".")):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ConfigError):
+                    parse_config_path(bad_val, "required_path")
+        # Even with allow_dot=True, empty strings are rejected
         with self.assertRaises(ConfigError):
-            parse_config_path(None, "required_path")
-        with self.assertRaises(ConfigError):
-            parse_config_path(123, "bad_path")
+            parse_config_path("", "source_directory", allow_dot=True)
+        with patch.dict(os.environ, {"DRIFT_EMPTY_PATH_VAR": ""}):
+            with self.assertRaises(ConfigError):
+                parse_config_path("$DRIFT_EMPTY_PATH_VAR", "target_dir", expand=True, allow_dot=False)
 
-        # 2. parse_optional_config_path with dot_as_none, expansion, and base_dir containment
+        # 2. parse_optional_config_path with empty_as_none, allow_dot, expansion, and base_dir containment
         self.assertIsNone(parse_optional_config_path(None, "opt_path"))
-        self.assertIsNone(parse_optional_config_path("", "opt_path", dot_as_none=True))
-        self.assertIsNone(parse_optional_config_path(".", "opt_path", dot_as_none=True))
-        self.assertEqual(parse_optional_config_path(".", "opt_path", dot_as_none=False), Path("."))
+        self.assertIsNone(parse_optional_config_path("", "opt_path", empty_as_none=True))
+        self.assertIsNone(parse_optional_config_path("   ", "opt_path", empty_as_none=True))
+        self.assertEqual(parse_optional_config_path(".", "opt_path", allow_dot=True), Path("."))
+        for bad_opt in ("", "   ", ".", Path(".")):
+            with self.subTest(bad_opt=bad_opt):
+                with self.assertRaises(ConfigError):
+                    parse_optional_config_path(bad_opt, "opt_path")
+        # empty_as_none=True still rejects literal "." and Path(".")
+        for bad_dot in (".", "  .  ", Path(".")):
+            with self.subTest(bad_dot=bad_dot):
+                with self.assertRaises(ConfigError):
+                    parse_optional_config_path(bad_dot, "opt_path", empty_as_none=True)
 
         base = Path("/tmp/drift_base_test").resolve()
         self.assertEqual(
@@ -4475,7 +4516,6 @@ class TestSecretsConfig(unittest.TestCase):
             parse_optional_config_path(
                 ".",
                 "input_file",
-                dot_as_none=False,
                 base_dir=base,
                 must_be_inside_base=True,
             )
@@ -6584,6 +6624,208 @@ class TestValidateOnConstruction(unittest.TestCase):
                     "input_file must be an absolute Path or relative path for render engine 'test'",
                     str(cm_part.exception),
                 )
+
+    def test_option_a_empty_and_dot_path_rejection_and_guard_alignment(self) -> None:
+        """Verifies Option A empty/dot path rejections, portable tier dir anchors, and validate() guard alignment."""
+        custom_target = Path("/custom_ws_target").resolve()
+        ws = WorkspaceConfig(
+            Path("/workspace").resolve(),
+            workspace=WorkspaceSectionConfig(default_target_directory=custom_target),
+        )
+
+        # 1. Omitted target_directory inherits custom workspace default_target_directory
+        pkg_inherited = PackageConfig.from_dict({"package": {"name": "demo"}}, package_name="demo", workspace_config=ws)
+        self.assertEqual(pkg_inherited.package.target_directory, custom_target)
+        self.assertEqual(pkg_inherited.ctx.target_dir, custom_target)
+
+        # 2. Explicit target_directory / target_directory_windows / hook_file / source_directory empty or '.' rejections
+        for bad_pkg_table in (
+            {"target_directory": ""},
+            {"target_directory": "   "},
+            {"target_directory": "."},
+            {"target_directory": Path(".")},
+            {"target_directory_windows": ""},
+            {"target_directory_windows": "."},
+            {"target_directory_windows": Path(".")},
+            {"source_directory": ""},
+            {"source_directory": "   "},
+            {"hook_file": ""},
+            {"hook_file": "."},
+            {"hook_file": Path(".")},
+        ):
+            with self.subTest(bad_pkg_table=bad_pkg_table):
+                with self.assertRaises(ConfigError):
+                    PackageConfig.from_dict({"package": bad_pkg_table}, package_name="demo", workspace_config=ws)
+
+        # 3. Direct canonical model validate() guards align with docstrings
+        with self.assertRaises(ConfigError):
+            PackageSectionConfig(name="demo", target_directory=Path("."))
+        with self.assertRaises(ConfigError):
+            make_test_package_context("demo", drift_root=ws.drift_root, target_dir=Path("."))
+        with self.assertRaises(ConfigError):
+            WorkspaceSectionConfig(hook_file=Path("."))
+        with self.assertRaises(ConfigError):
+            PackageDependency(name="  zsh  ")
+        with self.assertRaises(ConfigError):
+            PackageDependency(name="zsh ")
+        self.assertEqual(PackageDependency(name="zsh").name, "zsh")
+
+        # 4. WorkspaceSectionConfig.from_dict rejects Windows-anchored tier directories even on POSIX
+        for bad_tier in ("C:/abs_src", r"\rooted_src", "C:rel_src"):
+            with self.subTest(bad_tier=bad_tier):
+                with self.assertRaises(ConfigError):
+                    WorkspaceSectionConfig.from_dict({"source_directory": bad_tier})
+
+    def test_cross_os_foreign_package_paths_and_hooks(self) -> None:
+        """Verifies OS-excluded packages validate foreign path syntax cleanly without crashing host Path binding."""
+        custom_target = Path("/custom_ws_target").resolve()
+        ws = WorkspaceConfig(
+            Path("/workspace").resolve(),
+            workspace=WorkspaceSectionConfig(default_target_directory=custom_target),
+        )
+
+        # 1. Linux-only package loaded on Windows (simulated via sys.platform='win32')
+        linux_pkg_data = {
+            "package": {
+                "name": "systemd_units",
+                "target_directory": "/etc/systemd/system",
+                "hook_file": "/opt/hooks/systemd.py",
+                "requirements": {"os": "linux"},
+            },
+            "hooks": {
+                "post_install": "/usr/bin/systemctl daemon-reload",
+                "custom": {"reload": "/usr/bin/systemctl reload demo"},
+            },
+        }
+        with patch.object(sys, "platform", "win32"):
+            pkg_win = PackageConfig.from_dict(linux_pkg_data, package_name="systemd_units", workspace_config=ws)
+            self.assertEqual(pkg_win.package.target_directory, custom_target)
+            self.assertIsNone(pkg_win.package.hook_file)
+            self.assertEqual(len(pkg_win.hooks.specs), 0)
+            self.assertIn("Host OS 'windows'", pkg_win.hooks.host_os_mismatch_reason or "")
+            ok, reason = pkg_win.requirements.check_requirements(facts={"drift_os": "windows"})
+            self.assertFalse(ok)
+            self.assertIn("windows", reason or "")
+
+            # Fail-fast guards prevent accidental use of unbound placeholders or hooks on excluded OS
+            with self.assertRaises(ConfigError) as cm_target:
+                pkg_win.get_target_directory()
+            self.assertIn("Host OS 'windows' not in required list", str(cm_target.exception))
+            with self.assertRaises(ConfigError) as cm_trigger:
+                pkg_win.hooks.trigger("post_install")
+            self.assertIn("Host OS 'windows' not in required list", str(cm_trigger.exception))
+            with self.assertRaises(ConfigError) as cm_missing:
+                pkg_win.hooks.check_missing_hooks()
+            self.assertIn("Host OS 'windows' not in required list", str(cm_missing.exception))
+
+            # PackageHooks.validate() rejects empty/non-str host_os_mismatch_reason or bound specs alongside mismatch reason
+            with self.assertRaises(ConfigError):
+                PackageHooks(ctx=pkg_win.ctx, host_os_mismatch_reason="   ")
+            with self.assertRaises(ConfigError):
+                PackageHooks(ctx=pkg_win.ctx, host_os_mismatch_reason=123)  # type: ignore[arg-type]
+            valid_spec = HookSpec.create(
+                hook_name="post_install",
+                commands=(
+                    HookCommand(
+                        raw="echo hi",
+                        args=("hi",),
+                        kind=HookCommandKind.SYSTEM_BINARY,
+                        tier=PackageTier.SOURCE,
+                        ctx=pkg_win.ctx,
+                        cwd=pkg_win.ctx.source_dir,
+                        binary_name="echo",
+                    ),
+                ),
+                tier=PackageTier.SOURCE,
+                timeout=None,
+                is_fatal=True,
+                preflight_check=True,
+                ctx=pkg_win.ctx,
+            )
+            with self.assertRaises(ConfigError):
+                PackageHooks.create(
+                    ctx=pkg_win.ctx,
+                    specs={"post_install": valid_spec},
+                    host_os_mismatch_reason="Host OS 'windows' not in required list: ('linux',)",
+                )
+
+            # Genuine syntax/config errors on the same Linux-only package still fail on Windows
+            for bad_data in (
+                {
+                    "package": {"target_directory": "", "requirements": {"os": "linux"}},
+                },
+                {
+                    "package": {"target_directory": ".", "requirements": {"os": "linux"}},
+                },
+                {
+                    "package": {"target_directory_windows": "C:bad_rel", "requirements": {"os": "linux"}},
+                },
+                {
+                    "package": {"requirements": {"os": "linux"}},
+                    "hooks": {"post_install": "../escape.sh"},
+                },
+                {
+                    "package": {"requirements": {"os": "linux"}},
+                    "hooks": {"unknown_hook_key": "echo hi"},
+                },
+                {
+                    "package": {"requirements": {"os": "linux"}},
+                    "hooks": {"windows": {"post_install": "/posix_in_win_table.sh"}},
+                },
+            ):
+                with self.subTest(bad_linux_pkg_on_win=bad_data):
+                    with self.assertRaises(ConfigError):
+                        PackageConfig.from_dict(bad_data, package_name="systemd_units", workspace_config=ws)
+
+            # PackageRequirements predicate distinguishes valid POSIX absolute vs broken Windows paths on Windows
+            linux_reqs = PackageRequirements(os=("linux",))
+            self.assertTrue(
+                linux_reqs.check_foreign_os_path_is_inactive_absolute("/etc/systemd", "target_directory", host_os="windows")
+            )
+            self.assertFalse(
+                linux_reqs.check_foreign_os_path_is_inactive_absolute("C:bad", "target_directory", host_os="windows")
+            )
+            self.assertFalse(
+                linux_reqs.check_foreign_os_path_is_inactive_absolute(r"\bad", "target_directory", host_os="windows")
+            )
+
+        # 2. Windows-only package loaded on POSIX (simulated via sys.platform='linux')
+        win_pkg_data = {
+            "package": {
+                "name": "win_service",
+                "target_directory": "C:/ProgramData/MyApp",
+                "hook_file": "C:/tools/configure_pkg.py",
+                "requirements": {"os": "windows"},
+            },
+            "hooks": {
+                "post_install": "C:/Windows/System32/cmd.exe /c echo ok",
+            },
+        }
+        with patch.object(sys, "platform", "linux"):
+            pkg_posix = PackageConfig.from_dict(win_pkg_data, package_name="win_service", workspace_config=ws)
+            self.assertEqual(pkg_posix.package.target_directory, custom_target)
+            self.assertIsNone(pkg_posix.package.hook_file)
+            self.assertEqual(len(pkg_posix.hooks.specs), 0)
+
+            # Invalid Windows paths (State 2) on a Windows-only package still raise ConfigError on POSIX
+            for bad_win_data in (
+                {"package": {"target_directory": "/posix_rooted_bad", "requirements": {"os": "windows"}}},
+                {"package": {"target_directory": "C:drive_rel_bad", "requirements": {"os": "windows"}}},
+                {"package": {"hook_file": "C:drive_rel_hook.py", "requirements": {"os": "windows"}}},
+                {"package": {"requirements": {"os": "windows"}}, "hooks": {"post_install": "C:bad_hook.bat"}},
+            ):
+                with self.subTest(bad_win_pkg_on_posix=bad_win_data):
+                    with self.assertRaises(ConfigError):
+                        PackageConfig.from_dict(bad_win_data, package_name="win_service", workspace_config=ws)
+
+            # POSIX-peer package (os='darwin' on Linux) preserves valid PosixPath directly without placeholder swap
+            darwin_pkg = PackageConfig.from_dict(
+                {"package": {"target_directory": "/Library/Application Support/Demo", "requirements": {"os": "darwin"}}},
+                package_name="mac_app",
+                workspace_config=ws,
+            )
+            self.assertEqual(darwin_pkg.package.target_directory, Path("/Library/Application Support/Demo"))
+            self.assertEqual(len(darwin_pkg.hooks.specs), 0)
 
 
 if __name__ == "__main__":

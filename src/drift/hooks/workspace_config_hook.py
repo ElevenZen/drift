@@ -29,9 +29,10 @@ from ..core.constants import (
 )
 from ..core.exceptions import ConfigError
 from ..utils.python_hook_utils import execute_python_hook
-from ..utils.config_utils import get_nested_from
+from ..utils.config_utils import get_nested_from, parse_config_path
 from ..utils.env_utils import get_env_value, merge_env_dicts
 from ..utils.func_utils import when_none
+from ..utils.path_utils import as_posix, resolve_hybrid_path
 
 logger = logging.getLogger(__name__)
 
@@ -171,17 +172,21 @@ def apply_workspace_hook(
         if not hook_path.is_file():
             return config_dict
     else:
-        from ..utils.path_utils import resolve_hybrid_path
-
+        parsed_hook = parse_config_path(
+            custom_hook,
+            "hook_file",
+            allow_dot=False,
+            context="under [workspace]",
+        )
         hook_path = resolve_hybrid_path(
-            Path(custom_hook),
+            parsed_hook,
             drift_root / CONFIG_DIR_NAME,
             field_desc="Configured workspace hook_file",
             error_cls=ConfigError,
         )
         if not hook_path.is_file():
             raise ConfigError(
-                f"Configured workspace hook_file '{custom_hook}' not found at '{hook_path.as_posix()}'."
+                f"Configured workspace hook_file '{as_posix(custom_hook)}' not found at '{hook_path.as_posix()}'."
             )
 
     # hook_path is a valid file; execute the hook with context
@@ -197,13 +202,19 @@ def apply_workspace_hook(
             SecretsConfig.from_dict(config_dict.get("secrets", {})),
         ),
     )
-    raw_secrets = get_nested_from(config_dict, "env.secrets", default={})
-    raw_overrides = get_nested_from(config_dict, "env.override", default={})
+    raw_secrets = get_nested_from(config_dict, "env.secrets", default={}, is_table=True)
+    raw_overrides = get_nested_from(config_dict, "env.override", default={}, is_table=True)
     # 6-Tier Precedence: Tier 1 overrides > Tier 2 facts > Tier 3 ambient os.environ > Tier 4 secrets
     real_env = merge_env_dicts(resolved_secrets, raw_secrets, os.environ, system_facts, raw_overrides)
 
-    source_dir_name = get_nested_from(config_dict, "workspace.source_directory", default="src")
-    source_path = drift_root / source_dir_name
+    source_dir_rel = parse_config_path(
+        get_nested_from(config_dict, "workspace.source_directory"),
+        "source_directory",
+        default=Path("src"),
+        allow_dot=False,
+        context="under [workspace]",
+    )
+    source_path = drift_root / source_dir_rel
 
     context = WorkspaceHookContext(
         config=config_dict,

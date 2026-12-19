@@ -334,6 +334,7 @@ class PackageHooks(AlwaysTruthy):
     ctx: PackageContext = field(repr=False)
     specs: Mapping[str, HookSpec] = field(default_factory=lambda: MappingProxyType({}))
     tier: PackageTier = PackageTier.SOURCE
+    host_os_mismatch_reason: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.validate()
@@ -344,6 +345,7 @@ class PackageHooks(AlwaysTruthy):
         ctx: PackageContext,
         specs: Mapping[str, HookSpec] = MappingProxyType({}),
         tier: PackageTier = PackageTier.SOURCE,
+        host_os_mismatch_reason: Optional[str] = None,
     ) -> "PackageHooks":
         """Aligns rebindable HookSpecs to `(ctx, tier)`, wraps `specs` in `MappingProxyType`, and constructs `PackageHooks`."""
         if not isinstance(specs, Mapping):
@@ -370,6 +372,7 @@ class PackageHooks(AlwaysTruthy):
             ctx=ctx,
             specs=aligned_specs,
             tier=tier,
+            host_os_mismatch_reason=host_os_mismatch_reason,
         )
 
     def with_context(self, new_ctx: PackageContext, tier: Optional[PackageTier] = None) -> "PackageHooks":
@@ -488,12 +491,27 @@ class PackageHooks(AlwaysTruthy):
     def validate(self) -> None:
         """Validates canonical PackageHooks registry invariants:
         - `ctx` must be a `PackageContext`, `tier` a `PackageTier`, and `specs` an immutable `MappingProxyType`.
+        - `host_os_mismatch_reason` must be `None` or a non-empty `str`; when set, `specs` must be empty
+          (OS-incompatible hooks are never bound for host execution).
         - Every registry entry must be a self-validated `HookSpec` keyed by `spec.hook_name`, with `spec.ctx == self.ctx`,
           `spec.tier == self.tier`, and every `HookCommand.tier == self.tier`.
         Collects all independent violations and raises ConfigError.
         """
         ctx_ok = isinstance(self.ctx, PackageContext)
         pkg_name = branch(ctx_ok, lambda: self.ctx.package_name, lambda: "<unknown>")
+        mismatch_reason_err = choose(
+            self.host_os_mismatch_reason is not None
+            and (not isinstance(self.host_os_mismatch_reason, str) or not self.host_os_mismatch_reason.strip()),
+            f"host_os_mismatch_reason must be None or a non-empty string for package '{pkg_name}'.",
+            None,
+        )
+        mismatch_specs_err = choose(
+            self.host_os_mismatch_reason is not None
+            and isinstance(self.specs, MappingProxyType)
+            and bool(self.specs),
+            f"OS-incompatible PackageHooks cannot hold bound specs for package '{pkg_name}'.",
+            None,
+        )
         base_errs = (
             *check_field_types(self, (("ctx", PackageContext),)),
             *check_field_types(self, (("tier", PackageTier),), context=f"for package '{pkg_name}'"),
@@ -502,6 +520,8 @@ class PackageHooks(AlwaysTruthy):
                 f"specs must be an immutable MappingProxyType for package '{pkg_name}'.",
                 None,
             ),
+            mismatch_reason_err,
+            mismatch_specs_err,
         )
         entry_errs: Tuple[str, ...] = branch(
             isinstance(self.specs, MappingProxyType) and ctx_ok and isinstance(self.tier, PackageTier),
@@ -525,6 +545,14 @@ class PackageHooks(AlwaysTruthy):
         if errors:
             raise ConfigError("\n".join(errors))
 
+    def _assert_host_os_compatible(self, operation: str) -> None:
+        """Raises ConfigError if these hooks belong to an OS-incompatible package."""
+        if self.host_os_mismatch_reason is not None:
+            raise ConfigError(
+                f"Cannot {operation} for package '{self.package_name}': {self.host_os_mismatch_reason}.",
+                packages=[self.package_name],
+            )
+
     @classmethod
     def from_dict(
         cls,
@@ -532,6 +560,7 @@ class PackageHooks(AlwaysTruthy):
         ctx: PackageContext,
         tier: PackageTier = PackageTier.SOURCE,
         default_timeout: Optional[float] = None,
+        host_os_mismatch_reason: Optional[str] = None,
     ) -> "PackageHooks":
         """Parses, validates, and resolves a tier-bound PackageHooks instance from a `[hooks]` dictionary."""
         if not isinstance(ctx, PackageContext):
@@ -544,8 +573,15 @@ class PackageHooks(AlwaysTruthy):
 
         return cls.create(
             ctx=ctx,
-            specs=compile_hook_specs_from_dict(data, ctx=ctx, tier=tier, default_timeout=default_timeout),
+            specs=compile_hook_specs_from_dict(
+                data,
+                ctx=ctx,
+                tier=tier,
+                default_timeout=default_timeout,
+                bind_host_commands=(host_os_mismatch_reason is None),
+            ),
             tier=tier,
+            host_os_mismatch_reason=host_os_mismatch_reason,
         )
 
     # -------------------------------------------------------------------------
@@ -568,6 +604,7 @@ class PackageHooks(AlwaysTruthy):
         eff_tier = when_none(tier, self.tier)
         if not isinstance(eff_tier, PackageTier):
             raise ConfigError(f"tier must be a PackageTier instance, got {type(eff_tier).__name__}")
+        self._assert_host_os_compatible(f"trigger hook '{hook_name}'")
         spec = self.get(hook_name)
         if spec is None:
             return HookResult.skipped(
@@ -698,6 +735,7 @@ class PackageHooks(AlwaysTruthy):
                 may be satisfied by files present in the package payload of the active tier.
         """
         from ..utils.env_utils import get_env_path_value
+        self._assert_host_os_compatible("inspect hooks")
         effective_path = get_env_path_value(self.ctx.env_resolve.impact.full_env())
 
         target_specs: Sequence[HookSpec] = branch(

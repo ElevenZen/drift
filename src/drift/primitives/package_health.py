@@ -30,6 +30,7 @@ Pipeline Architecture:
                   -> PackageHealthStatus.ERROR (prompting 'drift repair'); otherwise maps
                   SOURCE -> NO_HOOK and RENDER/INSTALL -> NOT_INSTALLED
             - Loads PackageConfig.from_tier (parse failure -> PackageHealthStatus.ERROR)
+            - Returns PackageHealthStatus.SKIPPED when [package.requirements] os excludes host OS
             - Returns PackageHealthStatus.NO_HOOK when pkg_config.hooks.health is None
             - Applies timeout_override via parse_hook_timeout + spec.with_timeout and dispatches execution:
                 * PackageTier.SOURCE  -> execute_source_hook_spec (renders on-the-fly with render_cache)
@@ -226,6 +227,14 @@ def run_one_package_health_probe(
             package=pkg,
             status=PackageHealthStatus.ERROR,
             error_message=f"Failed to parse package configuration: {e}",
+        )
+
+    mismatch_reason = pkg_config.requirements.format_os_mismatch_reason()
+    if mismatch_reason is not None:
+        return PackageHealthResult(
+            package=pkg,
+            status=PackageHealthStatus.SKIPPED,
+            error_message=mismatch_reason,
         )
 
     spec = pkg_config.hooks.health

@@ -576,6 +576,24 @@ def configure_workspace(context):
         self.assertTrue(transformed["__hostname_non_empty"])
         self.assertTrue(transformed["__user_non_empty"])
 
+    def test_apply_workspace_hook_rejects_malformed_env_tables_and_paths_with_config_error(self) -> None:
+        """Malformed env.secrets/env.override/hook_file/source_directory raise ConfigError instead of AttributeError/TypeError."""
+        self._write_hook("    pass\n")
+
+        for bad_cfg in (
+            {"env": {"secrets": "not_a_table"}},
+            {"env": {"override": ["not", "a", "table"]}},
+            {"workspace": {"hook_file": ""}},
+            {"workspace": {"hook_file": "."}},
+            {"workspace": {"hook_file": 123}},
+            {"workspace": {"source_directory": 123}},
+            {"workspace": {"source_directory": ""}},
+            {"workspace": {"source_directory": "."}},
+        ):
+            with self.subTest(bad_cfg=bad_cfg):
+                with self.assertRaises(ConfigError):
+                    apply_workspace_hook(self.drift_root, bad_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

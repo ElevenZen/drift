@@ -516,6 +516,33 @@ def configure_package(context):
         self.assertEqual(cfg.env_resolve.current.override.get("INJECTED_API_KEY"), "my_secret_key")
         self.assertEqual(cfg.env_resolve.effective.override.get("INJECTED_API_KEY"), "my_secret_key")
 
+    def test_resolve_package_hook_path_rejects_empty_dot_and_skips_foreign_os_absolute(self) -> None:
+        """Verifies resolve_package_hook_path rejects empty/dot/non-str values and skips inactive foreign-OS absolute paths."""
+        import sys
+        from unittest.mock import patch
+
+        pkg_dir = self.drift_root / "src" / "pkg1"
+
+        for bad_hook in ("", "   ", ".", Path("."), 123):
+            with self.subTest(bad_hook=bad_hook):
+                with self.assertRaises(ConfigError):
+                    resolve_package_hook_path(pkg_dir, {"package": {"hook_file": bad_hook}})
+
+        with patch.object(sys, "platform", "win32"):
+            self.assertIsNone(
+                resolve_package_hook_path(
+                    pkg_dir,
+                    {"package": {"hook_file": "/opt/linux_only/pkg.py", "requirements": {"os": "linux"}}},
+                )
+            )
+        with patch.object(sys, "platform", "linux"):
+            self.assertIsNone(
+                resolve_package_hook_path(
+                    pkg_dir,
+                    {"package": {"hook_file": "C:/tools/win_only/pkg.py", "requirements": {"os": "windows"}}},
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

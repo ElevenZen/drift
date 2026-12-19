@@ -57,6 +57,6 @@ timeout = 15
 4. **Sudo Privileges**: Health probes always execute in user space without `sudo` elevation for safety and predictability.
 5. **Status & Exit Code Evaluation**:
    - `HEALTHY`: Probe exited `0`.
-   - `NO_HOOK` / `NOT_INSTALLED`: Skipped benignly (does not fail the command).
+   - `NO_HOOK` / `SKIPPED` / `NOT_INSTALLED`: Skipped benignly (does not fail the command).
    - `UNHEALTHY` (non-zero exit), `TIMEOUT` (probe exceeded timeout), `MISSING_HOOK` (configured health script/binary missing), or `ERROR` (invalid/legacy tier config): Counted as unhealthy/failed.
    - The overall `drift health` command exits with `0` if zero packages fail, and **`6` (`ExitCode.HEALTH_CHECK_FAILED`)** if any package reports `UNHEALTHY`, `TIMEOUT`, `MISSING_HOOK`, or `ERROR`.

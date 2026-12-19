@@ -46,14 +46,6 @@ These items represent redundant compute or disk-write passes discovered during p
 2. **Shared 3-State Path & Non-String Sequence Validation Combinators**
    * **Location**: [`src/drift/utils/config_utils.py`](../src/drift/utils/config_utils.py), [`src/drift/config/package_context.py`](../src/drift/config/package_context.py), [`src/drift/config/package_config.py`](../src/drift/config/package_config.py), [`src/drift/config/secrets_config.py`](../src/drift/config/secrets_config.py), [`src/drift/config/render_engine_config.py`](../src/drift/config/render_engine_config.py), [`src/drift/config/workspace_config.py`](../src/drift/config/workspace_config.py), [`src/drift/models/install_models.py`](../src/drift/models/install_models.py)
    * **Planned Cleanup**: Add `check_path_fields(...)` (supporting strict-absolute, non-partially-anchored, relative-only, and non-`.` modes) and `check_non_string_sequence(...)` to `config_utils.py`, migrating the 6 model validators alongside `check_bool_fields` and `check_field_types`.
-3. **Low-Frequency Config & Path Edge Cases**
-   * **Cross-OS Linux-Only Package Paths on Windows** ([`package_config.py`](../src/drift/config/package_config.py), [`hook_models.py`](../src/drift/config/hook_models.py)): A Linux-only package (`[package.requirements] os = "linux"`) declaring POSIX absolute `target_directory = "/etc/..."` or `/usr/bin/...` without Windows overrides fails 3-state partially-anchored validation on Windows during `PackageConfig.from_dict()` before `evaluate_requirements()` can skip the package. Evaluate evaluating `[package.requirements]` or deferring host-OS path anchor validation for mismatched-OS packages.
-   * **Explicit `target_directory = ""` / `"."` Fallback** ([`package_config.py`](../src/drift/config/package_config.py)): Align explicit empty/dot `target_directory` with `workspace_config.default_target_path` instead of `~` when the workspace customizes `default_target_directory`.
-   * **Minor Docstring / Guard Cleanups**:
-     * [`package_config.py`](../src/drift/config/package_config.py) (`PackageDependency.validate`) & [`package_context.py`](../src/drift/config/package_context.py) (`PackageContext.validate`): align trimmed-name and non-`.` `target_dir` checks with their docstrings.
-     * [`workspace_config_hook.py`](../src/drift/hooks/workspace_config_hook.py): pass `is_table=True` when reading `env.secrets` / `env.override` so malformed non-table values raise `ConfigError` rather than `AttributeError`.
-     * [`path_utils.py`](../src/drift/utils/path_utils.py): reject `norm.startswith("/")` inside `check_is_confined_relative_path` so POSIX handles leading backslashes (`\foo`) symmetrically with Windows.
-     * [`hook_table_parser.py`](../src/drift/config/hook_table_parser.py): clean up remaining historical alias wording in internal function docstrings.
 
 ---
 

@@ -301,7 +301,7 @@ class _PartialHookEntry:
 
     @property
     def has_command(self) -> bool:
-        """Returns True if `command`/`commands` (or a shorthand value) was explicitly provided on this entry."""
+        """Returns True if `command` (or a shorthand value) was explicitly provided on this entry."""
         return self.commands is not None
 
     @property
@@ -765,14 +765,24 @@ def compile_hook_specs_from_dict(
     ctx: PackageContext,
     tier: PackageTier = PackageTier.SOURCE,
     default_timeout: Optional[float] = None,
+    bind_host_commands: bool = True,
 ) -> Dict[str, HookSpec]:
-    """Validates `[hooks]`, applies platform overrides, and compiles active entries into `HookSpec`s."""
+    """Validates `[hooks]`, applies platform overrides, and compiles active entries into `HookSpec`s.
+
+    When `bind_host_commands=False` (used for packages whose `[package.requirements] os`
+    explicitly excludes the running host OS), full cross-OS syntax validation still runs
+    via `_parse_validated_hook_table`, but host-bound `HookSpec` promotion is skipped so
+    foreign absolute script paths (e.g. POSIX `/usr/bin/...` on Windows) do not fail
+    host-OS `Path` binding before `evaluate_requirements()` skips the package.
+    """
     if not check_is_valid_hook_timeout(default_timeout):
         raise ConfigError(
             f"default_timeout must be a positive finite float or None for package '{ctx.package_name}', "
             f"got {default_timeout!r}."
         )
     root_parsed, win_parsed = _parse_validated_hook_table(data, package_name=ctx.package_name)
+    if not bind_host_commands:
+        return {}
     effective_table = _resolve_effective_hook_table(root_parsed, win_parsed)
 
     effective_default_timeout: Optional[float] = choose(

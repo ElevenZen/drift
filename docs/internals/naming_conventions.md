@@ -73,7 +73,7 @@ Drift intentionally separates `state` from `status`:
 | `AdoptStatus` | [`adopt_models.py`](../../src/drift/models/adopt_models.py) | `UP_TO_DATE`, `SUCCESS`, `PARTIAL`, `SKIPPED`, `FAILED` |
 | `ItemAdoptOutcome` | [`adopt_models.py`](../../src/drift/models/adopt_models.py) | `ADOPTED`, `SKIPPED`, `CONFLICT` |
 | `ComponentStatus` | [`workspace_models.py`](../../src/drift/models/workspace_models.py) | `GOOD`, `BROKEN`, `NOT_FOUND` |
-| `PackageHealthStatus` | [`workspace_models.py`](../../src/drift/models/workspace_models.py) | `HEALTHY`, `UNHEALTHY`, `TIMEOUT`, `MISSING_HOOK`, `NO_HOOK`, `NOT_INSTALLED`, `ERROR` |
+| `PackageHealthStatus` | [`workspace_models.py`](../../src/drift/models/workspace_models.py) | `HEALTHY`, `UNHEALTHY`, `TIMEOUT`, `MISSING_HOOK`, `NO_HOOK`, `SKIPPED`, `NOT_INSTALLED`, `ERROR` |
 | `PackageStatus` axes & `StatusResult.overall_status` | [`workspace_status.py`](../../src/drift/primitives/workspace_status.py) | `CLEAN`, `MODIFIED`, `DRIFTED`, `STAGED`, `NEW`, `ORPHAN`, `EMPTY`, `PENDING`, `UNKNOWN`, `BROKEN` |
 | `FileActionType` | [`file_action.py`](../../src/drift/core/file_action.py) | `CREATE_SYMLINK`, `CREATE_COPY`, `CREATE_KEEP_FILE`, `UPDATE_COPY`, `UPDATE_PERMISSION`, `ENSURE_DIR`, `SKIP_IDENTICAL`, `RENDER_ITEM`, `WRITE_CONFIG`, `WRITE_CACHE`, `BACKUP_OVERWRITE`, `BACKUP_PRUNE`, `DELETE_ITEM`, `DELETE_TREE`, `INFO_MESSAGE` |
 

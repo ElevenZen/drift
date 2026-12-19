@@ -62,12 +62,13 @@ def parse_decrypt_command(raw_cmd: Any) -> List[str]:
 
 
 def _parse_secrets_path(raw_val: Optional[Union[Path, str]], field_name: str) -> Optional[Path]:
-    """Normalizes an optional [secrets] path field with tilde/env expansion and '.' -> None."""
+    """Normalizes an optional [secrets] path field with tilde/env expansion, allowing '' as unset while rejecting '.'."""
     return parse_optional_config_path(
         raw_val,
         field_name=field_name,
         expand=True,
-        dot_as_none=True,
+        empty_as_none=True,
+        allow_dot=False,
         context="under [secrets]",
     )
 
@@ -78,6 +79,8 @@ def _check_secrets_path_field(val: Any, field_name: str) -> Optional[str]:
         return None
     if not isinstance(val, Path):
         return f"{field_name} under [secrets] must be a Path, got {type(val).__name__}."
+    if val == Path("."):
+        return f"{field_name} under [secrets] cannot be '.' or empty."
     if check_is_partially_anchored_path(val):
         return f"{field_name} '{val.as_posix()}' under [secrets] must be a relative or valid absolute path."
     return None
@@ -152,7 +155,7 @@ class SecretsConfig(AlwaysTruthy):
     def validate(self) -> None:
         """Validates canonical SecretsConfig invariants:
         - `decrypt_command` must be a `tuple` of non-empty stripped `str` tokens.
-        - `secrets_file` and `key_file` must each be `None` or a non-partially-anchored `Path`.
+        - `secrets_file` and `key_file` must each be `None` or a non-`.` non-partially-anchored `Path`.
         - `secrets_file` is required when `%s` appears in `decrypt_command`; `key_file` is required when `%i` appears.
         Collects all independent violations and raises ConfigError.
         """
