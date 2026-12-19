@@ -51,7 +51,7 @@ Pipeline Architecture:
             - Precondition Guard: verifies resolved_match exists in src/
                 * On failure -> logs error (CONFLICT) or prompts _prompt_target_state_conflict_interactive
             - Non-Interactive (handle_modification_non_interactive):
-                * Clean patch -> patch_and_edit / copy_file + _sync_file_mode -> ADOPTED or CONFLICT
+                * Clean patch -> patch_and_edit / copy_file + copy_permissions -> ADOPTED or CONFLICT
                 * Conflicting patch -> patch_and_edit(..., accept_conflicts=True) if accept_conflicts else CONFLICT
             - Interactive (handle_modification_interactive):
                 * Conflicting patch -> _prompt_modification_conflict_interactive
@@ -102,12 +102,12 @@ from typing import Optional
 from ..config.render_engine_config import RenderEngineRegistry
 from ..core.constants import DRIFT_KEEP_FILE_NAME
 from ..models.adopt_models import AdoptPatch, ItemAdoptOutcome
-from ..utils.file_ops import copy_file
+from ..utils.file_inspect import is_concrete_dir
+from ..utils.file_ops import copy_file, copy_permissions
 from ..utils.func_utils import branch, choose, when_none
 from ..utils.path_utils import to_relative_posix
 from . import adopt_actions
 from .adopt_actions import (
-    _sync_file_mode,
     adopt_addition,
     adopt_deletion,
     adopt_rename,
@@ -461,7 +461,7 @@ def handle_single_deletion(
     """Handles drift reconciliation for a single file or directory deletion."""
     target_src = src_dir_to_render / rel_path
     return branch(
-        target_src.is_dir() and not target_src.is_symlink(),
+        is_concrete_dir(target_src),
         lambda: _handle_single_directory_deletion(
             render_engines=render_engines,
             src_dir_to_render=src_dir_to_render,
@@ -761,7 +761,7 @@ def handle_modification_non_interactive(
             )
         patch_from = _require_patch_from(patch_content)
         copy_file(patch_from, src_file)
-        _sync_file_mode(src_file, patch_from)
+        copy_permissions(patch_from, src_file)
         return ItemAdoptOutcome.ADOPTED
 
     if accept_conflicts:
@@ -849,7 +849,7 @@ def _prompt_static_modification_clean_interactive(
     if choice in ["1", "2"]:
         patch_from = _require_patch_from(patch_content)
         copy_file(patch_from, src_file)
-        _sync_file_mode(src_file, patch_from)
+        copy_permissions(patch_from, src_file)
         if choice == "2":
             try:
                 adopt_actions.launch_single_file_editor(src_file)

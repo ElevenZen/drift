@@ -16,7 +16,9 @@ Pipeline Architecture:
        - execute_delivery_actions dispatches each action to execute_single_action
          (rejecting render-only RENDER_ACTION_TYPES).
        - Backup actions delegate to backup_item -> _stash_existing_backup
-         (preserving prior backups under backup/<pkg>/wal/stash/).
+         (preserving prior backups under backup/<pkg>/wal/stash/) and
+         _backup_resolved_item (moving concrete directories child-by-child
+         without double-recursing through directory symlinks).
        - When context.wal_dir is configured, missing ancestor directories
          (_build_missing_dir_wal_actions -> _find_missing_dir_chain) and
          reversible operations are appended as JSON lines via _append_wal_actions.
@@ -48,6 +50,7 @@ Layers (ordered bottom-up by dependency):
 
     Layer 3: Backup Stashing, WAL Recording & Host Execution
         _stash_existing_backup(backup_dest, backup_package_dir, sudo) -> None
+        _backup_resolved_item(src, backup_dest, sudo) -> None
         backup_item(src, backup_dest, backup_package_dir, sudo, resolve_symlinks) -> None
         _find_missing_dir_chain(dst_path) -> List[Path]
         _build_missing_dir_wal_actions(dir_path, wal_dir, reason) -> List[FileAction]
@@ -76,9 +79,9 @@ from pathlib import Path
 from typing import Any, FrozenSet, Generic, List, Mapping, Optional, Sequence, TypeVar
 
 from .constants import BackupSubfolder, DirMode, WAL_ACTIONS_FILE_NAME
-from .folder_diff import compare_folders, list_folder_paths
+from .folder_diff import list_folder_paths
 from .serialization import SerializableModel
-from ..utils.file_inspect import is_concrete_dir
+from ..utils.file_inspect import is_concrete_dir, resolve_symlink_target
 from ..utils.file_ops import (
     copy_file,
     copy_permissions,
@@ -391,6 +394,32 @@ def _stash_existing_backup(
     move_tree(backup_dest, stash_dest, sudo, resolve_symlinks=False)
 
 
+def _backup_resolved_item(
+    src: Path,
+    backup_dest: Path,
+    sudo: bool,
+) -> None:
+    """Moves src to backup_dest, resolving non-broken symlinks and preserving directory structure.
+
+    Concrete directories are walked by direct children so symlink-to-directory entries
+    are moved atomically as a single item without recursing into them twice.
+    """
+    _, is_broken = resolve_symlink_target(src)
+
+    if is_broken:
+        move_tree(src, backup_dest, sudo, resolve_symlinks=False)
+        return
+
+    if not is_concrete_dir(src):
+        move_tree(src, backup_dest, sudo, resolve_symlinks=True)
+        return
+
+    ensure_dir(backup_dest, sudo=sudo)
+    for child in sorted(src.iterdir(), key=lambda p: p.name):
+        _backup_resolved_item(child, backup_dest / child.name, sudo)
+    remove_file_or_empty_dir(src, sudo)
+
+
 def backup_item(
     src: Path,
     backup_dest: Path,
@@ -412,38 +441,7 @@ def backup_item(
         move_tree(src, backup_dest, sudo, resolve_symlinks=False)
         return
 
-    diff = compare_folders(src, backup_dest, resolve_symlinks=True)
-
-    for rel_file in diff.added + diff.modified:
-        target_src = src / rel_file if rel_file != Path("") else src
-        target_dst = backup_dest / rel_file if rel_file != Path("") else backup_dest
-
-        if is_concrete_dir(target_src):
-            target_dst.mkdir(parents=True, exist_ok=True)
-            continue
-
-        is_broken = False
-        if target_src.is_symlink():
-            try:
-                if not target_src.resolve().exists():
-                    is_broken = True
-            except Exception:
-                is_broken = True
-
-        if is_broken:
-            move_tree(target_src, target_dst, sudo, resolve_symlinks=False)
-        else:
-            move_tree(target_src, target_dst, sudo, resolve_symlinks=True)
-
-    if is_concrete_dir(src):
-        empty_subdirs = sorted(
-            (p for p in src.rglob("*") if is_concrete_dir(p)),
-            key=lambda p: len(p.parts),
-            reverse=True,
-        )
-        for sub_dir in empty_subdirs:
-            remove_file_or_empty_dir(sub_dir, sudo)
-        remove_file_or_empty_dir(src, sudo)
+    _backup_resolved_item(src, backup_dest, sudo)
 
 
 # =============================================================================
@@ -517,7 +515,7 @@ def _undo_single_wal_action(
     sudo: bool = False,
 ) -> None:
     """Reverses a single executed WAL action on the host filesystem."""
-    if action.action_type in CREATE_ACTION_TYPES:
+    if action.action_type in CREATE_ACTION_TYPES or action.action_type == FileActionType.ENSURE_DIR:
         if action.dst_path and (action.dst_path.exists() or action.dst_path.is_symlink()):
             remove_file_or_empty_dir(action.dst_path, sudo)
 
@@ -526,13 +524,9 @@ def _undo_single_wal_action(
             ensure_dir(action.src_path.parent, sudo)
             if action.src_path.exists() or action.src_path.is_symlink():
                 remove_tree(action.src_path, sudo)
-            move_tree(action.dst_path, action.src_path, sudo, resolve_symlinks=False)
+            move_tree(action.dst_path, action.src_path, sudo, chown=False, resolve_symlinks=False)
             if pkg_backup_root.is_dir():
                 prune_empty_parents(action.dst_path.parent, pkg_backup_root)
-
-    elif action.action_type == FileActionType.ENSURE_DIR:
-        if action.dst_path and (action.dst_path.exists() or action.dst_path.is_symlink()):
-            remove_file_or_empty_dir(action.dst_path, sudo)
 
 
 def _restore_single_stash_path(
@@ -638,78 +632,70 @@ def execute_single_action(
 
     wal_entries_to_record: List[FileAction] = []
 
-    if isinstance(action, BackupFileAction):
-        logger.debug(f"   Backing up to: {action.dst_path}")
-        backup_item(
-            src=action.src_path,
-            backup_dest=action.dst_path,
-            backup_package_dir=action.backup_package_dir,
-            sudo=context.sudo,
-            resolve_symlinks=context.resolve_symlinks,
-        )
-        if action.action_type == FileActionType.BACKUP_PRUNE:
-            remove_file_or_empty_dir(action.src_path, context.sudo)
-        else:
-            remove_tree(action.src_path, context.sudo)
+    def _record_create_wal(dst_path: Path) -> None:
+        wal_entries_to_record.extend(_build_missing_dir_wal_actions(dst_path.parent, context.wal_dir))
         wal_entries_to_record.append(action)
 
-    elif action.action_type == FileActionType.ENSURE_DIR:
-        if action.dst_path:
-            if action.dst_path.is_symlink() or (action.dst_path.exists() and not action.dst_path.is_dir()):
-                raise NotADirectoryError(
-                    f"Cannot ensure directory '{action.dst_path}': path exists and is not a directory."
-                )
-            wal_entries_to_record.extend(
-                _build_missing_dir_wal_actions(action.dst_path, context.wal_dir, reason=action.reason)
+    try:
+        if isinstance(action, BackupFileAction):
+            logger.debug(f"   Backing up to: {action.dst_path}")
+            backup_item(
+                src=action.src_path,
+                backup_dest=action.dst_path,
+                backup_package_dir=action.backup_package_dir,
+                sudo=context.sudo,
+                resolve_symlinks=context.resolve_symlinks,
             )
-            dir_existed = action.dst_path.is_dir()
-            ensure_dir(action.dst_path, context.sudo)
-            if dir_existed:
-                logger.debug(action_line)
+            wal_entries_to_record.append(action)
+            if action.action_type == FileActionType.BACKUP_PRUNE:
+                remove_file_or_empty_dir(action.src_path, context.sudo)
             else:
-                logger.info(action_line)
+                remove_tree(action.src_path, context.sudo)
 
-    elif action.action_type == FileActionType.CREATE_SYMLINK:
-        if action.src_path and action.dst_path:
-            wal_entries_to_record.extend(
-                _build_missing_dir_wal_actions(action.dst_path.parent, context.wal_dir)
-            )
-            wal_entries_to_record.append(action)
-            relative_target = compute_relative_symlink_target(action.src_path, action.dst_path.parent)
-            create_symlink(relative_target, action.dst_path, context.sudo)
-
-    elif action.action_type in (FileActionType.CREATE_COPY, FileActionType.UPDATE_COPY):
-        if action.src_path and action.dst_path:
-            if action.action_type == FileActionType.CREATE_COPY:
+        elif action.action_type == FileActionType.ENSURE_DIR:
+            if action.dst_path:
                 wal_entries_to_record.extend(
-                    _build_missing_dir_wal_actions(action.dst_path.parent, context.wal_dir)
+                    _build_missing_dir_wal_actions(action.dst_path, context.wal_dir, reason=action.reason)
                 )
-                wal_entries_to_record.append(action)
-            copy_file(action.src_path, action.dst_path, context.sudo, follow_symlinks=context.resolve_symlinks)
+                dir_existed = action.dst_path.is_dir()
+                ensure_dir(action.dst_path, context.sudo)
+                if dir_existed:
+                    logger.debug(action_line)
+                else:
+                    logger.info(action_line)
 
-    elif action.action_type == FileActionType.UPDATE_PERMISSION:
-        if action.src_path and action.dst_path:
-            copy_permissions(action.src_path, action.dst_path, sudo=context.sudo)
+        elif action.action_type == FileActionType.CREATE_SYMLINK:
+            if action.src_path and action.dst_path:
+                _record_create_wal(action.dst_path)
+                relative_target = compute_relative_symlink_target(action.src_path, action.dst_path.parent)
+                create_symlink(relative_target, action.dst_path, context.sudo)
 
-    elif action.action_type == FileActionType.DELETE_TREE:
-        if action.dst_path:
-            remove_tree(action.dst_path, context.sudo)
+        elif action.action_type in (FileActionType.CREATE_COPY, FileActionType.UPDATE_COPY):
+            if action.src_path and action.dst_path:
+                if action.action_type == FileActionType.CREATE_COPY:
+                    _record_create_wal(action.dst_path)
+                copy_file(action.src_path, action.dst_path, context.sudo, follow_symlinks=context.resolve_symlinks)
 
-    elif action.action_type == FileActionType.DELETE_ITEM:
-        if action.dst_path:
-            remove_file_or_empty_dir(action.dst_path, context.sudo)
+        elif action.action_type == FileActionType.UPDATE_PERMISSION:
+            if action.src_path and action.dst_path:
+                copy_permissions(action.src_path, action.dst_path, sudo=context.sudo)
 
-    elif action.action_type == FileActionType.CREATE_KEEP_FILE:
-        if action.dst_path:
-            wal_entries_to_record.extend(
-                _build_missing_dir_wal_actions(action.dst_path.parent, context.wal_dir)
-            )
-            wal_entries_to_record.append(action)
-            ensure_dir(action.dst_path.parent, context.sudo)
-            write_file(action.dst_path, b"", sudo=context.sudo)
+        elif action.action_type == FileActionType.DELETE_TREE:
+            if action.dst_path:
+                remove_tree(action.dst_path, context.sudo)
 
-    if context.wal_dir is not None and wal_entries_to_record:
-        _append_wal_actions(context.wal_dir, wal_entries_to_record)
+        elif action.action_type == FileActionType.DELETE_ITEM:
+            if action.dst_path:
+                remove_file_or_empty_dir(action.dst_path, context.sudo)
+
+        elif action.action_type == FileActionType.CREATE_KEEP_FILE:
+            if action.dst_path:
+                _record_create_wal(action.dst_path)
+                ensure_dir(action.dst_path.parent, context.sudo)
+                write_file(action.dst_path, b"", sudo=context.sudo)
+    finally:
+        if context.wal_dir is not None and wal_entries_to_record:
+            _append_wal_actions(context.wal_dir, wal_entries_to_record)
 
 
 def execute_delivery_actions(

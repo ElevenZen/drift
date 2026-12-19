@@ -58,7 +58,7 @@
 * `_build_static_adopt_patch`, `_precompute_modification_patch`, `_precompute_rename_patch`, `_precompute_package_drift_patches`, `plan_package_adopt(workspace_config, pkg, skip_patches=False, prepare_source_already_triggered=False, force=False) -> PackageAdoptPlan`: Stage 3 patch pre-computation and 3-stage planning entry point.
 
 ### [`adopt_actions.py`](adopt_actions.py) — Layer 2: Atomic Single-File Reconciliation Actions
-* `_sync_file_mode(target_file, patch_from)`, `ensure_empty_keep_file(keep_file)`, `adopt_addition(pkg_dir, install_pkg_dir, rel_path)`, `ignore_addition(pkg_dir, install_pkg_dir, rel_path)`, `adopt_deletion(render_engines, src_dir_to_render, rel_path)`.
+* `ensure_empty_keep_file(keep_file)`, `adopt_addition(pkg_dir, install_pkg_dir, rel_path)`, `ignore_addition(pkg_dir, install_pkg_dir, rel_path)`, `adopt_deletion(render_engines, src_dir_to_render, rel_path)` (permission sync reuses `file_ops.copy_permissions()`).
 * `patch_and_edit(target_file, patch_content: AdoptPatch, accept_conflicts=False, open_editor=False) -> bool`.
 * `adopt_rename(render_engines, src_dir_to_render, old_rel_path, new_rel_path, patch_content: AdoptPatch, accept_conflicts=False) -> Optional[Path]`.
 * `fallback_over_render(src_file, static_file)`, `fallback_side_by_side(src_file, install_file) -> bool`.

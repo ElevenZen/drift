@@ -52,6 +52,7 @@ Layers (ordered bottom-up by dependency):
           Calls .resolve() on both paths and computes relative traversal path
 
     Layer 3: Symlink Target Computation
+        - normalize_readlink_target(raw) -> Path: Strips Windows extended-length prefixes (`\\\\?\\UNC\\`, `\\\\?\\`)
         - compute_relative_symlink_target(source_path, link_parent_dir) -> Path:
           Calls .resolve() on both paths and delegates to relative_path_between with cross-drive fallback
 ===============================================================================
@@ -248,6 +249,18 @@ def relative_path_between(from_dir: Path, to_path: Path) -> Path:
     downs = list(to_parts[common_idx:])
 
     return Path(*ups).joinpath(*downs)
+
+
+def normalize_readlink_target(raw: str) -> Path:
+    """Strips Windows extended-length prefixes (`\\\\?\\UNC\\`, `\\\\?\\`) from os.readlink() output."""
+    cleaned = branch(
+        sys.platform == "win32" and raw.startswith("\\\\?\\UNC\\"),
+        lambda: "\\\\" + raw[8:],
+        sys.platform == "win32" and raw.startswith("\\\\?\\"),
+        lambda: raw[4:],
+        lambda: raw,
+    )
+    return Path(cleaned)
 
 
 def compute_relative_symlink_target(source_path: Path, link_parent_dir: Path) -> Path:

@@ -44,7 +44,10 @@ Layers (ordered bottom-up by dependency):
         is_symlink_pointing_into(symlink_path, base_dir) -> bool
         _expand_path_ancestors(rel, context) -> Set[Path]
         _check_has_backed_up_ancestor(target, backed_up_targets) -> bool
+        _marks_target_replaced(actions, target) -> bool
+        _format_permission_reason(src, dst, verb) -> str
         _check_symlink_points_to_source(system_target, source_file) -> bool
+        _check_contents_differ(source_file, system_target) -> bool
         _plan_backup_or_delete(context, target, rel_path, reason, is_orphan, is_tree) -> FileAction
         _plan_file_creation(context, source_file, system_target, reason) -> NormalFileAction
 
@@ -75,6 +78,7 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -90,13 +94,21 @@ from .file_action import (
     BACKUP_OR_DELETE_ACTION_TYPES,
 )
 from .folder_diff import FolderDiff
-from ..utils.file_inspect import contents_differ, permissions_differ, tree_files, is_concrete_dir
+from ..utils.file_inspect import (
+    check_symlinks_same_target,
+    contents_differ,
+    is_concrete_dir,
+    permissions_differ,
+    resolve_symlink_target,
+    tree_files,
+)
 from ..utils.func_utils import choose
 from ..utils.path_utils import (
     compute_relative_symlink_target,
     decode_dot_prefix,
     encode_dot_prefix,
     is_relative_to,
+    normalize_readlink_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -284,14 +296,12 @@ def _inspect_directory_node(
                     reason="Prune .drift_keep from populated directory",
                 ))
         if source_dir is not None and source_dir.is_dir() and permissions_differ(source_dir, target_dir):
-            src_mode = oct(source_dir.stat().st_mode & 0o777)
-            dst_mode = oct(target_dir.stat().st_mode & 0o777)
             effective_src = context.mask_source_path_with_fallback(rel_path, source_dir)
             node_actions.append(NormalFileAction(
                 action_type=FileActionType.UPDATE_PERMISSION,
                 src_path=effective_src,
                 dst_path=target_dir,
-                reason=f"Permissions differ ({dst_mode} -> {src_mode})",
+                reason=_format_permission_reason(source_dir, target_dir),
             ))
         return node_actions
 
@@ -356,21 +366,33 @@ def inspect_ancestor_directories(
             rel_path=rel_path,
             has_backed_up_ancestor=has_backed_up,
         )
-        if any(
-            a.action_type in BACKUP_OR_DELETE_ACTION_TYPES
-            and (a.src_path == ancestor_target or a.dst_path == ancestor_target)
-            for a in res
-        ):
+        if _marks_target_replaced(res, ancestor_target):
             backed_up_ancestor_targets.add(ancestor_target)
         actions.extend(res)
 
     return backed_up_ancestor_targets
 
 
+def _marks_target_replaced(actions: Sequence[FileAction], target: Path) -> bool:
+    """Returns True when any action backs up or deletes `target`."""
+    return any(
+        a.action_type in BACKUP_OR_DELETE_ACTION_TYPES
+        and (a.src_path == target or a.dst_path == target)
+        for a in actions
+    )
+
+
+def _format_permission_reason(src: Path, dst: Path, verb: str = "differ") -> str:
+    """Formats a human-readable POSIX permission transition message from dst to src."""
+    src_mode = oct(stat.S_IMODE(src.stat().st_mode))
+    dst_mode = oct(stat.S_IMODE(dst.stat().st_mode))
+    return f"Permissions {verb} ({dst_mode} -> {src_mode})"
+
+
 def _check_symlink_points_to_source(system_target: Path, source_file: Path) -> bool:
     """Read-only check returning True if system_target symlink resolves or points to source_file."""
     try:
-        link_raw = Path(os.readlink(system_target).removeprefix("\\\\?\\"))
+        link_raw = normalize_readlink_target(os.readlink(system_target))
         expected_rel = compute_relative_symlink_target(source_file, system_target.parent)
         return link_raw == expected_rel or (system_target.parent / link_raw).resolve() == source_file.resolve()
     except Exception:
@@ -502,13 +524,11 @@ def _inspect_physical_file_leaf(
         )]
 
     if permissions_differ(source_file, system_target):
-        src_mode = oct(source_file.stat().st_mode & 0o777)
-        dst_mode = oct(system_target.stat().st_mode & 0o777)
         return [NormalFileAction(
             action_type=FileActionType.UPDATE_PERMISSION,
             src_path=effective_src,
             dst_path=system_target,
-            reason=f"Permissions differ ({dst_mode} -> {src_mode})",
+            reason=_format_permission_reason(source_file, system_target),
         )]
 
     if context.reinstall:
@@ -601,12 +621,7 @@ def _resolve_leaf_symlink(
     actions: List[FileAction],
 ) -> Optional[Path]:
     """Resolves a leaf symlink, plans cleanup for broken symlinks, and returns the resolved Path or None."""
-    try:
-        resolved_src = source_file.resolve()
-        is_broken = not resolved_src.exists()
-    except Exception:
-        resolved_src = None
-        is_broken = True
+    resolved_src, is_broken = resolve_symlink_target(source_file)
 
     if is_broken:
         if system_target.exists() or system_target.is_symlink():
@@ -618,7 +633,6 @@ def _resolve_leaf_symlink(
             ))
         return None
 
-    assert resolved_src is not None, "Resolved source symlink should not be None after successful resolve"
     assert not resolved_src.is_dir(), f"Unexpected directory symlink reached leaf file inspection: '{source_file}' -> '{resolved_src}'"
 
     if resolved_src == system_target or (system_target.exists() and resolved_src == system_target.resolve()):
@@ -643,11 +657,7 @@ def _inspect_directory_leaf(
         has_backed_up_ancestor=has_backed_up_parent,
         prune_keep_file=False,
     )
-    if any(
-        a.action_type in BACKUP_OR_DELETE_ACTION_TYPES
-        and (a.src_path == system_target or a.dst_path == system_target)
-        for a in dir_actions
-    ):
+    if _marks_target_replaced(dir_actions, system_target):
         backed_up_ancestor_targets.add(system_target)
 
     actions = list(dir_actions)
@@ -905,16 +915,6 @@ def plan_symlink_conversions(
     return actions
 
 
-def _check_symlinks_same_target(link_a: Path, link_b: Path) -> bool:
-    """Returns True when two symlinks have identical raw targets (with Windows \\\\?\\ prefix stripped)."""
-    try:
-        raw_a = Path(os.readlink(link_a).removeprefix("\\\\?\\"))
-        raw_b = Path(os.readlink(link_b).removeprefix("\\\\?\\"))
-        return raw_a == raw_b
-    except Exception:
-        return False
-
-
 def inspect_host_file_drift(
     rel_path: Path,
     target_dir: Path,
@@ -952,7 +952,7 @@ def inspect_host_file_drift(
             HostFileDriftKind.SYMLINK_REPLACED_BY_FILE,
         )
     if install_path.is_symlink() and host_path.is_symlink():
-        if _check_symlinks_same_target(install_path, host_path) or _check_symlink_points_to_source(host_path, install_path):
+        if check_symlinks_same_target(install_path, host_path) or _check_symlink_points_to_source(host_path, install_path):
             return None
         return HostFileDriftKind.SYMLINK_POINTS_ELSEWHERE
     if _check_contents_differ(install_path, host_path):
@@ -1020,13 +1020,11 @@ def plan_actions_from_folder_diff(
         dst = target_dir / rel
         if is_concrete_dir(src):
             if is_concrete_dir(dst) and permissions_differ(src, dst):
-                src_mode = oct(src.stat().st_mode & 0o777)
-                dst_mode = oct(dst.stat().st_mode & 0o777)
                 actions.append(NormalFileAction(
                     action_type=FileActionType.UPDATE_PERMISSION,
                     src_path=src,
                     dst_path=dst,
-                    reason=f"Permissions changed ({dst_mode} -> {src_mode})",
+                    reason=_format_permission_reason(src, dst, verb="changed"),
                 ))
             else:
                 raise RuntimeError(
@@ -1034,12 +1032,11 @@ def plan_actions_from_folder_diff(
                     f"but source '{src}' and destination '{dst}' do not represent a valid directory permission modification."
                 )
         elif rel in diff.permissions_differ:
-            if src.exists() and dst.exists():
-                src_mode = oct(src.stat().st_mode & 0o777)
-                dst_mode = oct(dst.stat().st_mode & 0o777)
-                permission_reason = f"Permissions changed ({dst_mode} -> {src_mode})"
-            else:
-                permission_reason = "Permissions changed"
+            permission_reason = (
+                _format_permission_reason(src, dst, verb="changed")
+                if src.exists() and dst.exists()
+                else "Permissions changed"
+            )
             actions.append(NormalFileAction(
                 action_type=FileActionType.UPDATE_PERMISSION,
                 src_path=src,

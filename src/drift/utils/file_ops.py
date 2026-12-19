@@ -67,6 +67,7 @@ Layers (ordered bottom-up by dependency):
         - Atomic Copy:
             * copy_file(src, dst, sudo, line_ending, follow_symlinks) -> None
         - Bulk Tree Private Helpers:
+            * _is_same_tree_entry(src, dst) -> bool (guards self-copy/self-move data loss)
             * _tree_op_windows(src, dst, move, resolve_symlinks) -> None (Python stdlib)
             * _tree_op_posix(src, dst, sudo, chown, move, resolve_symlinks) -> None (external commands)
         - Bulk Tree Public Entry Points:
@@ -80,13 +81,14 @@ import sys
 import stat
 import shutil
 import logging
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Optional, Union
 
 from ..core.constants import LineEnding
-from .func_utils import choose, when_none
-from .path_utils import is_relative_to
+from .func_utils import branch, choose, when_none
+from .path_utils import check_is_absolute_path, is_relative_to, normalize_readlink_target
 from .file_inspect import is_binary_file, normalize_newlines, is_mode_only_change, is_concrete_dir
 from .process_utils import run_command
 
@@ -177,14 +179,15 @@ def prune_empty_parents(dir_path: Path, limit_dir: Path) -> None:
     curr = dir_path.resolve()
     limit = limit_dir.resolve()
     while curr and curr != limit and is_relative_to(curr, limit):
-        if curr.exists() and curr.is_dir() and not any(curr.iterdir()):
-            try:
-                curr.rmdir()
-            except OSError:
-                break
-            curr = curr.parent
-        else:
+        if not (curr.exists() and curr.is_dir()):
             break
+        try:
+            if any(curr.iterdir()):
+                break
+            curr.rmdir()
+        except OSError:
+            break
+        curr = curr.parent
 
 
 # ---------------------------------------------------------------------------
@@ -192,19 +195,21 @@ def prune_empty_parents(dir_path: Path, limit_dir: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def copy_permissions(src: Path, dst: Path, sudo: bool = False) -> None:
-    """Copies file mode (permissions) from src to dst without rewriting file contents."""
-    if sys.platform == "win32" or not src.exists() or not dst.exists():
+    """Copies POSIX permission bits (& 0o777) from src to dst without rewriting contents.
+
+    Skips symlinks so the target's permissions are not mutated unexpectedly.
+    """
+    if sys.platform == "win32" or not src.exists() or not dst.exists() or dst.is_symlink():
         return
-    mode = src.stat().st_mode
-    if not sudo:
-        try:
-            dst.chmod(mode)
-        except OSError as exc:
-            logger.warning(f"Failed to copy file mode from '{src}' to '{dst}': {exc}")
-    else:
-        octal_mode = oct(mode & 0o777)[2:]
-        cmd = ["chmod", octal_mode, dst.as_posix()]
-        run_command(cmd, sudo=True)
+    mode = src.stat().st_mode & 0o777
+    try:
+        branch(
+            not sudo,
+            lambda: dst.chmod(mode),
+            lambda: run_command(["chmod", oct(mode)[2:], dst.as_posix()], sudo=True),
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.warning(f"Failed to copy file mode from '{src.as_posix()}' to '{dst.as_posix()}': {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -238,26 +243,28 @@ def remove_file_or_empty_dir(path: Path, sudo: bool = False) -> bool:
     clear_readonly(path)
     if not (path.exists() or path.is_symlink()):
         return False
+    use_sudo = sudo and sys.platform != "win32"
     if is_concrete_dir(path):
         try:
             if any(path.iterdir()):
-                logger.warning(f"Skipping removal of non-empty directory: {path}")
+                logger.warning(f"Skipping removal of non-empty directory: {path.as_posix()}")
                 return False
         except OSError as e:
-            logger.warning(f"Could not inspect directory entries for '{path}': {e}")
-            return False
+            if not (isinstance(e, PermissionError) and use_sudo):
+                logger.warning(f"Could not inspect directory entries for '{path.as_posix()}': {e}")
+                return False
 
-        if sudo and sys.platform != "win32":
+        if use_sudo:
             run_command(["rmdir", path.as_posix()], sudo=True)
         else:
             path.rmdir()
         return True
+
+    if use_sudo:
+        run_command(["rm", "-f", path.as_posix()], sudo=True)
     else:
-        if sudo and sys.platform != "win32":
-            run_command(["rm", "-f", path.as_posix()], sudo=True)
-        else:
-            path.unlink()
-        return True
+        path.unlink()
+    return True
 
 
 def remove_with_parents(file_path: Path, limit_dir: Optional[Path] = None) -> None:
@@ -283,9 +290,12 @@ def copy_symlink(src: Path, dst: Path, sudo: bool = False) -> None:
     clear_readonly(dst)
     remove_file_or_empty_dir(dst, sudo=sudo)
 
-    link_target = os.readlink(src)
-    if sys.platform == "win32" and link_target.startswith("\\\\?\\"):
-        link_target = link_target[4:]
+    raw_target = os.readlink(src)
+    link_target = branch(
+        sys.platform == "win32",
+        lambda: os.fspath(normalize_readlink_target(raw_target)),
+        lambda: raw_target,
+    )
     if sys.platform == "win32" or not sudo:
         dst.symlink_to(link_target)
     else:
@@ -302,7 +312,8 @@ def create_symlink(src: Path, dst: Path, sudo: bool = False) -> None:
     remove_file_or_empty_dir(dst, sudo=sudo)
 
     if sys.platform == "win32" or not sudo:
-        dst.symlink_to(src, target_is_directory=src.is_dir())
+        target_path = branch(check_is_absolute_path(src), lambda: src, lambda: dst.parent / src)
+        dst.symlink_to(src, target_is_directory=target_path.is_dir())
     else:
         cmd = ["ln", "-s", src.as_posix(), dst.as_posix()]
         run_command(cmd, sudo=True)
@@ -365,6 +376,7 @@ def _atomic_copy_elevated(src: Path, dst: Path) -> None:
         if temp_path_str:
             run_command(["cp", "-p", src.as_posix(), temp_path_str], sudo=True)
             run_command(["mv", "-f", temp_path_str, dst.as_posix()], sudo=True)
+            temp_path_str = None
             return
     except Exception as exc:
         # Fallback to direct elevated cp if mktemp fails
@@ -374,7 +386,7 @@ def _atomic_copy_elevated(src: Path, dst: Path) -> None:
         if temp_path_str and Path(temp_path_str).name != dst.name:
             try:
                 run_command(["rm", "-f", temp_path_str], sudo=True)
-            except OSError as exc:
+            except (OSError, subprocess.CalledProcessError) as exc:
                 logger.debug(f"Failed to clean up elevated temporary file '{temp_path_str}': {exc}")
 
     # Direct fallback
@@ -410,8 +422,14 @@ def copy_file(
         copy_symlink(src, dst, sudo=sudo)
         return
 
-    # Mode-only shortcut: content matches but permissions differ
-    if dst.is_file() and not dst.is_symlink() and not src.is_symlink() and is_mode_only_change(src, dst):
+    # Mode-only shortcut: content matches (preserving exact line endings) while permissions differ
+    if (
+        line_ending == LineEnding.PRESERVE
+        and dst.is_file()
+        and not dst.is_symlink()
+        and not src.is_symlink()
+        and is_mode_only_change(src, dst, convert_line_endings=False)
+    ):
         copy_permissions(src, dst, sudo=sudo)
         return
 
@@ -419,7 +437,7 @@ def copy_file(
     if sudo and sys.platform != "win32" and line_ending != LineEnding.PRESERVE and not is_binary_file(src):
         raw_bytes = src.read_bytes()
         converted = normalize_newlines(raw_bytes, line_ending=line_ending)
-        perm = src.stat().st_mode if src.exists() else None
+        perm = (src.stat().st_mode & 0o777) if src.exists() else None
         write_file(dst, converted, sudo=True, permission=perm)
         return
 
@@ -528,6 +546,16 @@ def write_file(
 # Bulk tree operations (external commands)
 # ---------------------------------------------------------------------------
 
+def _is_same_tree_entry(src: Path, dst: Path) -> bool:
+    """Returns True when src and dst denote the exact same filesystem entry."""
+    if src == dst:
+        return True
+    try:
+        return (src.parent.resolve() / src.name) == (dst.parent.resolve() / dst.name)
+    except OSError:
+        return False
+
+
 def _tree_op_windows(src: Path, dst: Path, move: bool, resolve_symlinks: bool) -> None:
     """Windows tree copy/move using Python standard library."""
     if move and not resolve_symlinks:
@@ -548,6 +576,8 @@ def _tree_op_windows(src: Path, dst: Path, move: bool, resolve_symlinks: bool) -
 def _tree_op_posix(src: Path, dst: Path, sudo: bool, chown: bool, move: bool, resolve_symlinks: bool) -> None:
     """POSIX tree copy/move using external commands with optional sudo."""
     if move and not resolve_symlinks:
+        if dst.exists() or dst.is_symlink():
+            remove_tree(dst, sudo=sudo)
         cmd = ["mv", src.as_posix(), dst.as_posix()]
     else:
         if src.is_dir():
@@ -567,7 +597,7 @@ def _tree_op_posix(src: Path, dst: Path, sudo: bool, chown: bool, move: bool, re
         except Exception as e:
             logger.warning(f"Failed to chown backup to process owner: {e}")
 
-    if move:
+    if move and resolve_symlinks:
         del_cmd = ["rm", "-rf", src.as_posix()]
         run_command(del_cmd, sudo=sudo)
 
@@ -583,7 +613,9 @@ def copy_tree(
 
     Uses external commands with optional sudo on POSIX, Python stdlib on Windows.
     """
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    if _is_same_tree_entry(src, dst):
+        return
+    ensure_dir(dst.parent, sudo=sudo)
     clear_readonly(dst)
 
     if sys.platform == "win32":
@@ -603,7 +635,9 @@ def move_tree(
 
     Uses external commands with optional sudo on POSIX, Python stdlib on Windows.
     """
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    if _is_same_tree_entry(src, dst):
+        return
+    ensure_dir(dst.parent, sudo=sudo)
     clear_readonly(dst)
     clear_readonly(src)
 

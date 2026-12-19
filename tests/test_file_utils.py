@@ -1421,6 +1421,333 @@ class TestConfinedRelativePathCrossOS(unittest.TestCase):
         self.assertTrue(check_is_confined_relative_path(Path("sub/file.txt"), allow_dot=False))
 
 
+class TestFilesystemCoreBatch1Regressions(unittest.TestCase):
+    """Regression tests for Batch 1 filesystem core bugfixes (backup_item, symlinks, WAL, tree ops)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    @unittest.skipUnless(CAN_SYMLINK, "Symlinks require elevated privileges on Windows")
+    def test_backup_item_symlink_to_directory_resolve_symlinks(self) -> None:
+        """backup_item(resolve_symlinks=True) handles symlink-to-directory and broken symlinks without double-recursing."""
+        ext_dir = self.root / "external_dir"
+        ext_dir.mkdir(parents=True)
+        (ext_dir / "nested.txt").write_text("external content", encoding="utf-8")
+
+        src_dir = self.root / "host_dir"
+        src_dir.mkdir(parents=True)
+        (src_dir / "plain.txt").write_text("plain", encoding="utf-8")
+        (src_dir / "dirlink").symlink_to(ext_dir)
+        (src_dir / "broken").symlink_to(self.root / "does_not_exist")
+
+        backup_pkg_dir = self.root / "backup" / "pkg"
+        backup_dest = backup_pkg_dir / "overwritten" / "host_dir"
+
+        backup_item(src_dir, backup_dest, backup_package_dir=backup_pkg_dir, sudo=False, resolve_symlinks=True)
+
+        self.assertFalse(src_dir.exists())
+        self.assertEqual((backup_dest / "plain.txt").read_text(encoding="utf-8"), "plain")
+        self.assertEqual((backup_dest / "dirlink" / "nested.txt").read_text(encoding="utf-8"), "external content")
+        self.assertTrue((backup_dest / "broken").is_symlink())
+        # External target directory must remain intact
+        self.assertEqual((ext_dir / "nested.txt").read_text(encoding="utf-8"), "external content")
+
+    def test_create_symlink_relative_target_is_dir_uses_dst_parent(self) -> None:
+        """create_symlink checks target_is_directory relative to dst.parent rather than CWD."""
+        link_parent = self.root / "links"
+        link_parent.mkdir(parents=True)
+        (link_parent / "rel_target_dir").mkdir()
+        dst = link_parent / "my_link"
+
+        with patch.object(Path, "symlink_to") as mock_symlink_to:
+            create_symlink(Path("rel_target_dir"), dst, sudo=False)
+            mock_symlink_to.assert_called_once_with(Path("rel_target_dir"), target_is_directory=True)
+
+    def test_normalize_readlink_target_windows_prefixes_and_posix(self) -> None:
+        """normalize_readlink_target strips \\\\?\\UNC\\ and \\\\?\\ on Windows only."""
+        from drift.utils.path_utils import normalize_readlink_target
+
+        with patch("drift.utils.path_utils.sys.platform", "win32"):
+            self.assertEqual(
+                normalize_readlink_target(r"\\?\UNC\server\share\dir\file.txt"),
+                Path(r"\\server\share\dir\file.txt"),
+            )
+            self.assertEqual(
+                normalize_readlink_target(r"\\?\C:\Users\demo\.config"),
+                Path(r"C:\Users\demo\.config"),
+            )
+            self.assertEqual(normalize_readlink_target(r"..\relative"), Path(r"..\relative"))
+
+        with patch("drift.utils.path_utils.sys.platform", "linux"):
+            self.assertEqual(normalize_readlink_target(r"\\?\C:\literal"), Path(r"\\?\C:\literal"))
+            self.assertEqual(normalize_readlink_target("../rel"), Path("../rel"))
+
+    def test_tree_op_self_move_and_posix_symmetry(self) -> None:
+        """Self-move/copy are no-ops; POSIX move(resolve_symlinks=False) clears dst and omits redundant rm -rf."""
+        from drift.utils.file_ops import _tree_op_posix, copy_tree, move_tree
+
+        sample_dir = self.root / "sample"
+        sample_dir.mkdir()
+        (sample_dir / "keep.txt").write_text("do not delete", encoding="utf-8")
+
+        move_tree(sample_dir, sample_dir, sudo=False, resolve_symlinks=False)
+        copy_tree(sample_dir, sample_dir, sudo=False, resolve_symlinks=False)
+        self.assertEqual((sample_dir / "keep.txt").read_text(encoding="utf-8"), "do not delete")
+
+        dst_dir = self.root / "existing_dst"
+        dst_dir.mkdir()
+        (dst_dir / "old.txt").write_text("old", encoding="utf-8")
+
+        with patch("drift.utils.file_ops.run_command") as mock_run, patch(
+            "drift.utils.file_ops.remove_tree"
+        ) as mock_remove_tree:
+            _tree_op_posix(sample_dir, dst_dir, sudo=False, chown=False, move=True, resolve_symlinks=False)
+            mock_remove_tree.assert_called_once_with(dst_dir, sudo=False)
+            mock_run.assert_called_once_with(["mv", sample_dir.as_posix(), dst_dir.as_posix()], sudo=False)
+
+    def test_copy_and_move_tree_use_ensure_dir_with_sudo(self) -> None:
+        """copy_tree and move_tree delegate parent creation to ensure_dir(..., sudo=sudo)."""
+        from drift.utils.file_ops import copy_tree, move_tree
+
+        src = self.root / "src.txt"
+        src.write_text("data", encoding="utf-8")
+        dst = self.root / "nested" / "dst.txt"
+
+        with patch("drift.utils.file_ops.ensure_dir") as mock_ensure_dir, patch(
+            "drift.utils.file_ops._tree_op_posix"
+        ), patch("drift.utils.file_ops.sys.platform", "linux"):
+            copy_tree(src, dst, sudo=True)
+            move_tree(src, dst, sudo=True)
+            self.assertEqual(mock_ensure_dir.call_args_list, [
+                unittest.mock.call(dst.parent, sudo=True),
+                unittest.mock.call(dst.parent, sudo=True),
+            ])
+
+    def test_atomic_copy_elevated_no_rm_on_success_and_cleans_on_failure(self) -> None:
+        """_atomic_copy_elevated skips rm -f after mv succeeds and catches CalledProcessError during cleanup."""
+        import subprocess
+        from drift.utils.file_ops import _atomic_copy_elevated
+
+        src = self.root / "src.txt"
+        dst = self.root / "dst.txt"
+        temp_file = self.root / ".tmp_dst.txt_abc123"
+
+        mktemp_res = MagicMock(stdout=f"{temp_file.as_posix()}\n")
+        with patch("drift.utils.file_ops.run_command", side_effect=[mktemp_res, MagicMock(), MagicMock()]) as mock_run:
+            _atomic_copy_elevated(src, dst)
+            called_cmds = [c.args[0] for c in mock_run.call_args_list]
+            self.assertEqual(
+                called_cmds,
+                [
+                    ["mktemp", (dst.parent / ".tmp_dst.txt_XXXXXX").as_posix()],
+                    ["cp", "-p", src.as_posix(), temp_file.as_posix()],
+                    ["mv", "-f", temp_file.as_posix(), dst.as_posix()],
+                ],
+            )
+
+        with patch(
+            "drift.utils.file_ops.run_command",
+            side_effect=[
+                mktemp_res,
+                subprocess.CalledProcessError(1, "cp"),
+                subprocess.CalledProcessError(1, "rm"),
+                MagicMock(),
+            ],
+        ) as mock_run:
+            _atomic_copy_elevated(src, dst)
+            self.assertEqual(mock_run.call_args_list[2].args[0], ["rm", "-f", temp_file.as_posix()])
+            self.assertEqual(mock_run.call_args_list[3].args[0], ["cp", "-p", src.as_posix(), dst.as_posix()])
+
+    def test_remove_file_or_empty_dir_sudo_on_unreadable_dir(self) -> None:
+        """On POSIX with sudo=True, PermissionError from iterdir() does not block sudo rmdir."""
+        protected_dir = self.root / "protected"
+        protected_dir.mkdir()
+
+        with patch("drift.utils.file_ops.sys.platform", "linux"), patch.object(
+            Path, "iterdir", side_effect=PermissionError("denied")
+        ), patch("drift.utils.file_ops.run_command") as mock_run:
+            self.assertFalse(remove_file_or_empty_dir(protected_dir, sudo=False))
+            mock_run.assert_not_called()
+
+            self.assertTrue(remove_file_or_empty_dir(protected_dir, sudo=True))
+            mock_run.assert_called_once_with(["rmdir", protected_dir.as_posix()], sudo=True)
+
+    def test_prune_empty_parents_handles_iterdir_oserror(self) -> None:
+        """prune_empty_parents stops cleanly if iterdir() raises OSError."""
+        from drift.utils.file_ops import prune_empty_parents
+
+        child = self.root / "a" / "b"
+        child.mkdir(parents=True)
+        with patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
+            prune_empty_parents(child, self.root)
+        self.assertTrue(child.is_dir())
+
+    def test_wal_undo_uses_chown_false(self) -> None:
+        """_undo_single_wal_action restores backups with chown=False so original ownership is preserved."""
+        from drift.core.file_action import BackupFileAction, FileActionType, _undo_single_wal_action
+
+        backup_root = self.root / "backup" / "pkg"
+        backup_file = backup_root / "overwritten" / "conf"
+        backup_file.parent.mkdir(parents=True)
+        backup_file.write_text("orig", encoding="utf-8")
+        host_file = self.root / "host" / "conf"
+
+        action = BackupFileAction(
+            action_type=FileActionType.BACKUP_OVERWRITE,
+            src_path=host_file,
+            dst_path=backup_file,
+            backup_package_dir=backup_root,
+            reason="overwrite backup",
+        )
+        with patch("drift.core.file_action.ensure_dir"), patch("drift.core.file_action.move_tree") as mock_move_tree:
+            _undo_single_wal_action(action, pkg_backup_root=backup_root, sudo=True)
+            mock_move_tree.assert_called_once_with(
+                backup_file, host_file, True, chown=False, resolve_symlinks=False
+            )
+
+    def test_execute_single_action_records_wal_on_partial_failure(self) -> None:
+        """WAL entries are flushed even when trailing cleanup or nested dir creation raises mid-action."""
+        from drift.core.file_action import (
+            BackupFileAction,
+            FileActionExecutionContext,
+            FileActionType,
+            NormalFileAction,
+            execute_single_action,
+            load_wal_actions,
+        )
+
+        backup_root = self.root / "backup" / "pkg"
+        wal_dir = backup_root / "wal"
+        src = self.root / "host" / "file.txt"
+        src.parent.mkdir(parents=True)
+        src.write_text("orig", encoding="utf-8")
+        dst = backup_root / "overwritten" / "file.txt"
+
+        exec_ctx = FileActionExecutionContext(sudo=False, resolve_symlinks=True, wal_dir=wal_dir)
+        backup_action = BackupFileAction(
+            action_type=FileActionType.BACKUP_OVERWRITE,
+            src_path=src,
+            dst_path=dst,
+            backup_package_dir=backup_root,
+            reason="overwrite backup",
+        )
+        with patch("drift.core.file_action.remove_tree", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                execute_single_action(exec_ctx, backup_action)
+
+        recorded = load_wal_actions(wal_dir / "actions.json")
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(recorded[0].action_type, FileActionType.BACKUP_OVERWRITE)
+
+        missing_leaf = self.root / "new_a" / "new_b"
+        dir_action = NormalFileAction(action_type=FileActionType.ENSURE_DIR, dst_path=missing_leaf)
+        from drift.utils.file_ops import ensure_dir as real_ensure_dir
+
+        def _fail_only_for_missing_leaf(path: Path, sudo: bool = False) -> None:
+            if path == missing_leaf:
+                raise PermissionError("halfway")
+            real_ensure_dir(path, sudo=sudo)
+
+        with patch("drift.core.file_action.ensure_dir", side_effect=_fail_only_for_missing_leaf):
+            with self.assertRaises(PermissionError):
+                execute_single_action(exec_ctx, dir_action)
+
+        recorded_after_dir = load_wal_actions(wal_dir / "actions.json")
+        self.assertEqual(
+            [a.dst_path for a in recorded_after_dir[1:]],
+            [self.root / "new_a", missing_leaf],
+        )
+
+
+class TestFilesystemCoreBatch2Regressions(unittest.TestCase):
+    """Regression tests for Batch 2 helper deduplications and edge-case symmetry."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_resolve_symlink_target(self) -> None:
+        """resolve_symlink_target handles regular paths, valid/broken symlinks, and RuntimeError loops."""
+        from drift.utils.file_inspect import resolve_symlink_target
+
+        regular = self.root / "regular.txt"
+        regular.write_text("ok", encoding="utf-8")
+        self.assertEqual(resolve_symlink_target(regular), (regular, False))
+
+        if CAN_SYMLINK:
+            good_link = self.root / "good_link"
+            good_link.symlink_to(regular)
+            self.assertEqual(resolve_symlink_target(good_link), (regular.resolve(), False))
+
+            broken_target = self.root / "missing"
+            broken_link = self.root / "broken_link"
+            broken_link.symlink_to(broken_target)
+            self.assertEqual(resolve_symlink_target(broken_link), (broken_target.resolve(), True))
+
+            with patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
+                self.assertEqual(resolve_symlink_target(good_link), (good_link, True))
+
+    def test_copy_permissions_skips_symlink_and_swallows_sudo_failure(self) -> None:
+        """copy_permissions skips symlink destinations and logs/swallows CalledProcessError under sudo=True."""
+        import subprocess
+        from drift.utils.file_ops import copy_permissions
+
+        src = self.root / "src.sh"
+        src.write_text("#!/bin/sh\n", encoding="utf-8")
+        dst = self.root / "dst.sh"
+        dst.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        if CAN_SYMLINK:
+            link_dst = self.root / "link.sh"
+            link_dst.symlink_to(dst)
+            with patch.object(Path, "chmod") as mock_chmod:
+                copy_permissions(src, link_dst, sudo=False)
+                mock_chmod.assert_not_called()
+
+        with patch("drift.utils.file_ops.sys.platform", "linux"), patch(
+            "drift.utils.file_ops.run_command", side_effect=subprocess.CalledProcessError(1, "chmod")
+        ) as mock_run:
+            set_test_mode(True, enable_logging=True)
+            try:
+                with self.assertLogs("drift.utils.file_ops", level="WARNING"):
+                    copy_permissions(src, dst, sudo=True)
+            finally:
+                set_test_mode(True, enable_logging=False)
+            mock_run.assert_called_once()
+
+    def test_copy_file_skips_mode_only_shortcut_when_converting_line_endings(self) -> None:
+        """copy_file does not take the mode-only shortcut when line_ending != PRESERVE."""
+        from drift.core.constants import LineEnding
+        from drift.utils.file_ops import copy_file
+
+        src = self.root / "src.txt"
+        dst = self.root / "dst.txt"
+        src.write_bytes(b"a\r\nb\r\n")
+        dst.write_bytes(b"a\nb\n")
+
+        with patch("drift.utils.file_ops.is_mode_only_change") as mock_mode_only:
+            copy_file(src, dst, sudo=False, line_ending=LineEnding.LF)
+            mock_mode_only.assert_not_called()
+        self.assertEqual(dst.read_bytes(), b"a\nb\n")
+
+    def test_is_binary_file_catches_oserror_only(self) -> None:
+        """is_binary_file returns False on OSError rather than swallowing unrelated exceptions."""
+        from drift.utils.file_inspect import is_binary_file
+
+        missing = self.root / "missing.bin"
+        self.assertFalse(is_binary_file(missing))
+        with patch.object(Path, "open", side_effect=RuntimeError("unexpected bug")):
+            with self.assertRaises(RuntimeError):
+                is_binary_file(missing)
+
+
 if __name__ == "__main__":
     unittest.main()
 

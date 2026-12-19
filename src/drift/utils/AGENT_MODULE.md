@@ -42,6 +42,7 @@
 * `encode_dot_prefix(relative_path: Path) -> Path`: Translates `dot-` segments to `.` (`dot-config/nvim` $\rightarrow$ `.config/nvim`). Requires `check_is_relative_path(relative_path)`.
 * `decode_dot_prefix(relative_path: Path) -> Path`: Translates `.` segments back to `dot-` (`.config/nvim` $\rightarrow$ `dot-config/nvim`). Requires `check_is_relative_path(relative_path)`.
 * `relative_path_between(from_dir: Path, to_path: Path) -> Path`: Computes relative path from `from_dir` to `to_path`.
+* `normalize_readlink_target(raw: str) -> Path`: Strips Windows extended-length prefixes (`\\?\UNC\` $\rightarrow$ `\\`, `\\?\`) from `os.readlink()` output on `win32`; leaves POSIX unchanged.
 * `compute_relative_symlink_target(source_path: Path, link_parent_dir: Path) -> Path`: Computes relative symlink target pointing from `link_parent_dir` to `source_path`.
 * `to_relative_path(path: Path, base_dir: Path) -> Path` & `to_relative_posix(path: Path, base_dir: Path) -> str`: Converts `path` relative to `base_dir`.
 * `rebase_path(path: Optional[Path], old_base: Path, new_base: Path) -> Optional[Path]`: Rebases `path` from `old_base` onto `new_base` if relative to `old_base`.
@@ -50,11 +51,13 @@
 * `is_binary_file(file_path: Path) -> bool`: Detects NUL bytes in the first 8 KB.
 * `file_hash(file_path: Path) -> str`: Computes MD5 hex digest of a file for change tracking.
 * `normalize_newlines(content: bytes, line_ending: LineEnding = LineEnding.LF) -> bytes`: Normalizes CRLF/LF line endings.
-* `contents_differ(file1: Path, file2: Path, convert_line_endings: Optional[bool] = None) -> bool`: Compares file contents or symlink targets.
+* `contents_differ(file1: Path, file2: Path, convert_line_endings: Optional[bool] = None) -> bool`: Compares regular file contents (follows symlinks, raises `ValueError` on directories, returns `False` when both paths are missing or both are broken symlinks).
 * `permissions_differ(file1: Path, file2: Path) -> bool` & `is_mode_only_change(file1: Path, file2: Path, ...) -> bool`: Compares POSIX executable/mode bits (`0o777`).
 * `tree_files(dir_path: Path) -> List[Path]`: Recursively lists relative file paths under `dir_path`.
 * `is_temp_file(file_name_or_path: Union[str, Path]) -> bool`: Matches `TEMPORARY_FILE_PATTERNS`.
 * `is_concrete_dir(path: Path) -> bool`: Returns `True` iff `path.is_dir() and not path.is_symlink()`.
+* `resolve_symlink_target(path: Path) -> Tuple[Path, bool]`: Safely resolves symlinks, returning `(target_path, is_broken)` (`(path, False)` for non-symlinks; `(resolved_target, True)` for broken links; `(path, True)` on `OSError`/`RuntimeError`).
+* `check_symlinks_same_target(link_a: Path, link_b: Path) -> bool`: Compares two symlinks by normalized raw `os.readlink()` target via `normalize_readlink_target()`.
 * `is_internal_lock_file(path: Path, base_dir: Optional[Path] = None) -> bool`: Identifies `.drift/render_lock.json`.
 * `is_internal_render_artifact(path: Path, base_dir: Optional[Path] = None) -> bool`: Identifies `.drift/render` and any entries beneath it.
 * `is_render_only_control_path(path: Path, base_dir: Optional[Path] = None) -> bool`: Identifies render-only control-plane artifacts (`.drift/render_lock.json` or `.drift/render/`).
@@ -63,14 +66,14 @@
 
 ### [`file_ops.py`](file_ops.py) — Physical Filesystem Mutations (with Optional `sudo`)
 * `ensure_dir(path: Path, sudo: bool = False) -> None`: Creates directory hierarchy (`mkdir -p`).
-* `assert_writable(path: Path, sudo: bool = False) -> None`: Raises `TargetPermissionError` if `path` (or nearest existing ancestor) is not writable.
+* `assert_writable(path: Path, sudo: bool = False) -> None`: Raises `PermissionError` if `path` (or nearest existing ancestor) is not writable.
 * `prune_empty_parents(dir_path: Path, limit_dir: Path) -> None`: Removes empty parent directories upward stopping at `limit_dir`.
-* `copy_permissions(src: Path, dst: Path, sudo: bool = False) -> None`: Synchronizes POSIX file mode bits from `src` to `dst`.
+* `copy_permissions(src: Path, dst: Path, sudo: bool = False) -> None`: Synchronizes POSIX file mode bits (`& 0o777`) from `src` to `dst`, skipping symlinks and logging failures symmetrically.
 * `remove_tree(path: Path, sudo: bool = False) -> None`: Recursively removes a directory tree or file (`rm -rf` / `shutil.rmtree` with read-only clearing).
-* `remove_file_or_empty_dir(path: Path, sudo: bool = False) -> bool`: Safely removes a file, symlink, or **empty** directory (`rmdir`); skips non-empty directories with a warning.
+* `remove_file_or_empty_dir(path: Path, sudo: bool = False) -> bool`: Safely removes a file, symlink, or **empty** directory (`rmdir`); skips non-empty directories with a warning (and lets `sudo rmdir` enforce emptiness on unreadable `0o700` dirs on POSIX).
 * `remove_with_parents(file_path: Path, limit_dir: Optional[Path] = None) -> None`: Removes file and prunes empty parent directories up to `limit_dir`.
 * `create_symlink(src: Path, dst: Path, sudo: bool = False) -> None` & `copy_symlink(src: Path, dst: Path, sudo: bool = False) -> None`: Creates or clones relative/target symlinks.
-* `copy_file(src: Path, dst: Path, sudo: bool = False, convert_line_endings: Optional[bool] = None, ...) -> None`: Copies file preserving permissions and optional line-ending normalization.
+* `copy_file(src: Path, dst: Path, sudo: bool = False, line_ending: LineEnding = LineEnding.PRESERVE, follow_symlinks: bool = True) -> None`: Copies file preserving permissions and optional line-ending normalization.
 * `write_file(dst: Path, content: Union[str, bytes], sudo: bool = False, permission: Optional[int] = None) -> None`: Atomically writes content to `dst` (temp file + `os.replace`, or `sudo mv`). `permission=None` preserves an existing regular file's mode; new files (or replaced symlinks) get `0o666 & ~umask`.
 * `copy_tree(src: Path, dst: Path, sudo: bool = False) -> None` & `move_tree(src: Path, dst: Path, sudo: bool = False) -> None`: Copies or moves directory trees or files.
 

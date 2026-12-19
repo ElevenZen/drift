@@ -25,6 +25,8 @@ Pipeline Architecture:
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
     Layer 1: Diff/Listing Models & Traversal Predicates
+        _resolve_or_self(path) -> Path
+        _to_repo_rel(rel, translate_mode) -> Path
         FolderDiff (added, modified, deleted, matches, permissions_differ, is_mode_only_change)
         FolderListingContext (immutable traversal configuration)
         build_junk_ignore_handler() -> DriftIgnore
@@ -42,16 +44,35 @@ Layers (ordered bottom-up by dependency):
 ===============================================================================
 """
 
-import os
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, List, Tuple, Union, Set
 from .constants import DEFAULT_JUNK_IGNORE_PATTERNS, DirMode
 from .ignore import DriftIgnore, IgnoreHandler
-from ..utils.path_utils import decode_dot_prefix, encode_dot_prefix, is_relative_to
+from ..utils.file_inspect import check_symlinks_same_target, resolve_symlink_target
+from ..utils.func_utils import branch
+from ..utils.path_utils import (
+    decode_dot_prefix,
+    encode_dot_prefix,
+    is_relative_to,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _resolve_or_self(path: Path) -> Path:
+    """Returns path.resolve(), falling back to path itself on resolution failure."""
+    try:
+        return path.resolve()
+    except Exception:
+        return path
+
+
+def _to_repo_rel(rel: Path, translate_mode: Optional[str]) -> Path:
+    """Converts rel to repo (`dot-` prefixed) coordinate space when translate_mode is 'reverse'."""
+    return branch(translate_mode == "reverse", lambda: decode_dot_prefix(rel), lambda: rel)
+
 
 @dataclass
 class FolderDiff:
@@ -127,105 +148,58 @@ def compare_folders(
 
     def visited_test_add(visited: set, rel: Path) -> Optional[Path]:
         """Returns None if visited, else adds resolved path to visited and returns key."""
-        try:
-            real_key = rel.resolve()
-        except Exception:
-            real_key = rel
+        real_key = _resolve_or_self(rel)
         if real_key in visited:
             return None
         visited.add(real_key)
         return real_key
 
-    def add_children_as_deleted(p_dst: Path, rel: Path, visited: set):
-        """rel is relative to src_dir."""
-        repo_rel = rel
-        if translate_mode == "reverse":
-            repo_rel = decode_dot_prefix(rel)
+    def _add_subtree(p: Path, rel: Path, visited: set, *, is_deleted: bool) -> None:
+        """Records a file, symlink, or directory subtree as added or deleted (rel relative to src_dir)."""
+        repo_rel = _to_repo_rel(rel, translate_mode)
+        entry_is_symlink = p.is_symlink()
+        # Preserve p.is_dir() for ignore matching so trailing-slash rules match symlinks to directories
+        # regardless of resolve_symlinks (verified by test_ignored_symlink_to_directory_with_trailing_slash_rule).
+        entry_is_dir = p.is_dir()
 
-        if ignore_handler and ignore_handler.match_path(repo_rel, is_dir=p_dst.is_dir()):
+        if ignore_handler and ignore_handler.match_path(repo_rel, is_dir=entry_is_dir):
             return
 
-        if p_dst.is_symlink():
+        target_list = diff.deleted if is_deleted else diff.added
+
+        if entry_is_symlink:
             if not resolve_symlinks:
-                diff.deleted.append(rel)
+                target_list.append(rel)
             else:
-                # resolve and recur
-                try:
-                    real_target = p_dst.resolve()
-                    if not real_target.exists():
-                        diff.deleted.append(rel)
-                    else:
-                        add_children_as_deleted(real_target, rel, visited)
-                except Exception:
-                    diff.deleted.append(rel)
-        elif p_dst.is_file():
-            diff.deleted.append(rel)
-        elif p_dst.is_dir():
-            real_key = visited_test_add(visited, p_dst)
+                real_target, is_broken = resolve_symlink_target(p)
+                if is_broken:
+                    target_list.append(rel)
+                else:
+                    _add_subtree(real_target, rel, visited, is_deleted=is_deleted)
+        elif p.is_file():
+            target_list.append(rel)
+        elif entry_is_dir:
+            real_key = visited_test_add(visited, p)
             if real_key is None:
                 return
             try:
-                is_empty = not any(p_dst.iterdir())
+                is_empty = not any(p.iterdir())
                 if mode == DirMode.ALL_DIRS and (rel != Path("") or is_empty):
-                    diff.deleted.append(rel)
+                    target_list.append(rel)
                 elif mode == DirMode.ONLY_EMPTY_DIR and is_empty:
-                    diff.deleted.append(rel)
-                for child in p_dst.iterdir():
-                    # Compute dst_rel and then untranslate to get src_rel
-                    dst_rel = _translate(rel) / child.name
-                    new_src_rel = _untranslate(dst_rel)
-                    add_children_as_deleted(child, new_src_rel, visited)
+                    target_list.append(rel)
+                for child in p.iterdir():
+                    child_rel = _untranslate(_translate(rel) / child.name) if is_deleted else (rel / child.name)
+                    _add_subtree(child, child_rel, visited, is_deleted=is_deleted)
             finally:
                 visited.remove(real_key)
 
-    def add_children_as_added(p_src: Path, rel: Path, visited: set):
-        """rel is relative to src_dir."""
-        repo_rel = rel
-        if translate_mode == "reverse":
-            repo_rel = decode_dot_prefix(rel)
-
-        if ignore_handler and ignore_handler.match_path(repo_rel, is_dir=p_src.is_dir()):
-            return
-
-        if p_src.is_symlink():
-            if not resolve_symlinks:
-                diff.added.append(rel)
-            else:
-                # resolve and recur
-                try:
-                    real_target = p_src.resolve()
-                    if not real_target.exists():
-                        diff.added.append(rel)
-                    else:
-                        add_children_as_added(real_target, rel, visited)
-                except Exception:
-                    diff.added.append(rel)
-        elif p_src.is_file():
-            diff.added.append(rel)
-        elif p_src.is_dir():
-            real_key = visited_test_add(visited, p_src)
-            if real_key is None:
-                return
-            try:
-                is_empty = not any(p_src.iterdir())
-                if mode == DirMode.ALL_DIRS and (rel != Path("") or is_empty):
-                    diff.added.append(rel)
-                elif mode == DirMode.ONLY_EMPTY_DIR and is_empty:
-                    diff.added.append(rel)
-                for child in p_src.iterdir():
-                    add_children_as_added(child, rel / child.name, visited)
-            finally:
-                visited.remove(real_key)
-
-    def _resolve_target(p: Path) -> Tuple[Path, bool]:
-        """Resolves symlink target safely and returns (target_path, is_broken)."""
-        if not p.is_symlink():
-            return p, False
-        try:
-            target = p.resolve()
-            return target, not target.exists()
-        except Exception:
-            return p, True
+    def _compare_raw_symlinks(p_src: Path, p_dst: Path, rel: Path) -> None:
+        """Compares two symlinks by normalized raw readlink target."""
+        if check_symlinks_same_target(p_src, p_dst):
+            diff.matches.append(rel)
+        else:
+            diff.modified.append(rel)
 
     def _compare_symlink_entry(p_src: Path, p_dst: Path, rel: Path, visited: set) -> None:
         src_is_symlink = p_src.is_symlink()
@@ -233,8 +207,8 @@ def compare_folders(
 
         if resolve_symlinks:
             # 1a. Resolve both and check for broken symlinks
-            src_target, src_broken = _resolve_target(p_src)
-            dst_target, dst_broken = _resolve_target(p_dst)
+            src_target, src_broken = resolve_symlink_target(p_src)
+            dst_target, dst_broken = resolve_symlink_target(p_dst)
 
             if not src_broken and not dst_broken:
                 # Both resolved targets exist, recursively compare resolved paths
@@ -243,13 +217,7 @@ def compare_folders(
 
             # at least one is broken symlink, compare symlink targets directly
             if src_is_symlink and dst_is_symlink:
-                try:
-                    if os.readlink(p_src) == os.readlink(p_dst):
-                        diff.matches.append(rel)
-                    else:
-                        diff.modified.append(rel)
-                except Exception:
-                    diff.modified.append(rel)
+                _compare_raw_symlinks(p_src, p_dst, rel)
             else:
                 diff.modified.append(rel)
             return
@@ -257,19 +225,13 @@ def compare_folders(
         else:
             # 1b. Raw comparison (resolve_symlinks=False)
             if src_is_symlink and dst_is_symlink:
-                try:
-                    if os.readlink(p_src) == os.readlink(p_dst):
-                        diff.matches.append(rel)
-                    else:
-                        diff.modified.append(rel)
-                except Exception:
-                    diff.modified.append(rel)
+                _compare_raw_symlinks(p_src, p_dst, rel)
                 return
 
             # Exactly one is a symlink: check for directory type mismatches
             if src_is_symlink:
                 if p_dst.is_dir():
-                    add_children_as_deleted(p_dst, rel, visited)
+                    _add_subtree(p_dst, rel, visited, is_deleted=True)
                     diff.added.append(rel)
                 else:
                     diff.modified.append(rel)
@@ -278,7 +240,7 @@ def compare_folders(
             if dst_is_symlink:
                 if p_src.is_dir():
                     diff.deleted.append(rel)
-                    add_children_as_added(p_src, rel, visited)
+                    _add_subtree(p_src, rel, visited, is_deleted=False)
                 else:
                     diff.modified.append(rel)
                 return
@@ -287,11 +249,11 @@ def compare_folders(
         # Both are physical non-symlinks: compare types and contents
         if p_src.is_dir() and p_dst.is_file():
             diff.deleted.append(rel)
-            add_children_as_added(p_src, rel, visited)
+            _add_subtree(p_src, rel, visited, is_deleted=False)
             return
 
         if p_src.is_file() and p_dst.is_dir():
-            add_children_as_deleted(p_dst, rel, visited)
+            _add_subtree(p_dst, rel, visited, is_deleted=True)
             diff.added.append(rel)
             return
 
@@ -325,8 +287,7 @@ def compare_folders(
                     for d_name in sorted(list(dst_names - claimed_dst_names)):
                         new_dst_rel = _translate(rel) / d_name
                         new_src_rel = _untranslate(new_dst_rel)
-                        _compare_recursive(src_dir / new_src_rel, p_dst / d_name,
-                                           new_src_rel, visited)
+                        _add_subtree(p_dst / d_name, new_src_rel, visited, is_deleted=True)
             finally:
                 visited.remove(pair_key)
 
@@ -345,13 +306,15 @@ def compare_folders(
         # rel is relative to src_dir
         # visited is a set of resolved paths to avoid infinite loops with symlinks
         # two kinds of visited keys: (src_resolved, dst_resolved) for directories, and src_resolved for files/symlinks
-        repo_rel = rel
-        if translate_mode == "reverse":
-            repo_rel = decode_dot_prefix(rel)
+        repo_rel = _to_repo_rel(rel, translate_mode)
 
-        src_exists = p_src.exists() or p_src.is_symlink()
-        dst_exists = p_dst.exists() or p_dst.is_symlink()
+        src_is_symlink = p_src.is_symlink()
+        dst_is_symlink = p_dst.is_symlink()
+        src_exists = p_src.exists() or src_is_symlink
+        dst_exists = p_dst.exists() or dst_is_symlink
 
+        # Preserve .is_dir() for ignore matching so trailing-slash rules match symlinks to directories
+        # regardless of resolve_symlinks.
         is_dir = p_src.is_dir() if src_exists else p_dst.is_dir()
         is_src_ignored = ignore_handler and ignore_handler.match_path(repo_rel, is_dir=is_dir)
         if is_src_ignored:
@@ -361,15 +324,15 @@ def compare_folders(
             return
 
         if not src_exists:
-            add_children_as_deleted(p_dst, rel, visited)
+            _add_subtree(p_dst, rel, visited, is_deleted=True)
             return
 
         if not dst_exists:
-            add_children_as_added(p_src, rel, visited)
+            _add_subtree(p_src, rel, visited, is_deleted=False)
             return
 
         # 1. If at least one of them is a symlink:
-        if p_src.is_symlink() or p_dst.is_symlink():
+        if src_is_symlink or dst_is_symlink:
             _compare_symlink_entry(p_src, p_dst, rel, visited)
             return
 
@@ -381,6 +344,7 @@ def compare_folders(
     diff.added = sorted(list(set(diff.added)))
     diff.modified = sorted(list(set(diff.modified)))
     diff.deleted = sorted(list(set(diff.deleted)))
+    diff.matches = sorted(list(set(diff.matches)))
     diff.permissions_differ = sorted(list(set(diff.permissions_differ)))
     return diff
 
@@ -434,26 +398,21 @@ def check_circular_dest_symlink(
     if dest_dir is None or not symlink_path.is_symlink():
         return False
 
-    try:
-        resolved_symlink = symlink_path.resolve()
-    except Exception:
-        resolved_symlink = symlink_path
+    resolved_symlink = _resolve_or_self(symlink_path)
+    dest_dir_resolved = _resolve_or_self(dest_dir)
 
     try:
-        if not is_relative_to(resolved_symlink, dest_dir):
+        if not is_relative_to(resolved_symlink, dest_dir_resolved):
             return False
 
         expected_counterpart = dest_dir / repo_rel
-        try:
-            expected_counterpart_resolved = expected_counterpart.resolve()
-        except Exception:
-            expected_counterpart_resolved = expected_counterpart
+        expected_counterpart_resolved = _resolve_or_self(expected_counterpart)
 
         if resolved_symlink != expected_counterpart_resolved:
             logger.warning(
-                f"⚠️  [REVERSE-SYNC] Circular self-referential directory symlink detected at '{symlink_path}' "
-                f"(resolves to '{resolved_symlink}' inside destination repository '{dest_dir}', "
-                f"differing from expected counterpart '{expected_counterpart}'). "
+                f"⚠️  [REVERSE-SYNC] Circular self-referential directory symlink detected at '{symlink_path.as_posix()}' "
+                f"(resolves to '{resolved_symlink.as_posix()}' inside destination repository '{dest_dir.as_posix()}', "
+                f"differing from expected counterpart '{expected_counterpart.as_posix()}'). "
                 f"Skipping recursive traversal to prevent duplicate nesting."
             )
             return True
@@ -483,11 +442,7 @@ def _traverse_directory_children(
                 collected_paths.append(current_rel)
         else:
             for child_path in child_entries:
-                child_rel = (
-                    current_rel / child_path.name
-                    if current_rel != Path("")
-                    else Path(child_path.name)
-                )
+                child_rel = current_rel / child_path.name
                 _walk_folder_entry(child_path, child_rel, visited_dirs, collected_paths, context)
     finally:
         visited_dirs.remove(resolved_dir)
@@ -501,21 +456,22 @@ def _walk_folder_entry(
     context: FolderListingContext,
 ) -> None:
     """Inspects a single filesystem entry, classifying it as ignored, leaf, or directory node."""
-    ignore_check_rel = (
-        decode_dot_prefix(current_rel)
-        if context.translate_mode == "reverse"
-        else current_rel
-    )
+    ignore_check_rel = _to_repo_rel(current_rel, context.translate_mode)
+
+    entry_is_symlink = current_path.is_symlink()
+    # Compute .is_dir() once; intentionally follows symlinks so trailing-slash ignore rules match
+    # symlinks pointing to directories regardless of context.resolve_symlinks.
+    entry_is_dir = current_path.is_dir()
 
     if context.ignore_handler and context.ignore_handler.match_path(
-        ignore_check_rel, is_dir=current_path.is_dir()
+        ignore_check_rel, is_dir=entry_is_dir
     ):
         return
 
-    if check_is_junk_entry(current_rel, is_dir=current_path.is_dir(), context=context):
+    if check_is_junk_entry(current_rel, is_dir=entry_is_dir, context=context):
         return
 
-    if current_path.is_symlink() and not context.resolve_symlinks:
+    if entry_is_symlink and not context.resolve_symlinks:
         collected_paths.append(current_rel)
         return
 
@@ -523,7 +479,7 @@ def _walk_folder_entry(
         collected_paths.append(current_rel)
         return
 
-    if current_path.is_dir():
+    if entry_is_dir:
         if check_circular_dest_symlink(
             symlink_path=current_path,
             dest_dir=context.dest_dir,
@@ -531,10 +487,7 @@ def _walk_folder_entry(
         ):
             return
 
-        try:
-            resolved_dir = current_path.resolve()
-        except Exception:
-            resolved_dir = current_path
+        resolved_dir = _resolve_or_self(current_path)
 
         if context.dir_mode == DirMode.ALL_DIRS and current_rel != context.root_rel_prefix:
             collected_paths.append(current_rel)

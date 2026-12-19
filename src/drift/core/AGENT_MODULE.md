@@ -45,7 +45,7 @@
 * `DriftIgnore.load_from_dir(package_dir: Path, is_source: bool = False) -> DriftIgnore`: Loads `.drift_ignore` (from root if `is_source=True`, else `.drift/.drift_ignore`; rejects nested ignore files with `ValueError`).
 * `DriftIgnore.match_path(rel_path: Union[str, Path], is_dir: bool = False) -> bool`: Evaluates GNU Stow 2-group PCRE regex patterns (Group 1 with `/` matches `/rel_path`; Group 2 without `/` matches `basename`) and permanently ignores `.drift/`.
 * `DriftIgnore.filter_deployable_files(install_pkg_dir: Path, include_empty_dirs: bool = True) -> List[Path]`: Returns sorted relative deployable paths (translating `<dir>/.drift_keep` to `<dir>` when `include_empty_dirs=True`).
-* `resolve_deployable_paths_with_empty_dirs(paths: Iterable[Path]) -> Tuple[List[Path], Set[Path]]`: Maps `.drift_keep` stub paths to parent empty directories.
+* `resolve_deployable_paths_with_empty_dirs(paths: Sequence[Path], ignore_handler: Optional[IgnoreHandler] = None) -> List[Path]`: Transforms raw file paths into deployable paths, mapping `.drift_keep` stubs whose parent has no regular files into empty directory leaf paths.
 
 ### [`folder_diff.py`](folder_diff.py) — Directory Tree Comparison
 * `FolderDiff(added: List[Path], modified: List[Path], deleted: List[Path], matches: List[Path], permissions_differ: List[Path])` (`matches` marked `metadata={"serialize": False}` so JSON deltas omit unchanged files).
@@ -55,7 +55,7 @@
 ### [`file_action.py`](file_action.py) — `FileAction` Algebra, Execution & Write-Ahead Log (WAL)
 * `FileActionType(str, Enum)`: `CREATE_SYMLINK`, `CREATE_COPY`, `UPDATE_COPY`, `UPDATE_PERMISSION`, `ENSURE_DIR`, `CREATE_KEEP_FILE`, `SKIP_IDENTICAL`, `BACKUP_OVERWRITE`, `BACKUP_PRUNE`, `DELETE_ITEM`, `DELETE_TREE`, `RENDER_ITEM`, `WRITE_CONFIG`, `WRITE_CACHE`, `INFO_MESSAGE`.
 * `FileAction`, `NormalFileAction`, `BackupFileAction(backup_package_dir: Path, ...)`: Action dataclasses with polymorphic `FileAction.from_dict(data)` deserialization and `rebase_file_action(action, old_base, new_base)`.
-* `FileActionExecutionContext(sudo=False, resolve_symlinks=True, convert_line_endings=None, wal_dir=None)`.
+* `FileActionExecutionContext(sudo=False, resolve_symlinks=True, wal_dir=None)`.
 * `execute_single_action(context: FileActionExecutionContext, action: FileAction) -> None` & `execute_delivery_actions(context: FileActionExecutionContext, actions: Sequence[FileAction]) -> None`: Executes planned actions sequentially and appends reversible actions to `context.wal_dir / "actions.json"`.
 * `backup_item(src: Path, backup_dest: Path, backup_package_dir: Path, sudo: bool = False, resolve_symlinks: bool = True) -> None`: Moves displaced host item to `backup_dest`, stashing any pre-existing backup at `backup_dest` into `backup/<pkg>/wal/stash/` via `rebase_path`.
 * **WAL Recovery & Hygiene**:
@@ -67,10 +67,10 @@
 ### [`folder_delivery.py`](folder_delivery.py) — Pure Per-Path Folder Delivery Planner
 * `DeliveryInspectionContext`: Frozen context (`target_dir`, `source_dir`, `drift_root`, `install_method`, `is_first_time`, `backup_pkg_dir`, `backup_subfolder`, `source_dir_mask`, `reverse_mode`, `reinstall`), with `.check_is_symlink_pointing_into_drift_root(symlink_path: Path) -> bool` (resolving `self.drift_root` on demand rather than eagerly in `__post_init__`).
 * `assert_target_dir_outside_drift_root(target_dir: Path, drift_root: Path) -> None`: Raises `InstallCollisionError` if `target_dir.resolve()` is inside or equal to `drift_root.resolve()`.
-* `plan_folder_delivery(context: DeliveryInspectionContext, deployable_files: Sequence[Path], deployed_files: Sequence[Path] = (), empty_dirs: AbstractSet[Path] = frozenset()) -> List[FileAction]`: Pure, side-effect-free planner inspecting ancestor directories (shallowest-first), leaf files/symlinks/empty dirs, and historical orphans.
-* `plan_backup_restoration(backup_overwritten_dir, target_dir, drift_root, backup_pkg_dir) -> List[FileAction]`: Compiles backup restoration actions (routing any ancestor collision backups to `deleted/`).
+* `plan_folder_delivery(context: DeliveryInspectionContext, deployable_files: Sequence[Path], deployed_files: Sequence[Path] = ()) -> List[FileAction]`: Pure, side-effect-free planner inspecting ancestor directories (shallowest-first), leaf files/symlinks/empty dirs, and historical orphans.
+* `plan_backup_restoration(backup_overwritten_dir: Path, target_dir: Path, drift_root: Path, exclude_targets: Collection[Path] = ()) -> List[FileAction]`: Compiles backup restoration actions (skipping any paths in `exclude_targets`, routing ancestor collision backups to `deleted/`).
 * `plan_symlink_conversions(deployed_files, target_dir, install_pkg_dir) -> List[FileAction]`: Compiles symlink-to-copy actions for `drift uninstall --detach`.
-* `HostFileDriftKind(str, Enum)` & `inspect_host_file_drift(rel_path, target_dir, install_pkg_dir, install_method) -> Optional[HostFileDriftKind]`: Typed divergence classification (`SYMLINK_POINTS_ELSEWHERE`, `SYMLINK_REPLACED_BY_FILE`, `FILE_REPLACED_BY_SYMLINK`, `REPLACED_BY_DIRECTORY`, `CONTENT_MODIFIED` with `.description`), reusing `_check_symlink_points_to_source()` (Windows `\\?\` & relative-link aware) and `_check_contents_differ()` (exception-safe).
+* `HostFileDriftKind(str, Enum)` & `inspect_host_file_drift(rel_path, target_dir, install_pkg_dir, install_method) -> Optional[HostFileDriftKind]`: Typed divergence classification (`SYMLINK_POINTS_ELSEWHERE`, `SYMLINK_REPLACED_BY_FILE`, `FILE_REPLACED_BY_SYMLINK`, `REPLACED_BY_DIRECTORY`, `CONTENT_MODIFIED` with `.description`), reusing `_check_symlink_points_to_source()` (via `normalize_readlink_target()` & relative-link resolution) and `_check_contents_differ()` (exception-safe).
 * `plan_file_removals(deployed_files, target_dir) -> List[FileAction]`: Compiles `DELETE_ITEM` actions for uninstalled files/dirs (deepest-first).
 * `plan_actions_from_folder_diff(diff: FolderDiff, src_dir: Path, dst_dir: Path) -> List[FileAction]`: Compiles staging actions from a `FolderDiff`.
 

@@ -1254,6 +1254,105 @@ class TestFolderListingHelpers(unittest.TestCase):
         with self.assertRaises((AttributeError, Exception)):
             ctx.dir_mode = DirMode.NO_DIR  # type: ignore
 
+    def test_compare_folders_unclaimed_dst_dot_prefix_literal(self) -> None:
+        """Unclaimed literal 'dot-foo' in dst is reported as deleted rather than colliding with src/'dot-foo'."""
+        src = self.base / "src_dot"
+        dst = self.base / "dst_dot"
+        src.mkdir()
+        dst.mkdir()
+        (src / "dot-foo").write_text("for .foo", encoding="utf-8")
+        (dst / ".foo").write_text("for .foo", encoding="utf-8")
+        (dst / "dot-foo").write_text("literal orphan", encoding="utf-8")
+
+        diff = compare_folders(src, dst, translate_mode="forward", dir_mode=DirMode.NO_DIR)
+        self.assertEqual(diff.added, [])
+        self.assertEqual(diff.modified, [])
+        self.assertEqual(diff.deleted, [Path("dot-foo")])
+        self.assertEqual(diff.matches, [Path("dot-foo")])
+
+    @unittest.skipUnless(CAN_SYMLINK, "Symlinks require elevated privileges on Windows")
+    def test_check_circular_dest_symlink_unresolved_dest_dir(self) -> None:
+        """check_circular_dest_symlink resolves dest_dir before containment checks."""
+        real_dest = self.base / "real_dest"
+        real_dest.mkdir()
+        (real_dest / "plugins").mkdir()
+        dest_alias = self.base / "dest_alias"
+        dest_alias.symlink_to(real_dest)
+
+        bad_link = self.base / "bad_alias_link"
+        bad_link.symlink_to(real_dest / "plugins")
+
+        set_test_mode(True, enable_logging=True)
+        try:
+            with self.assertLogs("drift.core.folder_diff", level="WARNING"):
+                self.assertTrue(
+                    check_circular_dest_symlink(bad_link, dest_alias, Path("other/location"))
+                )
+        finally:
+            set_test_mode(True, enable_logging=False)
+
+    @unittest.skipUnless(CAN_SYMLINK, "Symlinks require elevated privileges on Windows")
+    def test_compare_folders_symlink_normalizes_windows_extended_prefix(self) -> None:
+        """compare_folders compares symlink targets through normalize_readlink_target on Windows."""
+        src = self.base / "sym_src"
+        dst = self.base / "sym_dst"
+        src.mkdir()
+        dst.mkdir()
+        src_link = src / "cfg"
+        dst_link = dst / "cfg"
+        src_link.symlink_to(self.base / "missing_a")
+        dst_link.symlink_to(self.base / "missing_b")
+
+        def _fake_readlink(p: Path) -> str:
+            return r"\\?\UNC\srv\share\cfg" if p == src_link else r"\\srv\share\cfg"
+
+        from unittest.mock import patch
+
+        with patch("drift.utils.path_utils.sys.platform", "win32"), patch(
+            "drift.utils.file_inspect.os.readlink", side_effect=_fake_readlink
+        ):
+            diff = compare_folders(src, dst, resolve_symlinks=False)
+            self.assertEqual(diff.modified, [])
+            self.assertEqual(diff.matches, [Path("cfg")])
+
+    def test_compare_folders_matches_sorted_and_deduplicated(self) -> None:
+        """compare_folders returns sorted, deduplicated matches just like added/modified/deleted."""
+        src = self.base / "match_src"
+        dst = self.base / "match_dst"
+        src.mkdir()
+        dst.mkdir()
+        for name in ("z.txt", "a.txt", "m.txt"):
+            (src / name).write_text("same", encoding="utf-8")
+            (dst / name).write_text("same", encoding="utf-8")
+
+        diff = compare_folders(src, dst, dir_mode=DirMode.NO_DIR)
+        self.assertEqual(diff.matches, [Path("a.txt"), Path("m.txt"), Path("z.txt")])
+
+    @unittest.skipUnless(CAN_SYMLINK, "Symlinks require elevated privileges on Windows")
+    def test_list_folder_paths_trailing_slash_ignore_and_no_recurse_when_unresolved(self) -> None:
+        """_walk_folder_entry computes is_dir once (matching dir symlinks for ignore rules) and does not recurse when resolve_symlinks=False."""
+        target_dir = self.base / "real_dir_target"
+        target_dir.mkdir()
+        (target_dir / "inner.txt").write_text("inner", encoding="utf-8")
+        root = self.base / "list_root"
+        root.mkdir()
+        (root / "dir_link").symlink_to(target_dir)
+
+        seen_is_dir = {}
+
+        class _RecordingIgnore:
+            def match_path(self, rel_path: Path, is_dir: bool = False) -> bool:
+                seen_is_dir[rel_path] = is_dir
+                return False
+
+        listed = list_folder_paths(
+            root,
+            ignore_handler=_RecordingIgnore(),  # type: ignore[arg-type]
+            resolve_symlinks=False,
+        )
+        self.assertEqual(listed, [Path("dir_link")])
+        self.assertTrue(seen_is_dir[Path("dir_link")])
+
 
 if __name__ == "__main__":
     unittest.main()

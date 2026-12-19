@@ -5,9 +5,7 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Pipeline Architecture:
-    1. Mode & Stub File Primitives:
-        _sync_file_mode(target_file, patch_from) [Layer 1]
-            - Copies st_mode permissions from patch_from onto target_file (logs warning on error)
+    1. Stub File Primitives:
         ensure_empty_keep_file(keep_file) [Layer 1]
             - Normalizes a .drift_keep stub in install/ to a 0-byte regular file (0o644),
               replacing symlinks or truncating non-empty files
@@ -24,7 +22,7 @@ Pipeline Architecture:
               (resolve_source_file_path) from src/
         patch_and_edit(target_file, patch_content, accept_conflicts=False, open_editor=False) [Layer 2]
             - Applies unified/de-rendered hunks via apply_source_patch when patch_content.has_changes
-            - Synchronizes permissions via _sync_file_mode(target_file, patch_content.patch_from) [Layer 1]
+            - Synchronizes permissions via copy_permissions(patch_content.patch_from, target_file)
             - Optionally launches $EDITOR via launch_single_file_editor
 
     3. Composite Rename & Interactive Fallback Strategies:
@@ -41,8 +39,7 @@ Pipeline Architecture:
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
-    Layer 1: Mode & Stub File Primitives
-        _sync_file_mode
+    Layer 1: Stub File Primitives
         ensure_empty_keep_file
     Layer 2: Atomic Addition, Deletion & Patch Actions
         adopt_addition
@@ -67,22 +64,13 @@ from ..config.render_engine_config import RenderEngineRegistry
 from ..core.constants import DRIFT_IGNORE_FILE_NAME, DRIFT_KEEP_FILE_NAME
 from ..models.adopt_models import AdoptPatch
 from ..utils.editor_utils import launch_side_by_side_editor, launch_single_file_editor
-from ..utils.file_ops import copy_file, ensure_dir, remove_file_or_empty_dir, remove_tree
+from ..utils.file_inspect import is_concrete_dir
+from ..utils.file_ops import copy_file, copy_permissions, ensure_dir, remove_file_or_empty_dir, remove_tree
 from ..utils.func_utils import choose, when_none
 from .adopt_patch import apply_source_patch
 from .adopt_plan import resolve_source_file_path
 
 logger = logging.getLogger(__name__)
-
-
-def _sync_file_mode(target_file: Path, patch_from: Path) -> None:
-    """Synchronizes file mode/permissions from patch_from onto target_file."""
-    try:
-        target_file.chmod(patch_from.stat().st_mode)
-    except Exception as e:
-        logger.warning(
-            f"Failed to synchronize file permissions from '{patch_from.as_posix()}' to '{target_file.as_posix()}': {e}"
-        )
 
 
 def ensure_empty_keep_file(keep_file: Path) -> None:
@@ -118,7 +106,7 @@ def ignore_addition(pkg_dir: Path, install_pkg_dir: Path, rel_path: Path) -> Non
     """Unlinks the file/directory from install base and registers pattern in .drift_ignore."""
     install_item = install_pkg_dir / rel_path
     was_dir = install_item.is_dir()
-    if install_item.is_dir() and not install_item.is_symlink():
+    if is_concrete_dir(install_item):
         remove_tree(install_item)
     elif install_item.exists() or install_item.is_symlink():
         remove_file_or_empty_dir(install_item)
@@ -160,7 +148,7 @@ def adopt_deletion(
 ) -> None:
     """Symmetrically deletes the corresponding file or directory from declarative source folder."""
     src_dir = src_dir_to_render / rel_path
-    if src_dir.is_dir() and not src_dir.is_symlink():
+    if is_concrete_dir(src_dir):
         remove_tree(src_dir)
         return
     src_match = resolve_source_file_path(render_engines, src_dir_to_render, rel_path)
@@ -177,7 +165,7 @@ def patch_and_edit(
     """Applies an AdoptPatch (clean or with merge markers) to target_file, synchronizes file permissions from patch_content.patch_from, and optionally opens $EDITOR.
 
     Note: apply_source_patch is executed only when '@@' diff hunks or conflict clusters exist.
-    File mode/permissions are synchronized separately via _sync_file_mode when patch_content.patch_from exists.
+    File mode/permissions are synchronized separately via copy_permissions when patch_content.patch_from exists.
     """
     if patch_content.has_changes:
         success = apply_source_patch(target_file, patch_content, accept_conflicts=accept_conflicts)
@@ -187,7 +175,7 @@ def patch_and_edit(
             )
             return False
     if patch_content.patch_from is not None and patch_content.patch_from.exists():
-        _sync_file_mode(target_file, patch_content.patch_from)
+        copy_permissions(patch_content.patch_from, target_file)
     if open_editor:
         try:
             launch_single_file_editor(target_file)

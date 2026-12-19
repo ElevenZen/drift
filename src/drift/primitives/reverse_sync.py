@@ -91,6 +91,7 @@ from ..utils.path_utils import (
     encode_dot_prefix,
     decode_dot_prefix,
 )
+from ..utils.file_inspect import is_concrete_dir
 from ..utils.file_ops import prune_empty_parents
 from ..utils.func_utils import format_counted_items
 
@@ -154,7 +155,7 @@ def _gather_single_tracked_candidate(
 ) -> Tuple[List[Path], List[Path]]:
     """Gathers deployable and deployed paths for a single tracked non-FCD candidate."""
     host_target = target_dir_path / encode_dot_prefix(rel)
-    if host_target.is_dir() and not host_target.is_symlink():
+    if is_concrete_dir(host_target):
         paths = list_folder_paths(
             src_dir=host_target,
             base_rel=encode_dot_prefix(rel),

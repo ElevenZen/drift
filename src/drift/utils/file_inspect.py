@@ -29,12 +29,15 @@ Layers (ordered bottom-up by dependency):
         - tree_files(dir_path) -> List[Path]: Recursive sorted relative file paths
         - is_temp_file(file_name_or_path) -> bool: Editor/OS temporary file pattern match
         - is_concrete_dir(path) -> bool: True iff existing concrete directory (not symlink)
+        - resolve_symlink_target(path) -> Tuple[Path, bool]: Safe symlink resolve returning (target, is_broken)
+        - check_symlinks_same_target(link_a, link_b) -> bool: Normalized raw readlink target equality
         - is_internal_lock_file(path, base_dir) -> bool: True iff internal `.drift/` render lockfile
         - is_internal_render_artifact(path, base_dir) -> bool: True iff `.drift/render` or entry inside it
         - is_render_only_control_path(path, base_dir) -> bool: True iff render-only control-plane artifact
         - check_can_symlink() -> bool: Cached OS/process symlink creation capability probe
 
     Layer 2: Composite Comparison & Trackability Predicates
+        - _bytes_streams_differ(file1, file2) -> bool: Size check + 64 KB streaming byte comparison
         - contents_differ(file1, file2, convert_line_endings) -> bool:
           Byte/LF-normalized content comparison (defaults convert_line_endings=True on Windows)
         - is_mode_only_change(file1, file2, convert_line_endings) -> bool:
@@ -44,6 +47,7 @@ Layers (ordered bottom-up by dependency):
 ===============================================================================
 """
 
+import os
 import sys
 import hashlib
 import fnmatch
@@ -51,7 +55,7 @@ import logging
 import tempfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Union, List
+from typing import Optional, Union, List, Tuple
 
 from ..core.constants import (
     LineEnding,
@@ -60,6 +64,7 @@ from ..core.constants import (
     DRIFT_INTERNAL_DIR_NAME,
     DRIFT_INTERNAL_RENDER_DIR_NAME,
 )
+from .path_utils import normalize_readlink_target
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +75,7 @@ def is_binary_file(file_path: Path) -> bool:
         with file_path.open("rb") as f:
             chunk = f.read(8192)
             return b"\x00" in chunk
-    except Exception:
+    except OSError:
         return False
 
 
@@ -96,10 +101,23 @@ def normalize_newlines(content: bytes, line_ending: LineEnding = LineEnding.LF) 
         return content
 
 
+def _bytes_streams_differ(file1: Path, file2: Path) -> bool:
+    """Returns True if two regular files differ in size or streamed 64 KB byte chunks."""
+    if file1.stat().st_size != file2.stat().st_size:
+        return True
+    with file1.open("rb") as f1, file2.open("rb") as f2:
+        for chunk1, chunk2 in zip(iter(lambda: f1.read(65536), b""), iter(lambda: f2.read(65536), b"")):
+            if chunk1 != chunk2:
+                return True
+    return False
+
+
 def contents_differ(file1: Path, file2: Path, convert_line_endings: Optional[bool] = None) -> bool:
     """Returns True if the contents of file1 and file2 differ using stream comparison.
 
-    If convert_line_endings is True (default on Windows), ignores LF vs CRLF line ending differences on text files.
+    Follows symlinks, raises ValueError on directories, and returns False if both paths
+    are missing (or both are broken symlinks). If convert_line_endings is True (default
+    on Windows), ignores LF vs CRLF line ending differences on text files.
     """
     if not file1.exists() and not file2.exists():
         return False
@@ -113,29 +131,13 @@ def contents_differ(file1: Path, file2: Path, convert_line_endings: Optional[boo
     if convert_line_endings is None:
         convert_line_endings = (sys.platform == "win32")
 
-    if convert_line_endings:
-        # If either file is binary, compare byte sizes and stream chunks
-        if is_binary_file(file1) or is_binary_file(file2):
-            if file1.stat().st_size != file2.stat().st_size:
-                return True
-            with file1.open("rb") as f1, file2.open("rb") as f2:
-                for chunk1, chunk2 in zip(iter(lambda: f1.read(65536), b""), iter(lambda: f2.read(65536), b"")):
-                    if chunk1 != chunk2:
-                        return True
-            return False
-        else:
-            # Text files: compare LF-normalized bytes
-            b1 = normalize_newlines(file1.read_bytes(), line_ending=LineEnding.LF)
-            b2 = normalize_newlines(file2.read_bytes(), line_ending=LineEnding.LF)
-            return b1 != b2
-    else:
-        if file1.stat().st_size != file2.stat().st_size:
-            return True
-        with file1.open("rb") as f1, file2.open("rb") as f2:
-            for chunk1, chunk2 in zip(iter(lambda: f1.read(65536), b""), iter(lambda: f2.read(65536), b"")):
-                if chunk1 != chunk2:
-                    return True
-        return False
+    if convert_line_endings and not (is_binary_file(file1) or is_binary_file(file2)):
+        # Text files: compare LF-normalized bytes
+        b1 = normalize_newlines(file1.read_bytes(), line_ending=LineEnding.LF)
+        b2 = normalize_newlines(file2.read_bytes(), line_ending=LineEnding.LF)
+        return b1 != b2
+
+    return _bytes_streams_differ(file1, file2)
 
 
 def permissions_differ(file1: Path, file2: Path) -> bool:
@@ -180,6 +182,29 @@ def is_temp_file(file_name_or_path: Union[str, Path]) -> bool:
 def is_concrete_dir(path: Path) -> bool:
     """Read-only check returning True if the path is an existing concrete directory (not a symlink)."""
     return path.is_dir() and not path.is_symlink()
+
+
+def resolve_symlink_target(path: Path) -> Tuple[Path, bool]:
+    """Resolves a symlink target safely and returns (target_path, is_broken).
+
+    For non-symlinks returns (path, False). For broken links returns (resolved_target, True);
+    if resolution raises OSError or RuntimeError, returns (path, True).
+    """
+    if not path.is_symlink():
+        return path, False
+    try:
+        target = path.resolve()
+        return target, not target.exists()
+    except (OSError, RuntimeError):
+        return path, True
+
+
+def check_symlinks_same_target(link_a: Path, link_b: Path) -> bool:
+    """Returns True when two symlinks have identical normalized raw readlink targets."""
+    try:
+        return normalize_readlink_target(os.readlink(link_a)) == normalize_readlink_target(os.readlink(link_b))
+    except OSError:
+        return False
 
 
 def is_internal_lock_file(path: Path, base_dir: Optional[Path] = None) -> bool:
