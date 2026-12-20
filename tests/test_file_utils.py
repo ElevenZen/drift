@@ -1691,6 +1691,25 @@ class TestFilesystemCoreBatch2Regressions(unittest.TestCase):
             broken_link.symlink_to(broken_target)
             self.assertEqual(resolve_symlink_target(broken_link), (broken_target.resolve(), True))
 
+            # Simulate Python 3.9 on Windows where Path.resolve() returns the broken link itself
+            real_resolve = Path.resolve
+
+            def _py39_win_resolve(p: Path, strict: bool = False) -> Path:
+                if p == broken_link:
+                    return p
+                return real_resolve(p, strict=strict)
+
+            with patch.object(Path, "resolve", _py39_win_resolve):
+                self.assertEqual(resolve_symlink_target(broken_link), (broken_target.resolve(), True))
+
+            # Simulate a symlink cycle where Path.resolve() returns links without raising RuntimeError
+            loop_a = self.root / "loop_a"
+            loop_b = self.root / "loop_b"
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+            with patch.object(Path, "resolve", lambda p, strict=False: p):
+                self.assertEqual(resolve_symlink_target(loop_a), (loop_a, True))
+
             with patch.object(Path, "resolve", side_effect=RuntimeError("Symlink loop")):
                 self.assertEqual(resolve_symlink_target(good_link), (good_link, True))
 

@@ -55,7 +55,7 @@ import logging
 import tempfile
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional, Union, List, Tuple
+from typing import Optional, Set, Union, List, Tuple
 
 from ..core.constants import (
     LineEnding,
@@ -64,7 +64,8 @@ from ..core.constants import (
     DRIFT_INTERNAL_DIR_NAME,
     DRIFT_INTERNAL_RENDER_DIR_NAME,
 )
-from .path_utils import normalize_readlink_target
+from .func_utils import branch
+from .path_utils import check_is_absolute_path, normalize_readlink_target
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +195,24 @@ def resolve_symlink_target(path: Path) -> Tuple[Path, bool]:
         return path, False
     try:
         target = path.resolve()
+        # Python 3.9 on Windows falls back to returning the unresolved symlink path itself
+        # for broken links (GetFinalPathNameByHandle fails). Follow os.readlink() manually
+        # whenever resolve() stops on a broken symlink.
+        if not target.exists() and target.is_symlink():
+            seen: Set[Path] = set()
+            curr = target
+            while curr.is_symlink():
+                if curr in seen:
+                    return path, True
+                seen.add(curr)
+                raw_link = normalize_readlink_target(os.readlink(curr))
+                next_target = branch(
+                    check_is_absolute_path(raw_link),
+                    lambda: raw_link,
+                    lambda: curr.parent / raw_link,
+                )
+                curr = next_target.resolve()
+            target = curr
         return target, not target.exists()
     except (OSError, RuntimeError):
         return path, True
