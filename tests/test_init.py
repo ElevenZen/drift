@@ -387,10 +387,13 @@ class TestInitWorkspace(TestCaseUtilityMixin, unittest.TestCase):
     def test_init_applies_workspace_git_user_if_present(self) -> None:
         """Verifies that init_drift_workspace applies configured git identity if settings exist in template."""
         from drift.core.constants import get_default_drift_workspace_toml_content
+        from drift.utils.toml_utils import dump_toml, merge_toml, parse_toml
 
-        custom_template = (
-            get_default_drift_workspace_toml_content()
-            + "\n[settings]\ngit_user_name = \"Init Bot\"\ngit_user_email = \"init@example.com\"\n"
+        custom_template = dump_toml(
+            merge_toml(
+                parse_toml(get_default_drift_workspace_toml_content()),
+                {"settings": {"git_user_name": "Init Bot", "git_user_email": "init@example.com"}},
+            )
         )
         with patch("drift.primitives.workspace_init.get_default_drift_workspace_toml_content", return_value=custom_template):
             init_drift_workspace(self.drift_root)
@@ -441,9 +444,13 @@ class TestInitWorkspace(TestCaseUtilityMixin, unittest.TestCase):
         """Verifies that init_drift_workspace raises ConfigError when schema validation fails."""
         from drift.core.constants import get_default_drift_workspace_toml_content
         from drift.core.exceptions import ConfigError
-        bad_config = get_default_drift_workspace_toml_content().replace(
-            'default_install_method = "symlink"',
-            'default_install_method = "invalid_strategy"',
+        from drift.utils.toml_utils import dump_toml, merge_toml, parse_toml
+
+        bad_config = dump_toml(
+            merge_toml(
+                parse_toml(get_default_drift_workspace_toml_content()),
+                {"workspace": {"default_install_method": "invalid_strategy"}},
+            )
         )
         with patch("drift.primitives.workspace_init.get_default_drift_workspace_toml_content", return_value=bad_config):
             with self.assertRaises(ConfigError):

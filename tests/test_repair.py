@@ -796,15 +796,23 @@ class TestWorkspaceGitUserRepair(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
+    def _set_workspace_git_user(self, name: str, email: str) -> None:
+        """Merges [settings] git identity into drift_workspace.toml structurally (robust to template changes)."""
+        from drift.utils.toml_utils import dump_toml, merge_toml, parse_toml
+
+        config_file = self.drift_root / CONFIG_DIR_NAME / WORKSPACE_CONFIG_FILE_NAME
+        merged = merge_toml(
+            parse_toml(config_file.read_text(encoding="utf-8")),
+            {"settings": {"git_user_name": name, "git_user_email": email}},
+        )
+        config_file.write_text(dump_toml(merged), encoding="utf-8")
+
     def test_repair_applies_workspace_git_user_config(self) -> None:
         """repair_drift_workspace configures user.name and user.email in render/ and install/ from [settings]."""
         from drift.utils.process_utils import run_command
         from drift.primitives.workspace_check import check_existing_workspace_status
 
-        config_file = self.drift_root / CONFIG_DIR_NAME / WORKSPACE_CONFIG_FILE_NAME
-        existing_cfg = config_file.read_text(encoding="utf-8")
-        settings_section = "\n[settings]\ngit_user_name = \"Bot Repair\"\ngit_user_email = \"bot-repair@example.com\"\n"
-        config_file.write_text(existing_cfg + settings_section, encoding="utf-8")
+        self._set_workspace_git_user("Bot Repair", "bot-repair@example.com")
 
         actions = repair_drift_workspace(self.drift_root)
         self.assertTrue(any("Configured git user in 'render/' repository." in a for a in actions))
@@ -827,10 +835,7 @@ class TestWorkspaceGitUserRepair(unittest.TestCase):
 
     def test_repair_git_user_idempotent(self) -> None:
         """Running repair a second time when git user is already configured does not re-add action."""
-        config_file = self.drift_root / CONFIG_DIR_NAME / WORKSPACE_CONFIG_FILE_NAME
-        existing_cfg = config_file.read_text(encoding="utf-8")
-        settings_section = "\n[settings]\ngit_user_name = \"Bot Repair\"\ngit_user_email = \"bot-repair@example.com\"\n"
-        config_file.write_text(existing_cfg + settings_section, encoding="utf-8")
+        self._set_workspace_git_user("Bot Repair", "bot-repair@example.com")
 
         # First repair
         repair_drift_workspace(self.drift_root)
@@ -841,10 +846,7 @@ class TestWorkspaceGitUserRepair(unittest.TestCase):
 
     def test_check_detects_git_identity_unsynchronized(self) -> None:
         """check_render_repo and check_install_repo report BROKEN when local config doesn't match workspace settings."""
-        config_file = self.drift_root / CONFIG_DIR_NAME / WORKSPACE_CONFIG_FILE_NAME
-        existing_cfg = config_file.read_text(encoding="utf-8")
-        settings_section = "\n[settings]\ngit_user_name = \"Unsynced Name\"\ngit_user_email = \"unsynced@example.com\"\n"
-        config_file.write_text(existing_cfg + settings_section, encoding="utf-8")
+        self._set_workspace_git_user("Unsynced Name", "unsynced@example.com")
 
         ws_config = WorkspaceConfig.from_workspace_dir(self.drift_root)
         res_render = check_render_repo(self.drift_root, ws_config)
