@@ -45,8 +45,8 @@
   1. **Layer 1 — Hub ([`docs/architecture.md`](docs/architecture.md))**: 4-tier model, 17 primitives matrix, dependency layers, core invariants, and routing index.
   2. **Layer 2 — Subsystem Specs (`docs/internals/*.md`)**: Deep-dives (`render_dag.md`, `delivery_engine.md`, `rollback_and_wal.md`, `configuration_and_hooks.md`, `lifecycle_hooks.md`, `drift_adoption_and_fcd.md`, `template_adopt_derendering.md`, `template_adopt_architecture.md`, `plan_engine.md`, `env_modeling.md`, `empty_folder_dataflow.md`, `tab_completion.md`, `naming_conventions.md`, `path_conventions.md`).
   3. **Layer 3 — Subpackage Maps (`src/drift/<subpackage>/AGENT_MODULE.md`)**: Always read a subpackage's `AGENT_MODULE.md` before modifying code in that folder, and update `AGENT_MODULE.md` + `docs/internals/*.md` in the same change whenever public symbols, signatures, CLI flags, or invariants change.
-* **Changelog & Tech Debt Sync ([`docs/changes.md`](docs/changes.md), [`docs/tech_debt.md`](docs/tech_debt.md))**:
-  * Whenever a feature milestone, architectural refactor, schema/CLI change, or user-visible bugfix series is completed (before committing a milestone or wrapping up a batch of changes), append/update the newest-first entry in [`docs/changes.md`](docs/changes.md) (Part I, and Part II when closing a roadmap-level milestone) and mark resolved items in [`docs/tech_debt.md`](docs/tech_debt.md).
+* **Changelog, Bug Ledger & Tech Debt Sync ([`docs/changes.md`](docs/changes.md), [`docs/bugs.md`](docs/bugs.md), [`docs/tech_debt.md`](docs/tech_debt.md))**:
+  * Whenever a feature milestone, architectural refactor, schema/CLI change, or bugfix batch is completed, append/update the newest-first entry in [`docs/changes.md`](docs/changes.md) (Part I, and Part II when closing a roadmap-level milestone), record non-trivial open/fixed bugs with exact `Found At` and `Fixed In` commit hashes in [`docs/bugs.md`](docs/bugs.md) (via a follow-up `docs(bugs,changes): ...` sync commit once fix commits have landed), and mark resolved items in [`docs/tech_debt.md`](docs/tech_debt.md).
 
 ## 3. Testing & Validation
 * **Comprehensive Patch & Two-Pass Idempotency Testing**:

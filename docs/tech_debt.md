@@ -4,6 +4,7 @@ This document tracks **non-blocking internal engineering debt, redundant passes,
 
 * **Forward New Features & Strategic Roadmap**: [`docs/roadmap.md`](roadmap.md)
 * **Completed Engineering Milestones**: [`docs/changes.md`](changes.md)
+* **Bug & Postmortem Ledger**: [`docs/bugs.md`](bugs.md)
 * **Architecture & Subsystem Index**: [`docs/architecture.md`](architecture.md)
 
 ---
@@ -26,12 +27,11 @@ These items represent redundant compute or disk-write passes discovered during p
      * During `render_package`, Phase 2 calls `render_hooks(...)` and then `trigger_probe` / `trigger_prepare_source` re-enters `compile_source_hook_spec`, which invokes `render_hooks(...)` again (currently mitigated by `RenderCache` hits, but still performs DAG construction twice).
      * When an already-rendered package (`had_render_dir == True`) later fails `[package.requirements]`, Phase 1/2 already writes updated `.drift/drift_package.toml`, `.drift/hooks/*`, and `render_lock.json` on disk before returning `SKIPPED` (only cold renders remove `real_render_pkg_dir`).
    * **Planned Cleanup**: Allow `render_package` to dispatch `probe` / `prepare_source` directly against already-compiled Phase 2 hooks without re-entering `render_hooks`, and defer flushing Phase 1/2 disk outputs until after declarative `[package.requirements]` pass.
-4. **Render DAG Merkle Formula, Subtree Digest & Action Logging Consolidation**
-   * **Location**: [`src/drift/render/render_hasher.py`](../src/drift/render/render_hasher.py), [`src/drift/render/render_lock.py`](../src/drift/render/render_lock.py), [`src/drift/render/render_dag.py`](../src/drift/render/render_dag.py), [`src/drift/render/render_digester.py`](../src/drift/render/render_digester.py)
-   * **Planned Cleanup**:
-     * Extract a single-source `compose_merkle_hash(cls_name, own_hash, dep_hashes)` in `render_hasher.py` shared by `compute_merkle_node_hash` and `render_lock.check_lockfile_matches` to eliminate hash-formula drift risk.
+4. **Render DAG Subtree Digest Consolidation** *(partially resolved in `d3d6576`)*
+   * **Location**: [`src/drift/render/render_dag.py`](../src/drift/render/render_dag.py)
+   * **Completed (`d3d6576`)**: Unified `combine_merkle_hash()` across `render_hasher.py` and `render_lock.py`, and unified `render_dag` action logging onto `DigestionContext.log_action`.
+   * **Remaining Cleanup**:
      * Extract a shared helper for the duplicated digest $\to$ prune $\to$ lockfile-update sequence in `PackageHooksNode.digest` and `PackagePayloadNode.digest`.
-     * Unify `render_dag._log_digested_action` with `DigestionContext.log_action` (updating the 3 `assertLogs("drift.render.render_dag", ...)` checks in [`tests/test_render_digester.py`](../tests/test_render_digester.py)).
 
 ---
 
@@ -51,12 +51,12 @@ These items represent redundant compute or disk-write passes discovered during p
 
 ## 3. Cross-Module Infrastructure & Deduplication
 
-1. **Centralize Raw `git` Subprocess Calls, `"state.toml"` Literals & Process/ANSI Utilities**
-   * **Location**: [`src/drift/utils/git_utils.py`](../src/drift/utils/git_utils.py), [`src/drift/utils/process_utils.py`](../src/drift/utils/process_utils.py), [`src/drift/core/state_registry.py`](../src/drift/core/state_registry.py), [`src/drift/primitives/workspace_diff.py`](../src/drift/primitives/workspace_diff.py), [`src/drift/primitives/rollback_repo.py`](../src/drift/primitives/rollback_repo.py), [`src/drift/primitives/install_repo.py`](../src/drift/primitives/install_repo.py), `src/drift/adopt/*.py`
-   * **Planned Cleanup**:
-     * Route all 17 raw `subprocess.run(["git", ...])` calls through `utils/git_utils.py` (backed by `run_command` for consistent Windows environment normalization and logging) — aligns with the `GitRepo` abstraction goal in `roadmap.md`.
-     * Replace all 14 hardcoded `"state.toml"` literals with `STATE_REGISTRY_FILE_NAME`.
-     * Replace `workspace_diff.py`'s local `ANSI_ESCAPE_RE` with `utils/process_utils.py:strip_ansi`, and `install_repo.py`'s manual bytes decoding with `decode_process_stream`.
+1. **Centralize Remaining Raw `git` Subprocess Calls, `"state.toml"` Literals & Process Utilities** *(partially resolved in `c4684f7`, `96727f1`, `d1a9013`)*
+   * **Location**: [`src/drift/utils/git_utils.py`](../src/drift/utils/git_utils.py), [`src/drift/utils/process_utils.py`](../src/drift/utils/process_utils.py), [`src/drift/core/state_registry.py`](../src/drift/core/state_registry.py), [`src/drift/primitives/install_repo.py`](../src/drift/primitives/install_repo.py)
+   * **Completed (`c4684f7`, `96727f1`, `d1a9013`)**: Routed `rollback_repo.py`, `adopt/*.py`, and `workspace_diff.py` git calls through `run_command()`, deduplicated `workspace_diff.py`'s `ANSI_ESCAPE_RE` onto `process_utils`, and replaced `"state.toml"` in `rollback_repo.py`.
+   * **Remaining Cleanup**:
+     * Consolidate remaining raw `git` calls into `utils/git_utils.py` (`GitRepo` abstraction goal in `roadmap.md`).
+     * Replace remaining hardcoded `"state.toml"` literals with `STATE_REGISTRY_FILE_NAME`, and replace `install_repo.py`'s manual bytes decoding with `decode_process_stream`.
 2. **Parameterize Symmetric `render/` vs `install/` Workspace Check & Repair Handlers**
    * **Location**: [`src/drift/primitives/workspace_check.py`](../src/drift/primitives/workspace_check.py), [`src/drift/primitives/workspace_repair.py`](../src/drift/primitives/workspace_repair.py)
    * **Planned Cleanup**: Collapse the parallel copy-pasted `render/` and `install/` Git/gitignore check & repair functions into parameterized helpers `_check_internal_repo(...)` and `_repair_internal_repo(...)` (~200 LOC reduction).

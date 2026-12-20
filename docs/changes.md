@@ -4,12 +4,27 @@ This document records the major architectural modernizations, feature milestones
 
 * **Project Review & Forward Roadmap**: [`docs/roadmap.md`](roadmap.md)
 * **Engineering Tech Debt & Post-Release Cleanups**: [`docs/tech_debt.md`](tech_debt.md)
+* **Bug & Postmortem Ledger**: [`docs/bugs.md`](bugs.md)
 * **Architecture & Subsystem Index**: [`docs/architecture.md`](architecture.md)
 * **User Feature Guide**: [`docs/features.md`](features.md)
 
 ---
 
 ## Part I: Completed Engineering Milestones (Newest First)
+
+### 35. Full-Codebase Logic & Reuse Audit Hardening (Filesystem Core + Waves 1–4) & Bug Ledger
+- **Public Engineering Bug & Postmortem Ledger ([`docs/bugs.md`](bugs.md))**:
+  - Established a versioned, monotonic (`BUG-001`–`BUG-069`) bug and postmortem ledger recording `Found At` and `Fixed In` commit hashes, regression tests, open/deferred items, and the 5 recurring interface-contract failure patterns.
+- **Filesystem Core, Symlinks & WAL Hardening (`0f080d8`, `BUG-001`–`BUG-014`)**:
+  - Replaced `compare_folders()` in `backup_item()` with `_backup_resolved_item()` so directory symlinks are backed up without double-recursing; normalized Windows `\\?\UNC\` and `\\?\` symlink prefixes via shared `normalize_readlink_target()` and `check_symlinks_same_target()`; fixed `create_symlink()` relative `target_is_directory` resolution against `dst.parent`, `compare_folders()` loop 2 `dot-` prefix collisions, `check_circular_dest_symlink()` unresolved `dest_dir`, self-move guards (`_is_same_tree_entry()`), `finally:` WAL flushing, elevated `copy_tree`/`move_tree`/`_atomic_copy_elevated`/`remove_file_or_empty_dir` symmetry, and shared `resolve_symlink_target()` / `copy_permissions()`.
+- **Wave 1 — Delivery, Recovery & State Registry Hardening (`c4684f7`, `BUG-015`–`BUG-029`)**:
+  - Consulted both `state.toml` and install config in `_resolve_package_sudo()` before `HEAD` resets; preserved `root:root` ownership on `sudo` backups (`chown=False`, `cp -p` on symlink-resolving moves, `sudo`-aware `prune_empty_parents()`); eliminated false-positive `plan_repo` batch-migration collisions (`check_conflicts=False` per-package); captured/restored `previous_state` on non-fatal pre-hook failures; switched `save_state_registry()` to atomic `write_file()`; surfaced `reverse_sync` failures in `deploy`/`plan`; included active non-`"installed"` packages in `build_destination_ownership_map()`; shared `check_dirty_staged_pkgs()` and enforced `no_hooks` vs `with_hooks` mutual exclusivity in `DeployOptions`.
+- **Wave 2 — Render DAG, `RenderCache`, Dry-Run & Prune Safety (`d3d6576`, `BUG-030`–`BUG-040`)**:
+  - Hardened `RenderCache` with `source_mode`, `.drift_keep` verification, and `(input_node, env_node, engine_node)` dependency fingerprints; moved `create_node_for_dir()` collision checks before cache lookup; prevented `dry_run=True` from hashing stale outputs into `active_hashes`/`RenderCache`/lockfiles; switched prune enumeration to `resolve_symlinks=False` with broken-symlink unlinking and added `prune_obsolete_render_inputs()`; routed render writes through atomic `file_ops.copy_file()` / `write_file()`; fixed Phase 1 `package_loader.py` `translation_map` prefix, $O(N)$ `merge_render_actions()`, unified `combine_merkle_hash()`, and single-pass `%i`/`%s` substitution.
+- **Wave 3 — Template Adopt Staging, Dry-Run & Cross-Platform Patching (`96727f1`, `BUG-041`–`BUG-052`)**:
+  - Filtered disk/index-verified paths before `git add`, kept `.drift_keep` stub paths for Git staging (preventing skipped sibling staging), and propagated non-zero `git add` failures into `AdoptStatus.FAILED`/`PARTIAL`; made `adopt --dry-run` strictly read-only (skipping live reverse-sync and snapshotting/restoring `.git/index` bytes verbatim); guarded macOS APFS case-only renames with `samefile()` and preserved drifted bytes on modified static binary renames; centralized Git-compatible text I/O (strict `\r\n|\n|\r` splits, dominant EOL preservation, atomic `write_file()`); enforced fail-fast `check_has_source_package_config` and routed adopt git calls through `run_command()`.
+- **Wave 4 — Workspace Diff/Status/Repair/GC, Git Index & Env Resolution (`d1a9013`, `BUG-053`–`BUG-069`)**:
+  - Routed `workspace_diff.py` git calls through `run_command(text=True, check=False)` with `unquote_git_path()` and tab-separated `R`/`C` parsing; unstaged non-trackable files in `commit_repo_changes()` when returning `False`; fixed `drift repair --dry-run` on legacy `drift.local[.envst].toml`; preserved `raw`/`raw_lower` layers on `EnvResolve` to eliminate double-unescaping of `\$VAR` literals; handled `T`/`C` status entries and `" -> "` filenames in `parse_git_status_porcelain()`; fixed `drift gc` symlinked dir crashes, `workspace_clone` TOML patching/validation, nested tier/hybrid input paths, render-error propagation in `diff`/`status`, `add_resource` validation-before-hook ordering, and 3-state `workspace.source_directory` checks.
 
 ### 34. Unpadded Rich Stderr Logging, Cross-OS Path Conventions & Counted Task/Package Log Headers
 - **Unpadded Rich Stderr Formatter ([`rich_logging.py`](../src/drift/cli/rich_logging.py), [`cli/__init__.py`](../src/drift/cli/__init__.py))**:
