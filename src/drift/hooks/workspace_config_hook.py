@@ -207,6 +207,8 @@ def apply_workspace_hook(
     # 6-Tier Precedence: Tier 1 overrides > Tier 2 facts > Tier 3 ambient os.environ > Tier 4 secrets
     real_env = merge_env_dicts(resolved_secrets, raw_secrets, os.environ, system_facts, raw_overrides)
 
+    from ..utils.path_utils import check_is_relative_path
+    from pathlib import PureWindowsPath
     source_dir_rel = parse_config_path(
         get_nested_from(config_dict, "workspace.source_directory"),
         "source_directory",
@@ -214,6 +216,8 @@ def apply_workspace_hook(
         allow_dot=False,
         context="under [workspace]",
     )
+    if not check_is_relative_path(source_dir_rel) or not check_is_relative_path(PureWindowsPath(as_posix(source_dir_rel))):
+        raise ConfigError(f"source_directory '{source_dir_rel.as_posix()}' under [workspace] must be a relative path.")
     source_path = drift_root / source_dir_rel
 
     context = WorkspaceHookContext(

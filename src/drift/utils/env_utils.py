@@ -317,6 +317,8 @@ def build_env_impact(
 @dataclass(frozen=True)
 class EnvResolve(AlwaysTruthy):
     """Holds layer-local environment definitions, cumulative effective tables, and derived two-phase impact."""
+    raw: EnvConfig = field(default_factory=EnvConfig)
+    raw_lower: Optional[EnvConfig] = None
     current: EnvConfig = field(default_factory=EnvConfig)
     effective: EnvConfig = field(default_factory=EnvConfig)
     all_facts: Mapping[str, str] = field(
@@ -327,12 +329,16 @@ class EnvResolve(AlwaysTruthy):
     @classmethod
     def create(
         cls,
+        raw: Optional[EnvConfig] = None,
+        raw_lower: Optional[EnvConfig] = None,
         current: Optional[EnvConfig] = None,
         effective: Optional[EnvConfig] = None,
         all_facts: Optional[Mapping[str, str]] = None,
     ) -> "EnvResolve":
         """Builds a resolved EnvResolve instance wrapping facts in an immutable MappingProxyType."""
         return cls(
+            raw=raw or EnvConfig(),
+            raw_lower=raw_lower,
             current=current or EnvConfig(),
             effective=effective or EnvConfig(),
             all_facts=MappingProxyType(dict(all_facts or {})),
@@ -511,6 +517,8 @@ def resolve_env_configs(
         fallback=effective_fallback,
     )
     return EnvResolve.create(
+        raw=current_layer,
+        raw_lower=lower_layer,
         current=current,
         effective=effective,
         all_facts=all_facts,
@@ -539,9 +547,9 @@ def parse_env_text(
         k, v = line.split("=", 1)
         k = k.strip()
         v = v.strip()
-        if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+        if len(v) >= 2 and ((v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'"))):
             v = v[1:-1]
-        if (k.startswith('"') and k.endswith('"')) or (k.startswith("'") and k.endswith("'")):
+        if len(k) >= 2 and ((k.startswith('"') and k.endswith('"')) or (k.startswith("'") and k.endswith("'"))):
             k = k[1:-1]
         if strict and not k:
             raise ConfigError(f"Empty key name in line {raw_line!r} in {source_desc}.")

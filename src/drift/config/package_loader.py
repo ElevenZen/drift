@@ -393,8 +393,8 @@ def _execute_load_package_config_dag(
 
     pkg_facts = workspace_config.get_drift_package_facts(pkg_name)
     env_res = resolve_env_configs(
-        workspace_config.env_resolve.effective,
-        None,
+        workspace_config.env_resolve.raw,
+        workspace_config.env_resolve.raw_lower,
         package_facts=pkg_facts,
     )
     env_node = JsonNode(env_res.impact.restricted_env())

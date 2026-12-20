@@ -97,23 +97,20 @@ def assert_package_source_exists(workspace_config: WorkspaceConfig, package_name
     return src_pkg_dir
 
 
-def resolve_package_import_context(
+def _resolve_and_reload_import_context(
     workspace_config: WorkspaceConfig,
     src_pkg_dir: Path,
     flags: Optional[HookExecFlags] = None,
     dry_run: bool = False,
 ) -> Tuple[Path, Path, RenderEngineRegistry]:
-    """Resolves source directory to render, host target directory, and effective render engines for a package."""
+    """Resolves target context and optionally triggers prepare_source and reloads the PackageConfig."""
     resolved_flags = HookExecFlags.resolve(
         flags,
         settings=workspace_config.settings,
         override=branch(dry_run, lambda: HookExecFlags(dry_run=True), lambda: None),
     )
     pkg_config: Optional[PackageConfig] = None
-    src_dir_to_render = src_pkg_dir
-    target_directory = workspace_config.default_target_path
-    render_engines = workspace_config.render_engine_configs
-
+    
     if check_has_source_package_config(workspace_config, src_pkg_dir):
         pkg_config = PackageConfig.from_source_dir(
             package_dir=src_pkg_dir,
@@ -121,17 +118,46 @@ def resolve_package_import_context(
             dry_run=resolved_flags.dry_run,
             silent=True,
         )
-        src_dir_to_render = pkg_config.get_source_directory_to_render()
-        target_directory = pkg_config.get_target_directory()
-        render_engines = pkg_config.get_render_engines()
-
+        
     if pkg_config is not None:
         pkg_config.hooks.trigger_prepare_source(
             render_cache=workspace_config.render_cache,
             flags=resolved_flags,
         )
+        # Reload to capture any mutations made by prepare_source
+        pkg_config = PackageConfig.from_source_dir(
+            package_dir=src_pkg_dir,
+            workspace_config=workspace_config,
+            dry_run=resolved_flags.dry_run,
+            silent=True,
+        )
+        return (
+            pkg_config.get_source_directory_to_render(),
+            pkg_config.get_target_directory().resolve(),
+            pkg_config.get_render_engines(),
+        )
 
-    return src_dir_to_render, target_directory.resolve(), render_engines
+    return (
+        src_pkg_dir,
+        workspace_config.default_target_path.resolve(),
+        workspace_config.render_engine_configs,
+    )
+
+def _resolve_target_directory_only(
+    workspace_config: WorkspaceConfig,
+    src_pkg_dir: Path,
+    dry_run: bool = False,
+) -> Path:
+    """Fast-path lookup for the target directory prior to prepare_source execution."""
+    if check_has_source_package_config(workspace_config, src_pkg_dir):
+        pkg_config = PackageConfig.from_source_dir(
+            package_dir=src_pkg_dir,
+            workspace_config=workspace_config,
+            dry_run=dry_run,
+            silent=True,
+        )
+        return pkg_config.get_target_directory().resolve()
+    return workspace_config.default_target_path.resolve()
 
 
 # =============================================================================
@@ -302,12 +328,13 @@ def prepare_add_resources(
     effective_dry_run = dry_run or bool(when_not_none(flags, lambda f: f.dry_run))
     src_pkg_dir = assert_package_source_exists(workspace_config, package_name)
 
-    src_dir_to_render, target_directory, render_engines = resolve_package_import_context(
+    target_directory = _resolve_target_directory_only(workspace_config, src_pkg_dir, dry_run=effective_dry_run)
+    ignore_handler = DriftIgnore.load_from_dir(src_pkg_dir, is_source=True)
+    worklist = generate_import_worklist(target_directory, import_paths, ignore_handler)
+
+    src_dir_to_render, target_directory, render_engines = _resolve_and_reload_import_context(
         workspace_config, src_pkg_dir, flags=flags, dry_run=effective_dry_run
     )
-    ignore_handler = DriftIgnore.load_from_dir(src_pkg_dir, is_source=True)
-
-    worklist = generate_import_worklist(target_directory, import_paths, ignore_handler)
 
     assert_no_import_conflicts(
         drift_root=workspace_config.drift_root,

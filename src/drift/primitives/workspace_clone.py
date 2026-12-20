@@ -141,6 +141,9 @@ def clone_git_repository(
 
 def convert_legacy_dotfiles_repo(target_dir: Path, pkg_name: str) -> List[str]:
     """Converts a cloned plain/legacy dotfiles repository into a modular Drift package."""
+    from .new_package import assert_valid_new_package_name
+    assert_valid_new_package_name(pkg_name)
+    
     actions: List[str] = []
     tmp_payload = target_dir / "_drift_tmp_payload"
     if tmp_payload.exists():
@@ -171,11 +174,12 @@ def convert_legacy_dotfiles_repo(target_dir: Path, pkg_name: str) -> List[str]:
     # 4. Generate drift_package.toml
     pkg_config_path = dest_pkg_dir / PACKAGE_CONFIG_FILE_NAME
     if not pkg_config_path.exists():
+        from ..utils.toml_utils import escape_toml_string
         pkg_config_path.write_text(
             f"""{SYNTAX_VERSION_KEY} = {CURRENT_PACKAGE_CONFIG_SYNTAX_VERSION}
 
 [package]
-name = "{pkg_name}"
+name = "{escape_toml_string(pkg_name)}"
 install_method = "symlink"
 target_directory = "~"
 """,

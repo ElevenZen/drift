@@ -119,13 +119,23 @@
 
 ### [`git_utils.py`](git_utils.py) — Sub-Repository Git Operations
 * `GitRename(old_path: Path, new_path: Path)` & `GitStatusChanges(added, modified, deleted, renamed)`: Structured porcelain status models.
-* `get_git_status_porcelain(repo_path: Path, subpath: Optional[Union[str, Path]] = None, find_renames: bool = False) -> Optional[str]`
-* `has_uncommitted_modifications(repo_path: Path, subpath: Optional[Union[str, Path]] = None) -> bool`
-* `parse_git_status_porcelain(repo_path: Path, pkg_name: Optional[str] = None) -> GitStatusChanges`
-* `commit_repo_changes(repo_path: Path, commit_message: str, target_pkgs: Sequence[str] = (), repo_name: str = "repo") -> bool`: Stages (`git add -A`) and commits changes (scoped to `target_pkgs` if provided).
-* `commit_staged_repo_changes(repo_path: Path, commit_message: str, repo_name: str = "repo") -> bool`: Commits only currently staged index changes.
+* `unquote_git_path(path_str: str) -> str`: Unquotes Git C-style quoted paths (handling spaces and non-ASCII).
+* `get_git_status_porcelain(repo_path: Path, pkg_path: Optional[Union[str, Path]] = None) -> List[str]`: Trackable-filtered porcelain query (`-uall`).
+* `has_uncommitted_modifications(repo_path: Path, sub_path: Optional[Union[Path, str]] = None) -> bool`: General dirty-tree check.
+* `parse_git_status_porcelain(repo_path: Path, pkg_name: Optional[str] = None) -> GitStatusChanges`: Structured status parser mapped to `GitStatusChanges`.
+* `commit_repo_changes(repo_path: Path, commit_message: str, target_pkgs: Sequence[str] = (), repo_name: str = "repository") -> bool`: Target-scoped `add` and `commit`, resetting cleanly if empty.
+* `commit_staged_repo_changes(repo_path: Path, commit_message: str, repo_name: str = "repository") -> bool`: Clean-tree stage verification and `commit`.
 * `get_git_toplevel(dir_path: Path) -> Path`: Pure Git toplevel lookup (raises `RuntimeError` outside a work tree). **Never** use it to locate the drift workspace root.
-* `assert_git_repository_health(dir_path: Path) -> None`, `check_repo_can_commit(repo_path: Path) -> Optional[str]`, `assert_repo_can_commit(repo_path: Path) -> None`, `git_init_repo(dir_path: Path, name: str) -> bool`, `append_to_gitignore(drift_root: Path, folders_to_ignore: Sequence[str]) -> None`.
+* `is_git_tracked(dir_path: Path) -> bool`: Returns True if the directory is tracked by a git repository.
+* `is_bare_repository(dir_path: Path) -> bool`: Checks for bare repository.
+* `is_detached_head(dir_path: Path) -> bool`: Checks for detached HEAD.
+* `is_merge_or_rebase_in_progress(dir_path: Path) -> bool`: Checks for active merge or rebase.
+* `assert_git_repository_health(dir_path: Path) -> None`: Pre-flight assertion against bare, detached, or mid-merge/rebase git configurations.
+* `check_repo_can_commit(repo_path: Path) -> Optional[str]`: Pre-flight user.name/email check, falling back to process envs.
+* `check_repo_git_user_synced(repo_path: Path, expected_name: Optional[str] = None, expected_email: Optional[str] = None) -> Optional[str]`: Validates local repo identity.
+* `configure_repo_git_user(repo_path: Path, user_name: Optional[str] = None, user_email: Optional[str] = None) -> None`: Configures local git user/email.
+* `git_init_repo(dir_path: Path, name: str) -> bool`: Idempotent git initialization.
+* `append_to_gitignore(drift_root: Path, folders_to_ignore: Sequence[str]) -> None`: Safe `.gitignore` addition.
 
 ### [`workspace_root.py`](workspace_root.py) — Marker-Based Workspace Root Discovery
 * `check_is_drift_workspace_root(dir_path: Path) -> bool`: True if `dir_path/config/` contains any `WORKSPACE_ROOT_MARKER_FILE_NAMES` file.

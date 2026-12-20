@@ -73,7 +73,8 @@ def filter_candidate_package_dirs(base_path: Path, ignore_names: Iterable[str] =
     if not base_path.exists():
         return iter(())
     ignore_set = set(ignore_names)
-    items = filter(lambda item: item.is_dir(), sorted(base_path.iterdir()))
+    from ..utils.file_inspect import is_concrete_dir
+    items = filter(is_concrete_dir, sorted(base_path.iterdir()))
     items = filter(lambda item: not item.name.startswith(".") and item.name not in ignore_set, items)
     return items
 
@@ -109,9 +110,10 @@ def remove_purged_folders(
     if dry_run:
         logger.info(f"🔍 [DRY RUN] Would purge folder(s) from {db_name}: {', '.join(folder_names)}")
     else:
+        from ..utils.file_ops import remove_tree
         logger.info(f"🗑️  [PURGE] Removing folder(s) from {db_name}: {', '.join(folder_names)}")
         for name in folder_names:
-            shutil.rmtree(base_path / name)
+            remove_tree(base_path / name)
 
 
 def purge_render_folders(

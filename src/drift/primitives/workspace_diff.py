@@ -68,15 +68,24 @@ import re
 import subprocess
 import sys
 import tempfile
+from itertools import chain
 from pathlib import Path
 from typing import List, Tuple, Sequence, Iterable, Optional
 
 from ..core.constants import DirMode
+from ..core.exceptions import mark_logged
 from ..config.workspace_config import WorkspaceConfig
 from ..models import WorkspaceDiffType, DiffResult, PackageDiffDetail, FileDiffDetail
 from ..core.folder_diff import compare_folders
 from ..utils.file_inspect import check_is_trackable
-from ..utils.git_utils import parse_git_status_porcelain, unquote_git_path
+from ..utils.func_utils import branch, when_none, when_not_none
+from ..utils.git_utils import (
+    GitNameStatusEntry,
+    parse_git_name_status_line,
+    parse_git_status_porcelain,
+    unquote_git_path,
+)
+from ..utils.process_utils import run_command, strip_ansi
 from ..utils.editor_utils import launch_side_by_side_editor
 
 logger = logging.getLogger(__name__)
@@ -129,13 +138,50 @@ def ensure_empty_file(target_path: Path) -> Path:
 # Layer 2: Side-by-Side Diff Pair Collectors
 # =====================================================================
 
+def _build_repo_diff_pairs_for_entry(
+    repo_path: Path,
+    temp_dir: Path,
+    entry: GitNameStatusEntry,
+) -> Tuple[Tuple[Path, Path], ...]:
+    """Materializes the (left, right) side-by-side pair for one decoded `--name-status` entry.
+
+    Added/copied entries pair an empty placeholder with the working file; renames read the
+    HEAD blob from `entry.old_path`; deletions pair the HEAD blob with an empty placeholder.
+    """
+    rel_path = Path(entry.path)
+    working_file = repo_path / rel_path
+    if not check_is_trackable(working_file):
+        return ()
+    if entry.status in ("A", "C"):
+        return ((ensure_empty_file(temp_dir / "empty" / rel_path), working_file),)
+
+    head_rel_str = when_none(entry.old_path, entry.path)
+    head_target = temp_dir / "head" / Path(head_rel_str)
+    head_target.parent.mkdir(parents=True, exist_ok=True)
+    # Raw bytes on purpose (no text decoding / ANSI stripping) so binary blobs round-trip unchanged;
+    # check=False is intentional: new/uncommitted files are absent from HEAD, handled via fallback.
+    show_res = subprocess.run(
+        ["git", "-C", repo_path.as_posix(), "show", f"HEAD:{head_rel_str}"],
+        capture_output=True,
+        check=False,
+    )
+    if show_res.returncode == 0:
+        head_target.write_bytes(show_res.stdout)
+    else:
+        head_target.touch()
+
+    if entry.status == "D":
+        return ((head_target, ensure_empty_file(temp_dir / "empty" / rel_path)),)
+    return ((head_target, working_file),)
+
+
 def collect_repo_diff_pairs(
     repo_path: Path,
     packages: Sequence[str],
     temp_dir: Path,
 ) -> List[Tuple[Path, Path]]:
     """
-    Finds modified, added, and deleted files in a git repo against HEAD,
+    Finds modified, added, renamed, and deleted files in a git repo against HEAD,
     extracts the HEAD version into temp_dir for the left side,
     and pairs it with the working tree file for the right side.
     """
@@ -143,52 +189,22 @@ def collect_repo_diff_pairs(
     if not repo_path.exists():
         return pairs
 
-    for pkg in packages:
-        pkg_dir = repo_path / pkg
-        if not pkg_dir.exists():
-            continue
+    for pkg in filter(lambda name: (repo_path / name).exists(), packages):
         cmd = [
             "git", "-C", repo_path.as_posix(), "diff", "--name-status", "HEAD", "--",
             f"{pkg}/",
         ]
-        # check=False is intentional: git diff returns exit code 1 when differences exist.
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        # check=False is intentional: non-zero exit codes are reported below; run_command decodes UTF-8 (errors="replace").
+        res = run_command(cmd, text=True, check=False, suppress_output=True)
         if res.returncode not in (0, 1):
-            logger.warning(f"git diff failed for package '{pkg}' with exit code {res.returncode}: {res.stderr.strip()}")
+            logger.warning(f"git diff failed for package '{pkg}' with exit code {res.returncode}: {(res.stderr or '').strip()}")
             continue
-        for line in res.stdout.splitlines():
-            parts = line.strip().split(maxsplit=1)
-            if len(parts) != 2:
-                continue
-            status, rel_path_str = parts[0], parts[1]
-            rel_path = Path(rel_path_str)
-            working_file = repo_path / rel_path
-            if not check_is_trackable(working_file):
-                continue
-
-            if status.startswith("A"):
-                empty_left = ensure_empty_file(temp_dir / "empty" / rel_path)
-                pairs.append((empty_left, working_file))
-            else:
-                head_target = temp_dir / "head" / rel_path
-                head_target.parent.mkdir(parents=True, exist_ok=True)
-
-                # check=False is intentional: new/uncommitted files are absent from HEAD, handled via fallback.
-                show_res = subprocess.run(
-                    ["git", "-C", repo_path.as_posix(), "show", f"HEAD:{rel_path_str}"],
-                    capture_output=True,
-                    check=False,
-                )
-                if show_res.returncode == 0:
-                    head_target.write_bytes(show_res.stdout)
-                else:
-                    head_target.touch()
-
-                if status.startswith("D"):
-                    empty_right = ensure_empty_file(temp_dir / "empty" / rel_path)
-                    pairs.append((head_target, empty_right))
-                else:
-                    pairs.append((head_target, working_file))
+        entries: Tuple[GitNameStatusEntry, ...] = tuple(
+            filter(None, map(parse_git_name_status_line, (res.stdout or "").splitlines()))
+        )
+        pairs.extend(chain.from_iterable(
+            map(lambda entry: _build_repo_diff_pairs_for_entry(repo_path, temp_dir, entry), entries)
+        ))
 
     return pairs
 
@@ -270,7 +286,8 @@ def collect_pending_folder_diff_details(
     install_pkg = workspace_config.install_path / pkg
 
     if render_pkg.exists() and install_pkg.exists():
-        diff = compare_folders(render_pkg, install_pkg, dir_mode=DirMode.NO_DIR)
+        # resolve_symlinks=False mirrors stage_repo / collect_pending_delta_pairs so symlink changes agree.
+        diff = compare_folders(render_pkg, install_pkg, resolve_symlinks=False, dir_mode=DirMode.NO_DIR)
         return [
             *(
                 FileDiffDetail(path=(Path(pkg) / p).as_posix(), change_type="added")
@@ -306,10 +323,6 @@ def collect_pending_folder_diff_details(
     return []
 
 
-# Strips ANSI SGR color/style escape sequences (e.g., `\x1b[1m`, `\x1b[32m`, `\x1b[m`)
-# emitted when git diff is invoked with `--color=always`.
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
-
 # Zero-width multiline lookahead splitting full `git diff` output at the start of each
 # per-file diff block (`diff --git ...` or `diff --no-index ...`), even when preceded by
 # leading ANSI color codes (e.g., `\x1b[1mdiff --git ...`).
@@ -317,15 +330,19 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 # so any patch output with >= 1 file block splits into `len(chunks) >= 2`.
 DIFF_SPLIT_RE = re.compile(r"(?m)(?=^(?:\x1b\[[0-9;]*m)*diff --(?:git|no-index) )")
 
-# Parses the two compared file paths (`p1` and `p2`) from a `diff --git` or `diff --no-index`
-# header line after ANSI codes are stripped. Handles:
+# Captures the path-pair remainder of a `diff --git` / `diff --no-index` header line (ANSI codes
+# already stripped). The remainder is split into its two path tokens by `split_diff_header_paths()`:
 #   - Standard repo diff headers with `a/` and `b/` prefixes:
 #       `diff --git a/pkg/file.txt b/pkg/file.txt` -> p1="pkg/file.txt", p2="pkg/file.txt"
 #   - Directory/file `--no-index` headers without `a/` or `b/` prefixes:
 #       `diff --no-index install/pkg/file.txt render/pkg/file.txt`
-#   - Quoted paths (emitted by git when paths contain spaces or special characters):
-#       `diff --git "a/pkg/my file.txt" "b/pkg/my file.txt"`
-DIFF_HEADER_RE = re.compile(r'diff --(?:git|no-index)\s+"?(?:[ab]/)?(?P<p1>[^\n"]+?)"?\s+"?(?:[ab]/)?(?P<p2>[^\n"]+?)"?$')
+#   - Quoted paths (emitted by git when paths contain quotes, control or non-ASCII characters),
+#     where only the quoted token(s) are C-unquoted:
+#       `diff --git "a/pkg/caf\303\251.txt" b/pkg/plain.txt`
+DIFF_HEADER_RE = re.compile(r"diff --(?:git|no-index)\s+(?P<rest>.+?)\s*$")
+
+# Matches a leading C-quoted git path token (`"..."` with backslash escapes).
+QUOTED_GIT_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
 
 # Matches a per-file line in `git diff --stat` output (e.g., ` pkg/file.txt | 2 +-`),
 # capturing the path expression before the `|` separator as `path`. Summary footer lines
@@ -337,17 +354,39 @@ STAT_LINE_RE = re.compile(r"^\s*(?P<path>[^|]+?)\s*\|\s*")
 STAT_BRACE_RE = re.compile(r"\{\s*([^=>]*?)\s*=>\s*([^}]*?)\s*\}")
 
 
+def _decode_diff_header_token(token: str) -> str:
+    """Unquotes a single (optionally C-quoted) header path token and strips its `a/` / `b/` prefix."""
+    decoded = unquote_git_path(token.strip())
+    return branch(decoded.startswith(("a/", "b/")), lambda: decoded[2:], lambda: decoded)
+
+
+def split_diff_header_paths(rest: str) -> Optional[Tuple[str, str]]:
+    """Splits the path remainder of a diff header into its two raw (still quoted) path tokens.
+
+    Each side may independently be C-quoted. Unquoted `a/... b/...` pairs split on the ` b/`
+    boundary so names containing spaces stay intact; other unquoted pairs split on whitespace.
+    """
+    quoted_head = QUOTED_GIT_TOKEN_RE.match(rest)
+    if quoted_head:
+        tail = rest[quoted_head.end():].strip()
+        return branch(bool(tail), lambda: (quoted_head.group(0), tail), lambda: None)
+    quoted_tail_idx = rest.rfind(' "')
+    if quoted_tail_idx > 0 and rest.endswith('"'):
+        return rest[:quoted_tail_idx], rest[quoted_tail_idx + 1:]
+    if rest.startswith("a/") and " b/" in rest:
+        head, tail = rest.split(" b/", 1)
+        return head, f"b/{tail}"
+    parts = rest.split(maxsplit=1)
+    return branch(len(parts) == 2, lambda: (parts[0], parts[1]), lambda: None)
+
+
 def extract_paths_from_diff_header(first_line: str) -> Tuple[Optional[str], Optional[str]]:
-    """Extracts the two paths from a git diff header line, stripping ANSI escapes and C-quotes."""
-    clean_line = ANSI_ESCAPE_RE.sub("", first_line).strip()
-    m = DIFF_HEADER_RE.search(clean_line)
-    if m:
-        p1, p2 = m.group("p1"), m.group("p2")
-        if '"' in clean_line:
-            p1 = unquote_git_path(f'"{p1}"')
-            p2 = unquote_git_path(f'"{p2}"')
-        return p1, p2
-    return None, None
+    """Extracts the two paths from a git diff header line, stripping ANSI escapes and per-token C-quotes."""
+    m = DIFF_HEADER_RE.search(strip_ansi(first_line).strip())
+    tokens = when_not_none(m, lambda match: split_diff_header_paths(match.group("rest")))
+    if tokens is None:
+        return None, None
+    return _decode_diff_header_token(tokens[0]), _decode_diff_header_token(tokens[1])
 
 
 def is_diff_output_chunk_candidate(chunk: str) -> bool:
@@ -375,8 +414,7 @@ def is_stat_line_candidate(line: str) -> bool:
     3. Unbraced arrow (`/dev/null => render/pkg/file.txt` or `tmp_dir => render/pkg/file.txt`):
        emitted when the two paths share neither a common prefix nor a common suffix.
     """
-    clean_line = ANSI_ESCAPE_RE.sub("", line)
-    m = STAT_LINE_RE.match(clean_line)
+    m = STAT_LINE_RE.match(strip_ansi(line))
     if not m:
         return True
     # Unquote and normalize git C-quoted paths (e.g. `"render\\pkg/.drift/render_lock.json"` on Windows)
@@ -412,6 +450,36 @@ def filter_diff_output(diff_text: str) -> str:
     return "".join(filter(is_stat_line_candidate, lines))
 
 
+def emit_filtered_git_diff(
+    cmd: Sequence[str],
+    failure_label: str,
+    cwd: Optional[Path] = None,
+) -> bool:
+    """Runs one `git diff` command, writes its trackable-filtered stdout/stderr, and returns True on output.
+
+    Invoked via `subprocess.run` (not `run_command`) so `--color=always` ANSI codes reach the terminal,
+    while still decoding strictly as UTF-8 with `errors="replace"` (never the Windows ANSI code page).
+    """
+    # check=False is intentional: git diff returns exit code 1 when differences exist.
+    res = subprocess.run(
+        list(cmd),
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if res.returncode not in (0, 1):
+        logger.warning(f"{failure_label} with code {res.returncode}: {res.stderr.strip()}")
+    filtered_stdout = filter_diff_output(res.stdout) if res.stdout else ""
+    if filtered_stdout:
+        sys.stdout.write(filtered_stdout)
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    return bool(filtered_stdout)
+
+
 def run_repo_diff(
     repo_path: Path,
     packages: Sequence[str],
@@ -421,28 +489,18 @@ def run_repo_diff(
     Returns True if any diff output was produced, False otherwise.
     """
     if not repo_path.exists():
-        logger.warning(f"Repository directory does not exist: {repo_path}")
+        logger.warning(f"Repository directory does not exist: {repo_path.as_posix()}")
         return False
 
-    had_output = False
-    for pkg in packages:
-        # We use pathspecs after '--' to avoid revision ambiguity
-        cmd = [
-            "git", "-C", repo_path.as_posix(), "diff",
-            *git_options,
-            "--", f"{pkg}/",
-        ]
-        # check=False is intentional: git diff returns exit code 1 when differences exist.
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode not in (0, 1):
-            logger.warning(f"git diff failed for package '{pkg}' with code {res.returncode}: {res.stderr.strip()}")
-        filtered_stdout = filter_diff_output(res.stdout) if res.stdout else ""
-        if filtered_stdout:
-            sys.stdout.write(filtered_stdout)
-            had_output = True
-        if res.stderr:
-            sys.stderr.write(res.stderr)
-    return had_output
+    # We use pathspecs after '--' to avoid revision ambiguity
+    outputs: Tuple[bool, ...] = tuple(map(
+        lambda pkg: emit_filtered_git_diff(
+            ["git", "-C", repo_path.as_posix(), "diff", *git_options, "--", f"{pkg}/"],
+            failure_label=f"git diff failed for package '{pkg}'",
+        ),
+        packages,
+    ))
+    return any(outputs)
 
 
 def run_pending_delta_diff(
@@ -455,61 +513,34 @@ def run_pending_delta_diff(
     Returns True if any diff output was produced, False otherwise.
     """
     to_diff, new_pkgs, orphan_pkgs = get_pending_delta_worklist(workspace_config, packages)
-
-    had_output = False
     base_cmd = ["git", "diff", "--no-index", *git_options]
+    outputs: List[bool] = []
 
     if new_pkgs or orphan_pkgs:
         with tempfile.TemporaryDirectory() as empty_td:
-            empty_dir = Path(empty_td)
+            empty_dir = Path(empty_td).as_posix()
             for pkg in new_pkgs:
                 logger.info(f"✨ Package '{pkg}' is NEW (exists in render but not install).")
-                cmd = [*base_cmd, empty_dir.as_posix(), (workspace_config.render_path / pkg).as_posix()]
-                # check=False is intentional: git diff returns exit code 1 when differences exist.
-                res = subprocess.run(cmd, capture_output=True, text=True, check=False, encoding="utf-8", errors="replace")
-                if res.returncode not in (0, 1):
-                    logger.warning(f"git diff --no-index failed for '{pkg}' with code {res.returncode}: {res.stderr.strip()}")
-                filtered_stdout = filter_diff_output(res.stdout) if res.stdout else ""
-                if filtered_stdout:
-                    sys.stdout.write(filtered_stdout)
-                    had_output = True
-                if res.stderr:
-                    sys.stderr.write(res.stderr)
+                outputs.append(emit_filtered_git_diff(
+                    [*base_cmd, empty_dir, (workspace_config.render_path / pkg).as_posix()],
+                    failure_label=f"git diff --no-index failed for '{pkg}'",
+                ))
             for pkg in orphan_pkgs:
                 logger.info(f"⚠️  Package '{pkg}' is ORPHAN (exists in install but not render).")
-                cmd = [*base_cmd, (workspace_config.install_path / pkg).as_posix(), empty_dir.as_posix()]
-                # check=False is intentional: git diff returns exit code 1 when differences exist.
-                res = subprocess.run(cmd, capture_output=True, text=True, check=False, encoding="utf-8", errors="replace")
-                if res.returncode not in (0, 1):
-                    logger.warning(f"git diff --no-index failed for '{pkg}' with code {res.returncode}: {res.stderr.strip()}")
-                filtered_stdout = filter_diff_output(res.stdout) if res.stdout else ""
-                if filtered_stdout:
-                    sys.stdout.write(filtered_stdout)
-                    had_output = True
-                if res.stderr:
-                    sys.stderr.write(res.stderr)
+                outputs.append(emit_filtered_git_diff(
+                    [*base_cmd, (workspace_config.install_path / pkg).as_posix(), empty_dir],
+                    failure_label=f"git diff --no-index failed for '{pkg}'",
+                ))
 
-    for _, rel_install, rel_render in to_diff:
-        cmd = [*base_cmd, rel_install.as_posix(), rel_render.as_posix()]
-        # check=False is intentional: git diff returns exit code 1 when differences exist.
-        res = subprocess.run(
-            cmd,
+    outputs.extend(map(
+        lambda item: emit_filtered_git_diff(
+            [*base_cmd, item[1].as_posix(), item[2].as_posix()],
+            failure_label="git diff --no-index failed",
             cwd=workspace_config.drift_root,
-            capture_output=True,
-            text=True,
-            check=False,
-            encoding="utf-8",
-            errors="replace",
-        )
-        if res.returncode not in (0, 1):
-            logger.warning(f"git diff --no-index failed with code {res.returncode}: {res.stderr.strip()}")
-        filtered_stdout = filter_diff_output(res.stdout) if res.stdout else ""
-        if filtered_stdout:
-            sys.stdout.write(filtered_stdout)
-            had_output = True
-        if res.stderr:
-            sys.stderr.write(res.stderr)
-    return had_output
+        ),
+        to_diff,
+    ))
+    return any(outputs)
 
 
 # =====================================================================
@@ -611,7 +642,10 @@ def run_primitive_15_workspace_diff(
     if diff_type in (WorkspaceDiffType.TEMPLATE, WorkspaceDiffType.PENDING):
         renderable = [pkg for pkg in packages if (workspace_config.source_path / pkg).is_dir()]
         if renderable:
-            run_primitive_2_render_packages(workspace_config, target_pkgs=renderable)
+            render_res = run_primitive_2_render_packages(workspace_config, target_pkgs=renderable)
+            # Never diff against a stale render/ tree: surface render failures (already logged per package).
+            if render_res.status == "FAILED":
+                raise mark_logged(RuntimeError(render_res.error_message or "Template rendering failed."))
 
     # Collect structured diff details
     package_details: List[PackageDiffDetail] = []

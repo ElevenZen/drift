@@ -102,6 +102,7 @@ from ..utils.git_utils import (
     commit_repo_changes,
     configure_repo_git_user,
     is_git_tracked,
+    is_bare_repository,
 )
 from ..config.workspace_config import WorkspaceConfig
 from ..utils.toml_utils import parse_toml
@@ -164,14 +165,14 @@ def repair_workspace_config(
                 use_legacy_local = True
 
     # 2. Check if main workspace configuration needs to be generated or inspected
-    config_res = check_workspace_config(drift_root, quiet=True)
+    config_res = check_workspace_config(drift_root, quiet=True, check_legacy=False)
     if config_res.status == ComponentStatus.NOT_FOUND:
         # check_workspace_config will return BROKEN if legacy main exists.
         actions.append(f"Generated default '{CONFIG_DIR_NAME}/{WORKSPACE_CONFIG_FILE_NAME}'.")
         if not dry_run:
             config_dir.mkdir(parents=True, exist_ok=True)
             config_file.write_text(get_default_drift_workspace_toml_content(), encoding="utf-8")
-    elif config_res.status == ComponentStatus.BROKEN and not use_legacy_main:
+    elif config_res.status == ComponentStatus.BROKEN:
         raise ConfigError(
             f"Workspace configuration at '{CONFIG_DIR_NAME}/{WORKSPACE_CONFIG_FILE_NAME}' is invalid ({config_res.details}). "
             f"Manual inspection required."
@@ -254,9 +255,10 @@ def repair_gitignore(
     if gitignore_res.status != ComponentStatus.GOOD:
         actions.append("Updated '.gitignore' with required workspace isolation entries.")
         if not dry_run:
+            from ..utils.path_utils import to_relative_posix
             rules = [
-                f"{workspace_config.render_path.name}/",
-                f"{workspace_config.install_path.name}/",
+                f"{to_relative_posix(workspace_config.render_path, drift_root)}/",
+                f"{to_relative_posix(workspace_config.install_path, drift_root)}/",
             ]
             for entry in DEFAULT_ROOT_GITIGNORE_ENTRIES:
                 if entry not in ("render/", "install/"):
@@ -292,8 +294,9 @@ def repair_render_repo(
                 user_name=workspace_config.git_user_name,
                 user_email=workspace_config.git_user_email,
             )
-    elif workspace_config.git_user_name or workspace_config.git_user_email:
-        actions.append(f"Configured git user in '{render_dir.name}/' repository.")
+    elif (workspace_config.git_user_name or workspace_config.git_user_email) and is_git_tracked(render_dir) and not is_bare_repository(render_dir):
+        from ..utils.path_utils import to_relative_posix
+        actions.append(f"Configured git user in '{to_relative_posix(render_dir, drift_root)}/' repository.")
         if not dry_run:
             configure_repo_git_user(
                 render_dir,
@@ -333,8 +336,9 @@ def repair_install_repo(
                 user_name=workspace_config.git_user_name,
                 user_email=workspace_config.git_user_email,
             )
-    elif workspace_config.git_user_name or workspace_config.git_user_email:
-        actions.append(f"Configured git user in '{install_dir.name}/' repository.")
+    elif (workspace_config.git_user_name or workspace_config.git_user_email) and is_git_tracked(install_dir) and not is_bare_repository(install_dir):
+        from ..utils.path_utils import to_relative_posix
+        actions.append(f"Configured git user in '{to_relative_posix(install_dir, drift_root)}/' repository.")
         if not dry_run:
             configure_repo_git_user(
                 install_dir,
@@ -435,7 +439,9 @@ def repair_engine_inputs(
         if engine.input_file is None:
             actions.append(f"⚠️ Warning: Render engine '{engine.name}' has no input file configured. Manual creation required.")
             continue
-        input_path = config_dir / engine.input_file
+            
+        from ..utils.path_utils import resolve_hybrid_path
+        input_path = resolve_hybrid_path(engine.input_file, config_dir)
 
         if input_path.exists():
             continue
@@ -444,12 +450,12 @@ def repair_engine_inputs(
         if filename == "mustache.envst.json":
             actions.append(f"Created default '{CONFIG_DIR_NAME}/mustache.envst.json'.")
             if not dry_run:
-                config_dir.mkdir(parents=True, exist_ok=True)
+                input_path.parent.mkdir(parents=True, exist_ok=True)
                 input_path.write_text(get_default_mustache_content(), encoding="utf-8")
         elif filename == "jinja2.mustache.json":
             actions.append(f"Created default '{CONFIG_DIR_NAME}/jinja2.mustache.json'.")
             if not dry_run:
-                config_dir.mkdir(parents=True, exist_ok=True)
+                input_path.parent.mkdir(parents=True, exist_ok=True)
                 input_path.write_text(get_default_jinja2_content(), encoding="utf-8")
         else:
             actions.append(f"⚠️ Warning: Missing custom engine input file '{engine.input_file}'. Manual creation required.")

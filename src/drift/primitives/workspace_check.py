@@ -110,7 +110,7 @@ def probe_existing_workspace_structure(drift_root: Path) -> bool:
     return any(p.exists() for p in candidates)
 
 
-def check_workspace_config(drift_root: Path, quiet: bool = False) -> CheckResult:
+def check_workspace_config(drift_root: Path, quiet: bool = False, check_legacy: bool = True) -> CheckResult:
     """Checks the workspace configuration file (config/drift_workspace.toml or template).
 
     If any legacy configuration file (e.g. config/drift.toml or config/drift.local.toml)
@@ -122,7 +122,7 @@ def check_workspace_config(drift_root: Path, quiet: bool = False) -> CheckResult
     legacy_names_found = tuple(
         filter(lambda legacy_name: (config_dir / legacy_name).is_file(), LEGACY_WORKSPACE_CONFIG_FILE_NAMES)
     )
-    if legacy_names_found:
+    if check_legacy and legacy_names_found:
         return CheckResult(
             name="Workspace Configuration",
             status=ComponentStatus.BROKEN,
@@ -241,9 +241,10 @@ def check_root_gitignore(
     lines = {line.strip() for line in content.splitlines() if line.strip() and not line.strip().startswith("#")}
     normalized = {l.rstrip("/") for l in lines} | lines
 
+    from ..utils.path_utils import to_relative_posix
     required = [
-        workspace_config.render_path.name,
-        workspace_config.install_path.name,
+        to_relative_posix(workspace_config.render_path, drift_root),
+        to_relative_posix(workspace_config.install_path, drift_root),
         *[entry for entry in DEFAULT_ROOT_GITIGNORE_ENTRIES if entry not in ("render/", "install/")]
     ]
     missing = list(filter(lambda req: req not in normalized and req.rstrip("/") not in normalized, required))

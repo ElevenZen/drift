@@ -487,7 +487,7 @@ def _fallback_command_target(cmd: HookCommand) -> Path:
     return when_none(cmd.script_path, lambda: Path(cmd.binary_name or ""))
 
 
-def _build_unresolvable_step_result(cmd: HookCommand, exc: HookExecutionError) -> CommandStepResult:
+def _build_unresolvable_step_result(cmd: HookCommand, exc: Union[HookExecutionError, HookMissingError]) -> CommandStepResult:
     """Builds a canonical exit-126 CommandStepResult when command/interpreter resolution fails."""
     return CommandStepResult(
         executable_path=_fallback_command_target(cmd),
@@ -495,7 +495,7 @@ def _build_unresolvable_step_result(cmd: HookCommand, exc: HookExecutionError) -
         cwd=cmd.cwd,
         exit_code=126,
         duration_ms=0.0,
-        stderr=exc.message,
+        stderr=getattr(exc, "message", str(exc)),
         error=exc,
     )
 
@@ -506,21 +506,21 @@ def _preflight_check_command(
     env: Optional[Mapping[str, str]] = None,
 ) -> Optional[CommandStepResult]:
     """Validates a single HookCommand in dry-run mode, returning a failed CommandStepResult on non-executable script error."""
-    if cmd.is_internal and cmd.tier == PackageTier.SOURCE:
-        src_match = cmd.resolve_source_match()
-        if src_match is not None and src_match.engine is not None:
-            # Templated source hooks compile to .drift/hooks/<relpath> with 0o755 mode at execution time;
-            # verify the raw template file exists rather than checking +x / extension on the uncompiled suffix.
-            assert_valid_hook_file(
-                hook_path=src_match.path,
-                package_name=cmd.ctx.package_name,
-                hook_name=spec.hook_name,
-            )
-            return None
     try:
+        if cmd.is_internal and cmd.tier == PackageTier.SOURCE:
+            src_match = cmd.resolve_source_match()
+            if src_match is not None and src_match.engine is not None:
+                # Templated source hooks compile to .drift/hooks/<relpath> with 0o755 mode at execution time;
+                # verify the raw template file exists rather than checking +x / extension on the uncompiled suffix.
+                assert_valid_hook_file(
+                    hook_path=src_match.path,
+                    package_name=cmd.ctx.package_name,
+                    hook_name=spec.hook_name,
+                )
+                return None
         resolve_execution_command(cmd=cmd, hook_name=spec.hook_name, env=env)
         return None
-    except HookExecutionError as exc:
+    except (HookExecutionError, HookMissingError) as exc:
         return _build_unresolvable_step_result(cmd, exc)
 
 

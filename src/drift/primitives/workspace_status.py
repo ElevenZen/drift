@@ -212,7 +212,10 @@ def build_full_status(
         if (workspace_config.source_path / pkg).is_dir()
     ]
     if renderable_pkgs:
-        run_primitive_2_render_packages(workspace_config, target_pkgs=renderable_pkgs)
+        render_res = run_primitive_2_render_packages(workspace_config, target_pkgs=renderable_pkgs)
+        if render_res.status == "FAILED":
+            from ..core.exceptions import mark_logged
+            raise mark_logged(RuntimeError(render_res.error_message or "Template rendering failed."))
 
     # 3. Query State Registry
     state_file = workspace_config.install_path / "state.toml"

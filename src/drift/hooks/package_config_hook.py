@@ -254,8 +254,8 @@ def apply_package_hook(
 
     from ..utils.env_utils import resolve_env_configs
     env_res = resolve_env_configs(
-        current_layer=workspace_config.env_resolve.effective,
-        lower_layer=None,
+        current_layer=workspace_config.env_resolve.raw,
+        lower_layer=workspace_config.env_resolve.raw_lower,
         package_facts=workspace_config.get_drift_package_facts(pkg_name),
     )
 
