@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.9+](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org)
-[![Build Status](https://img.shields.io/badge/tests-1655%20passed-brightgreen)](tests/)
+[![Build Status](https://img.shields.io/badge/tests-1795%20passed-brightgreen)](tests/)
 
 ---
 
@@ -34,8 +34,8 @@ Drift treats configuration as **packages** compiled from templates. It previews 
 * **Incremental Merkle-DAG caching**: Cryptographic SHA-256 lockfile proofs (`render_lock.json`) skip unchanged templates in $\mathcal{O}(1)$ time.
 
 ### 2. Deploy transactionally
-* **Full-cycle sandbox preview**: `drift plan` simulates the entire `render → stage → deliver` pipeline in an ephemeral sandbox before mutating a single file.
-* **Safe delivery & lifecycle hooks**: `drift deploy` delivers symlinks or physical copies with collision guards, automatic backups (`backup/<pkg>/`), `[package.requirements]` platform filtering, topological dependency ordering, and pre/post lifecycle hooks.
+* **Full-cycle deployment preview**: `drift plan` compiles into the isolated `render/` buffer (without committing) and previews the entire `render → stage → deliver` pipeline before touching `install/` or a single host file.
+* **Safe delivery, uninstall protection & lifecycle hooks**: `drift deploy` delivers symlinks or physical copies with collision guards, automatic backups (`backup/<pkg>/`), `[package.requirements]` platform filtering, topological dependency ordering, and pre/post lifecycle hooks; `drift uninstall` guards locally modified host files (`--keep-modified` / `--remove-modified`).
 * **Write-ahead log & rollback**: Every file mutation is journaled so a mid-deploy failure rolls back automatically (or manually via `drift rollback`).
 
 ### 3. Reconcile drift, both ways (3-Way Template De-Rendering)
@@ -104,7 +104,7 @@ More end-to-end flows (bootstrapping a new machine, migrating a legacy dotfiles 
 
 Modern CLI coding agents and GUI tools are tough for traditional dotfile managers because a single config directory mixes **secrets**, **static preferences**, **files the app rewrites at runtime**, and **plugin-generated configs**:
 
-* **Embedded secrets**: `auth.json`, `models.json`, and custom provider files contain API keys and private endpoints that cannot be committed in plaintext.
+* **Embedded secrets**: `auth.json` and custom provider files contain API keys and private endpoints that cannot be committed in plaintext.
 * **Runtime self-modification (system drift)**: Running interactive commands inside the Pi agent (such as `/model`, `/thinking`, or `/theme`) writes directly back into `~/.pi/agent/settings.json`. A one-way template tool will silently overwrite those changes on the next deploy.
 * **Dynamic extension files**: Extensions create new files inside `~/.pi/agent/extension-settings/`, while other folders under `~/.pi/agent/` (session history, caches, logs) are runtime noise that should stay untracked.
 
@@ -118,7 +118,7 @@ src/pi/
 │   ├── auth.envst.json
 │   ├── extension-settings
 │   │   └── provider-newapi.envst.json
-│   ├── models.envst.json
+│   ├── models.json
 │   └── settings.json
 └── drift_package.toml
 ```
@@ -164,7 +164,7 @@ NEWAPI_API_KEY=sk-...
 
 Other options include setting up an encrypted file to be decrypted in memory via `[secrets]` in `config/drift_workspace.toml` using the tool you like, such as `age`, `gpg`, etc.
 
-Next, turn any imported JSON file that contains secrets or private URLs into a template by renaming its suffix from `.json` to `.envst.json` (`src/pi/agent/auth.envst.json`, `models.envst.json`, and `extension-settings/provider-newapi.envst.json`) and replacing the sensitive values with `${VAR}` placeholders:
+Next, turn any imported JSON file that contains secrets or private URLs into a template by renaming its suffix from `.json` to `.envst.json` (`src/pi/agent/auth.envst.json` and `extension-settings/provider-newapi.envst.json`) and replacing the sensitive values with `${VAR}` placeholders:
 
 ```json
 // extension-settings/provider-newapi.envst.json
@@ -197,7 +197,7 @@ Next, turn any imported JSON file that contains secrets or private URLs into a t
 ```
 
 * **Editor/LSP friendly**: Because the `.envst` engine suffix sits *before* `.json` (`[name].[engine].[ext]`), your editor still treats `auth.envst.json` and `provider-newapi.envst.json` as standard JSON files.
-* **Safe compilation**: During `drift deploy pi`, Drift strips `.envst` and compiles the rendered JSON into the local `render/pi/` sandbox (`auth.json`, `models.json`, `extension-settings/provider-newapi.json`), stages them into `install/pi/`, and symlinks them into `~/.pi/agent/`. Plain files without an engine suffix (`settings.json`) are deployed as-is.
+* **Safe compilation**: During `drift deploy pi`, Drift strips `.envst` and compiles the rendered JSON into the local `render/pi/` sandbox (`auth.json`, `extension-settings/provider-newapi.json`), stages them into `install/pi/`, and symlinks them into `~/.pi/agent/`. Plain files without an engine suffix (`models.json`, `settings.json`) are deployed as-is.
 
 ### 3. Reconciling Live Drift from Pi Commands & Extensions
 
@@ -269,13 +269,13 @@ API_ENDPOINT = "http://${API_HOST}:${API_PORT}/v1"       # Topological ${VAR} st
 
 [render.envsubst]
 suffix = "envst"
-input_file = "envsubst.bash"
-render_command = "bash -c 'source %i && envsubst < %s'"  # %i = input_file, %s = template
+render_command = "internal"                              # Built-in, zero-dependency ${VAR} engine
 
 [render.mustache]
 suffix = "mustache"
 input_file = "mustache.envst.json"                       # DAG piping: compiled by envsubst first!
-render_command = "mustache %i %s"
+render_command = "mustache %i %s"                        # %i = input_file, %s = template
+use_env = false                                          # Data-file only: skip unrelated env churn
 ```
 
 * **DAG Engine Piping**: When `mustache.envst.json` is itself a template, Drift resolves the dependency graph, compiles `mustache.envst.json` $\to$ `mustache.json` via `envsubst` first, and passes the compiled file as `%i` to `mustache`.
@@ -312,7 +312,7 @@ Standalone `zipapp` binaries, wheels, `pipx` / `uv tool`, and manual completion 
 | `drift status [pkgs]` / `drift diff [pkgs]` | Inspect template, pending, and host drift |
 | `drift adopt [pkgs]` | Backport host drift into source |
 | `drift rollback [pkgs]` | Recover from a failed transaction |
-| `drift uninstall <pkgs>` | Remove deployed files, restore backups |
+| `drift uninstall <pkgs>` | Remove deployed files (guards modified files), restore backups |
 | `drift gc` / `drift repair` | Purge orphans / self-heal the workspace |
 | `drift help [topic]` | Built-in manual |
 
@@ -344,15 +344,19 @@ Standalone `zipapp` binaries, wheels, `pipx` / `uv tool`, and manual completion 
 * **[Architecture & Internals](docs/architecture.md)**: the 4-tier model, 17 primitives, invariants, and [`docs/internals/`](docs/internals/) subsystem specifications.
 * **[Roadmap](docs/roadmap.md)**: project review and what's next.
 * **[Engineering Changelog](docs/changes.md)**: completed engineering milestones and feature history.
+* **[Bug & Postmortem Ledger](docs/bugs.md)**: tracked defects, regression tests, and postmortem takeaways.
 
 ### User Manual (`drift help <topic>` / `docs/manual/`)
-Every manual page below is available offline in the terminal via `drift help <topic>` or directly in Markdown:
+Every manual page below is available offline in the terminal via `drift help <topic>` (list all topics with `drift help --list`) or directly in Markdown:
 
 | CLI Command | Manual Page | What It Covers |
 | :--- | :--- | :--- |
 | `drift help` | **[Overall Overview](src/drift/cli/help_docs/overall.md)** | 4-zone architecture, data-flow loop, and core concepts |
+| `drift help quickstart` | **[Quickstart](src/drift/cli/help_docs/quickstart.md)** | First-time setup, importing configs, and first deploy |
 | `drift help package` | **[Packages](src/drift/cli/help_docs/package.md)** | Package anatomy, capabilities, dependencies, and requirements |
 | `drift help workspace` | **[Workspaces](src/drift/cli/help_docs/workspace.md)** | Directory layout, `.local.toml` overrides, and secret vaults |
+| `drift help env` | **[Environment & Secrets](src/drift/cli/help_docs/env.md)** | 6-tier variable precedence, `${VAR}` stitching, and `[secrets]` |
+| `drift help hooks` | **[Lifecycle & Python Hooks](src/drift/cli/help_docs/hooks.md)** | Co-located `[hooks]`, custom hooks, and Python config hooks |
 | `drift help drift_package.toml` | **[`drift_package.toml`](src/drift/cli/help_docs/drift_package_toml.md)** | Complete package configuration reference & hooks matrix |
 | `drift help drift_workspace.toml` | **[`drift_workspace.toml`](src/drift/cli/help_docs/drift_workspace_toml.md)** | Complete workspace configuration reference & 6-tier env model |
 | `drift help deploy` | **[Deploy Pipeline](src/drift/cli/help_docs/deploy.md)** | 5-step composite `drift deploy` workflow, flags, and safeguards |
