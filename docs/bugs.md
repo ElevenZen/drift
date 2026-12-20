@@ -31,6 +31,36 @@ This document is Drift's permanent record of **open, deferred, and fixed enginee
 
 ## 2. Fixed Bugs (Newest First)
 
+### Batch 3 — Post-Fix Cold-Context Audit (Waves 1–4 Re-Audit) & `adopt --dry-run` Render Buffer (`1be1145`)
+
+Audited immediately after Waves 1–4 landed via 2 parallel cold-context `logic-reuse-auditor` runs (`c4684f7`, `d3d6576`, `96727f1`, `d1a9013`) followed by 2 short-window `aesthetic-diff-refiner` passes; all resolved in **`1be1145`** with 12 new regression tests in `tests/test_post_fix_regressions.py`.
+
+| ID | Severity | Subsystem | Summary | Found At | Fixed In | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| `BUG-070` | High | `deploy_repo.py` | Non-fatal hook failure partial-commit included unattempted packages after `e.package` and pre-hook failures | `c4684f7` | `1be1145` | `test_post_fix_regressions.py`, `test_error_stacking.py` |
+| `BUG-071` | High | `uninstall_repo.py`, `file_ops.py` | `sudo` `prune_empty_parents()` and `copy_file()` failed on `PermissionError` / `0o600`; restored backup parents not pruned | `c4684f7` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-072` | High | `file_action.py` | `restore_wal_stash(..., sudo=True)` raised `PermissionError` on root-owned `0o700` stash dirs | `c4684f7` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-073` | Medium | `render_digester.py`, `render_package.py` | Broken symlinks skipped in config prune; dry-run logged non-empty dirs and duplicate Phase 1 prunes | `d3d6576` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-074` | High | `adopt_package.py` | `git ls-files` directory-prefix false positive, glob/recursive `git rm`, and unmapped deleted `.drift_keep` dirs | `96727f1` | `1be1145` | `test_post_fix_regressions.py`, `test_adopt.py` |
+| `BUG-075` | High | `adopt_plan.py` | `_temporary_stage_package_index()` ran `git add` outside `try:`; symlink routing gap; unsanitized `display_diff` | `96727f1` | `1be1145` | `test_adopt.py` |
+| `BUG-076` | High | `adopt_patch.py` | `generate_install_git_patch()` & `generate_source_to_install_patch()` used `errors="replace"` instead of `surrogateescape` | `96727f1` | `1be1145` | `test_adopt.py` |
+| `BUG-077` | High | `adopt_actions.py` | Case-only rename on APFS/NTFS could unlink original on patch failure or keep stale on-disk casing | `96727f1` | `1be1145` | `test_adopt.py` |
+| `BUG-078` | High | `git_utils.py` | `commit_repo_changes()` failed to unstage non-trackable files on unborn-`HEAD` repositories | `d1a9013` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-079` | Medium | `git_utils.py` | `parse_git_status_porcelain()` mishandled `RD` entries and `.strip()` trimmed filename whitespace | `d1a9013` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-080` | High | `env_utils.py`, `package_config.py`, `render_dag.py`, `package_loader.py` | Compiled Phase 1 `drift_package.toml` double-evaluated package-level `\$VAR` literals; `EnvResolve.create()` raw default | `d1a9013` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-081` | Medium | `add_resource.py` | Built import worklist against pre-hook `target_directory` instead of post-`prepare_source` reloaded config | `d1a9013` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-082` | Medium | `workspace_repair.py` | `dry_run=True` on legacy `drift.toml` also reported default generation; `engine.input_file` raised `ValueError` | `d1a9013` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-083` | Medium | `workspace_clone.py` | Raw-string `[packages.enable]` patching emitted invalid unquoted TOML for dotted package names | `d1a9013` | `1be1145` | `test_post_fix_regressions.py` |
+| `BUG-084` | Medium | `adopt_repo.py` | `adopt --dry-run` left stale `render/<pkg>/` baselines; aligned to canonical `render/` buffer zone (Option A) | `96727f1` | `1be1145` | `test_adopt.py` |
+| `BUG-085` | Low | `package_assertions.py`, `stage_repo.py`, `plan_repo.py`, `render_core.py` | Duplicated dirty-staged check, dead parameters (`pkg_metadata`, `workspace_config`, `state_registry`), and unused imports | `c4684f7` | `1be1145` | `test_stage.py`, `test_plan.py` |
+
+**Profound Postmortems (Batch 3):**
+- **`BUG-074` (`adopt_package.py`)**: `git ls-files --error-unmatch -- pkg/sub` exits `0` for any directory prefix with tracked descendants, and recursive `git rm -r --cached` can silently unstage skipped sibling files. **Fix:** Checked exact leaf membership (`target in stdout.splitlines()`) with `--literal-pathspecs`, mapped deleted empty-dir stubs back to `<rel>/.drift_keep`, and switched to non-recursive `git rm --cached`.
+- **`BUG-077` (`adopt_actions.py`)**: On case-insensitive filesystems, patching in place during a case-only rename (`foo` $\to$ `Foo`) neither protected `old_src_file` on patch failure nor updated on-disk casing. **Fix:** Patched into a sibling temp file when `is_same_file` is `True`, unlinking the temp file on failure and performing a two-step swap on success.
+- **`BUG-080` (`env_utils.py`, `package_config.py`, `render_dag.py`, `package_loader.py`)**: Compiled Phase 1 `drift_package.toml` values already had `${VAR}` expanded and `\$VAR` unescaped; reloading them through `PackageConfig.from_dict()` ran `resolve_env_references()` a second time. **Fix:** Added `interpolate_current: bool = True` on `resolve_env_configs()` and `interpolate_env: bool = True` on `PackageConfig.from_dict()`, passing `interpolate_env=False` strictly from compiled-config loaders (`PackageConfigNode.digest` and `load_package_config_rendered`).
+
+---
+
 ### Batch 2 — Full Codebase Logic & Reuse Audit (Waves 1–4)
 
 Audited at **`0f080d8`** across 4 parallel cold-context `logic-reuse-auditor` waves; fixed across 4 commits (`c4684f7`, `d3d6576`, `96727f1`, `d1a9013`).
