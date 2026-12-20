@@ -3071,10 +3071,17 @@ render_command = "bash -c 'cat %i %s'"
         # Test 1a: case-only rename failure does NOT delete original file
         src_match = RenderSourceMatch(path=old_src, engine=None, target_name="old")
         patch_content = AdoptPatch(src_match=src_match)
+        new_src = src_pkg / "oldfile.bin"
+        # On case-sensitive filesystems (Linux), create a distinct lowercase entry so
+        # `new_src.exists()` is True and triggers the mocked `samefile=True` branch; on
+        # case-insensitive filesystems (macOS APFS / Windows NTFS), `new_src` already
+        # aliases `old_src`, so writing to it would overwrite `"old"`.
+        if not new_src.exists():
+            new_src.write_text("dummy", encoding="utf-8")
+
         with patch.object(Path, "samefile", return_value=True), patch(
             "drift.adopt.adopt_actions.patch_and_edit", return_value=False
         ):
-            (src_pkg / "oldfile.bin").write_text("dummy", encoding="utf-8")
             res_fail = adopt_rename(
                 self.workspace_config.render_engine_configs,
                 src_pkg,
@@ -3084,6 +3091,7 @@ render_command = "bash -c 'cat %i %s'"
             )
             self.assertIsNone(res_fail)
             self.assertTrue(old_src.exists())
+            self.assertEqual(old_src.read_text(encoding="utf-8"), "old")
 
         # Test 1b: case-only rename success swaps staging file into new_src_file
         with patch.object(Path, "samefile", return_value=True):
@@ -3096,14 +3104,17 @@ render_command = "bash -c 'cat %i %s'"
             )
             assert res is not None
             self.assertEqual(res.name, "oldfile.bin")
-            self.assertEqual((src_pkg / "oldfile.bin").read_text(encoding="utf-8"), "old")
+            self.assertEqual(new_src.read_text(encoding="utf-8"), "old")
+            self.assertIn("oldfile.bin", [p.name for p in src_pkg.iterdir()])
 
         # Test 2: binary static rename with no hunk headers copies from patch_from
-        old_src.write_text("old", encoding="utf-8")
+        bin_src = src_pkg / "orig.bin"
+        bin_src.write_text("old", encoding="utf-8")
+        bin_match = RenderSourceMatch(path=bin_src, engine=None, target_name="orig.bin")
         patch_from_file = self.install_dir / pkg / "new.bin"
         patch_from_file.parent.mkdir(parents=True)
         patch_from_file.write_text("new_binary_data", encoding="utf-8")
-        patch_content = AdoptPatch(patch_from=patch_from_file, src_match=src_match)
+        patch_content = AdoptPatch(patch_from=patch_from_file, src_match=bin_match)
 
         with patch("drift.adopt.adopt_actions.copy_file") as mock_copy, patch.object(
             Path, "samefile", return_value=False
@@ -3111,11 +3122,11 @@ render_command = "bash -c 'cat %i %s'"
             res2 = adopt_rename(
                 self.workspace_config.render_engine_configs,
                 src_pkg,
-                Path("OldFile.bin"),
+                Path("orig.bin"),
                 Path("new.bin"),
-                patch_content
+                patch_content,
             )
-            # copy_file should have been called with patch_from, not old_src
+            # copy_file should have been called with patch_from, not bin_src
             mock_copy.assert_called_with(patch_from_file, res2)
 
 

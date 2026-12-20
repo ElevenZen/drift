@@ -1,3 +1,5 @@
+import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,12 +32,17 @@ class TestWave2Regressions(unittest.TestCase):
             
             cache = RenderCache()
             
-            # 1. st_mode validation
+            # 1. st_mode validation (Windows ignores 0o111 execute bits, so toggle S_IWRITE on win32)
             hashes = NodeHashes(own_hash="1", merkle_hash="2")
             cache.set(dst_file, hashes, src_path=src_file)
             self.assertTrue(cache.contains(dst_file, src_path=src_file))
-            src_file.chmod(src_file.stat().st_mode ^ 0o111)
-            self.assertFalse(cache.contains(dst_file, src_path=src_file))
+            orig_mode = src_file.stat().st_mode
+            mode_bit = stat.S_IWRITE if sys.platform == "win32" else 0o111
+            src_file.chmod(orig_mode ^ mode_bit)
+            try:
+                self.assertFalse(cache.contains(dst_file, src_path=src_file))
+            finally:
+                src_file.chmod(orig_mode)
             
             # 2. .drift_keep validation
             empty_dir = dst_dir / "empty"

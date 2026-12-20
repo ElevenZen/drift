@@ -6818,14 +6818,16 @@ class TestValidateOnConstruction(unittest.TestCase):
                     with self.assertRaises(ConfigError):
                         PackageConfig.from_dict(bad_win_data, package_name="win_service", workspace_config=ws)
 
-            # POSIX-peer package (os='darwin' on Linux) preserves valid PosixPath directly without placeholder swap
-            darwin_pkg = PackageConfig.from_dict(
-                {"package": {"target_directory": "/Library/Application Support/Demo", "requirements": {"os": "darwin"}}},
-                package_name="mac_app",
-                workspace_config=ws,
-            )
-            self.assertEqual(darwin_pkg.package.target_directory, Path("/Library/Application Support/Demo"))
-            self.assertEqual(len(darwin_pkg.hooks.specs), 0)
+            # POSIX-peer package (os='darwin' on Linux) preserves valid PosixPath directly without
+            # placeholder swap; only constructible when native pathlib.Path is PosixPath (os.name != 'nt').
+            if os.name != "nt":
+                darwin_pkg = PackageConfig.from_dict(
+                    {"package": {"target_directory": "/Library/Application Support/Demo", "requirements": {"os": "darwin"}}},
+                    package_name="mac_app",
+                    workspace_config=ws,
+                )
+                self.assertEqual(darwin_pkg.package.target_directory, Path("/Library/Application Support/Demo"))
+                self.assertEqual(len(darwin_pkg.hooks.specs), 0)
 
 
 if __name__ == "__main__":

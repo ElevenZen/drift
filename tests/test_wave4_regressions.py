@@ -189,9 +189,9 @@ suffix = "json"
             ctx=ctx,
             kind=HookCommandKind.EXTERNAL_SCRIPT,
             tier=PackageTier.INSTALL,
-            external_path=Path("/does/not/exist.sh"),
+            external_path=self.root / "does_not_exist.sh",
             args=(),
-            cwd=Path("/tmp"),
+            cwd=self.root,
             binary_name=None,
         )
         spec = HookSpec(ctx=ctx, hook_name="pre_install", tier=PackageTier.INSTALL, commands=(cmd,), is_fatal=True, preflight_check=True, timeout=None)
