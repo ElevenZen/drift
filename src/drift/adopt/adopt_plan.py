@@ -17,8 +17,9 @@ Pipeline Architecture:
                 * Resolves (src_dir_to_render, render_engines) via PackageConfig.from_source_dir
             - Early Exit Guard: returns empty PackageAdoptPlan if install/<pkg>/ has no Git changes
             - Scoped Index Staging (with _temporary_stage_package_index(install_base, pkg) [Layer 1]):
-                * Stages install/<pkg>/ ('git add --all <pkg>') so Git detects renames & diffs,
-                  and restores the index ('git restore --staged -- <pkg>') on exit
+                * Snapshots `.git/index` byte-for-byte (_resolve_git_index_path), temporarily stages
+                  install/<pkg>/ ('git add --all -- <pkg>') so Git detects renames & diffs, and
+                  restores the exact prior index (_restore_git_index_snapshot) on exit
                 * Stage 1 — Collect & Normalize Raw Git Status:
                     _collect_package_git_status(install_base, install_pkg_dir, pkg) [Layer 1]
                         - parse_git_status_porcelain(install_base, pkg)
@@ -61,7 +62,10 @@ Pipeline Architecture:
 Layers (ordered bottom-up by dependency):
     Layer 1: Discovery & Git Status Collection (Stage 1)
         get_drifted_packages
+        load_source_package_config
         _resolve_package_source_context
+        _resolve_git_index_path
+        _restore_git_index_snapshot
         _temporary_stage_package_index
         _normalize_keep_file_drifts
         _collect_package_git_status
@@ -74,6 +78,7 @@ Layers (ordered bottom-up by dependency):
         _is_path_converged_with_render
         _route_package_drifts
     Layer 3: Source Cleanliness Validation & Patch Calculation (Stage 3)
+        resolve_source_git_root
         assert_source_file_clean
         _assert_deletion_source_clean
         _build_static_adopt_patch
@@ -114,7 +119,7 @@ from ..utils.git_utils import (
     has_uncommitted_modifications,
     parse_git_status_porcelain,
 )
-from ..utils.path_utils import to_relative_path
+from ..utils.path_utils import check_is_absolute_path, to_relative_path
 from ..utils.process_utils import run_command
 from .adopt_derender import generate_derendered_patch
 from .adopt_patch import (
@@ -122,6 +127,7 @@ from .adopt_patch import (
     generate_install_git_patch,
     generate_source_to_install_patch,
     parse_unified_patch_hunks,
+    sanitize_display_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -197,7 +203,6 @@ def _resolve_git_index_path(install_base: Path) -> Path:
         suppress_output=True,
     )
     index_path = Path(res.stdout.strip())
-    from ..utils.path_utils import check_is_absolute_path
     return branch(check_is_absolute_path(index_path), lambda: index_path, lambda: install_base / index_path)
 
 
@@ -219,17 +224,17 @@ def _temporary_stage_package_index(install_base: Path, pkg: str) -> Iterator[Non
     """
     index_path = _resolve_git_index_path(install_base)
     snapshot = branch(index_path.is_file(), index_path.read_bytes, lambda: None)
-    res_add = run_command(
-        ["git", "--literal-pathspecs", "-C", install_base.as_posix(), "add", "--all", "--", pkg],
-        text=True,
-        check=False,
-        suppress_output=True,
-    )
-    if res_add.returncode != 0:
-        logger.warning(
-            f"Pre-staging install changes for '{pkg}' exited with code {res_add.returncode}: {res_add.stderr.strip()}"
-        )
     try:
+        res_add = run_command(
+            ["git", "--literal-pathspecs", "-C", install_base.as_posix(), "add", "--all", "--", pkg],
+            text=True,
+            check=False,
+            suppress_output=True,
+        )
+        if res_add.returncode != 0:
+            logger.warning(
+                f"Pre-staging install changes for '{pkg}' exited with code {res_add.returncode}: {res_add.stderr.strip()}"
+            )
         yield
     finally:
         _restore_git_index_snapshot(index_path, snapshot)
@@ -468,7 +473,9 @@ def _route_package_drifts(
     }
     routed_mods, routed_adds = partition(
         lambda p: p in modified_keep_set or (
-            (install_pkg_dir / p).is_file() and _has_src_file(p)
+            (install_pkg_dir / p).is_file()
+            and not (install_pkg_dir / p).is_symlink()
+            and _has_src_file(p)
         ),
         div_present,
     )
@@ -561,12 +568,13 @@ def _build_static_adopt_patch(
 ) -> AdoptPatch:
     """Parses a static file's raw unified diff into structured CleanPatchHunks with conflict probing."""
     clean_hunks = parse_unified_patch_hunks(raw_diff)
+    display_diff = sanitize_display_text(raw_diff)
     prelim_patch = AdoptPatch(
         src_match=src_match,
         patch_from=patch_from,
         clean_hunks=clean_hunks,
         conflict_clusters=(),
-        display_diff=raw_diff,
+        display_diff=display_diff,
     )
     has_conflict = branch(
         src_match.path.exists(),
@@ -579,7 +587,7 @@ def _build_static_adopt_patch(
         has_conflict=has_conflict,
         clean_hunks=clean_hunks,
         conflict_clusters=(),
-        display_diff=raw_diff,
+        display_diff=display_diff,
     )
 
 
@@ -744,7 +752,6 @@ def plan_package_adopt(
     skip_patches: bool = False,
     prepare_source_already_triggered: bool = False,
     force: bool = False,
-    dry_run: bool = False,
 ) -> PackageAdoptPlan:
     """Plans drift adoption for a single package via a 3-stage pipeline:
     1. Collect & normalize raw Git status in install/<pkg>/.
@@ -752,13 +759,13 @@ def plan_package_adopt(
     3. Validate source file cleanliness and pre-compute unified/de-rendered AdoptPatch objects.
 
     Planning never mutates install/, src/, or the install/ Git index: the temporary 'git add --all'
-    used for rename detection is undone by restoring a byte-exact index snapshot. `dry_run` (or
-    `skip_patches`) compiles the source config into an ephemeral render directory.
+    used for rename detection is undone by restoring a byte-exact index snapshot. Canonical
+    render/<pkg>/ serves as the render buffer zone unless skip_patches=True.
     """
     install_base = workspace_config.install_path
     src_pkg_dir = workspace_config.source_path / pkg
     src_dir_to_render, render_engines = _resolve_package_source_context(
-        workspace_config, pkg, dry_run=dry_run or skip_patches
+        workspace_config, pkg, dry_run=skip_patches
     )
     install_pkg_dir = install_base / pkg
     render_pkg_dir = workspace_config.render_path / pkg

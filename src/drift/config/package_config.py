@@ -1101,6 +1101,7 @@ class PackageConfig(AlwaysTruthy):
         workspace_config: "WorkspaceConfig",
         source_files: Sequence[Path] = (),
         tier: PackageTier = PackageTier.SOURCE,
+        interpolate_env: bool = True,
     ) -> "PackageConfig":
         """Builds a strongly-typed PackageConfig instance from a parsed TOML dictionary.
 
@@ -1176,6 +1177,7 @@ class PackageConfig(AlwaysTruthy):
             current_layer=parsed_env,
             lower_layer=workspace_config.env_resolve.effective,
             package_facts=pkg_facts,
+            interpolate_current=interpolate_env,
         )
 
         # Step 4: Build PackageContext, parse lifecycle & custom hooks, and construct PackageConfig

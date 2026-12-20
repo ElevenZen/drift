@@ -180,14 +180,14 @@ def assert_packages_hooks_exist(
 
 
 def check_dirty_staged_pkgs(workspace_config: WorkspaceConfig, target_pkgs: Iterable[str], state_registry: StateRegistry) -> Tuple[str, ...]:
-    from ..utils.git_utils import get_git_status_porcelain
+    """Returns previously-deployed 'staged' packages that have uncommitted changes in install/<pkg>/."""
     return tuple(
         filter(
             lambda pkg: (
                 (pkg_state := state_registry.packages.get(pkg)) is not None
                 and pkg_state.state == "staged"
                 and pkg_state.has_been_deployed
-                and bool(get_git_status_porcelain(workspace_config.install_path, f"{pkg}/"))
+                and has_uncommitted_modifications(workspace_config.install_path, f"{pkg}/")
             ),
             target_pkgs,
         )

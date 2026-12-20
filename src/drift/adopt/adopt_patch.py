@@ -268,7 +268,7 @@ def generate_install_git_patch(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors=_SOURCE_TEXT_ERRORS,
         check=True,
     )
     return res.stdout
@@ -296,7 +296,7 @@ def generate_source_to_install_patch(
         capture_output=True,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors=_SOURCE_TEXT_ERRORS,
         check=False,
     )
     if res.returncode not in (0, 1):

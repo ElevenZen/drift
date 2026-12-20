@@ -57,7 +57,6 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-import subprocess
 from typing import Optional
 
 from ..config.render_engine_config import RenderEngineRegistry
@@ -67,6 +66,7 @@ from ..utils.editor_utils import launch_side_by_side_editor, launch_single_file_
 from ..utils.file_inspect import is_concrete_dir
 from ..utils.file_ops import copy_file, copy_permissions, ensure_dir, remove_file_or_empty_dir, remove_tree
 from ..utils.func_utils import branch, choose, when_none
+from ..utils.process_utils import run_command
 from .adopt_patch import apply_source_patch
 from .adopt_plan import resolve_source_file_path
 
@@ -114,7 +114,6 @@ def ignore_addition(pkg_dir: Path, install_pkg_dir: Path, rel_path: Path) -> Non
     install_base = install_pkg_dir.parent
     rel_install_base = Path(install_pkg_dir.name) / rel_path
     # check=False is intentional: file may not be tracked in the git index yet.
-    from ..utils.process_utils import run_command
     res_rm = run_command(
         [
             "git",
@@ -221,33 +220,51 @@ def adopt_rename(
             )
             return None
 
-    new_src_name = choose(
-        not old_src_match.is_templated,
-        new_rel_path.name,
-        render_engines.make_new_template_name(old_src_file.name, new_rel_path.name),
+    new_src_name = branch(
+        old_src_match.is_templated,
+        lambda: render_engines.make_new_template_name(old_src_file.name, new_rel_path.name),
+        lambda: new_rel_path.name,
     )
     new_src_file = src_dir_to_render / new_rel_path.parent / new_src_name
     new_src_file.parent.mkdir(parents=True, exist_ok=True)
 
+    is_same_file = (
+        old_src_file.exists()
+        and new_src_file.exists()
+        and old_src_file.samefile(new_src_file)
+    )
     # For unmodified binary renames or pure binary renames (no hunk headers), patch_and_edit will
-    # skip apply_source_patch and only sync permissions. We must copy from patch_from to preserve
-    # binary drift content.
+    # skip apply_source_patch and only sync permissions. Copy from patch_from to preserve binary drift.
     copy_source = old_src_file
-    if not patch_content.has_changes and patch_content.patch_from is not None and patch_content.patch_from.exists() and not patch_content.is_templated:
+    if (
+        not patch_content.has_changes
+        and patch_content.patch_from is not None
+        and patch_content.patch_from.exists()
+        and not old_src_match.is_templated
+    ):
         copy_source = patch_content.patch_from
-    copy_file(copy_source, new_src_file)
 
-    success = patch_and_edit(
-        new_src_file,
+    # Case-only rename on a case-insensitive FS (APFS/NTFS): patch into a sibling temp file
+    # so patch failure never deletes the original file, then swap in two steps to update casing.
+    work_file = branch(
+        is_same_file,
+        lambda: new_src_file.parent / f".drift_rename_{new_src_file.name}.tmp",
+        lambda: new_src_file,
+    )
+    copy_file(copy_source, work_file)
+    if not patch_and_edit(
+        work_file,
         patch_content,
         accept_conflicts=accept_conflicts,
         open_editor=False,
-    )
-    if not success:
-        new_src_file.unlink(missing_ok=True)
+    ):
+        work_file.unlink(missing_ok=True)
         return None
 
-    if old_src_file != new_src_file and (not old_src_file.exists() or not new_src_file.exists() or not old_src_file.samefile(new_src_file)):
+    if is_same_file:
+        old_src_file.unlink(missing_ok=True)
+        work_file.rename(new_src_file)
+    elif old_src_file != new_src_file:
         old_src_file.unlink(missing_ok=True)
 
     return new_src_file

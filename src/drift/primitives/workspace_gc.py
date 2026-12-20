@@ -47,7 +47,6 @@ Layers (ordered bottom-up by dependency):
 """
 
 import logging
-import shutil
 from pathlib import Path
 from typing import List, Optional, Sequence, Iterator, Iterable
 
@@ -61,6 +60,8 @@ from ..core.constants import (
     FORBIDDEN_PACKAGE_NAMES,
     BackupSubfolder,
 )
+from ..utils.file_inspect import is_concrete_dir
+from ..utils.file_ops import remove_tree
 from ..utils.git_utils import commit_repo_changes
 from ..hooks.lifecycle_hooks import HookExecFlags
 from ..models import GcResult
@@ -73,7 +74,6 @@ def filter_candidate_package_dirs(base_path: Path, ignore_names: Iterable[str] =
     if not base_path.exists():
         return iter(())
     ignore_set = set(ignore_names)
-    from ..utils.file_inspect import is_concrete_dir
     items = filter(is_concrete_dir, sorted(base_path.iterdir()))
     items = filter(lambda item: not item.name.startswith(".") and item.name not in ignore_set, items)
     return items
@@ -110,7 +110,6 @@ def remove_purged_folders(
     if dry_run:
         logger.info(f"🔍 [DRY RUN] Would purge folder(s) from {db_name}: {', '.join(folder_names)}")
     else:
-        from ..utils.file_ops import remove_tree
         logger.info(f"🗑️  [PURGE] Removing folder(s) from {db_name}: {', '.join(folder_names)}")
         for name in folder_names:
             remove_tree(base_path / name)

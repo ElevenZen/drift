@@ -57,7 +57,7 @@ Layers (ordered bottom-up by dependency):
         - parse_env_dict(env_data, context_desc) -> EnvConfig
 
     Layer 3: Resolution & Config Interpolation Pipelines
-        - resolve_env_configs(current_layer, lower_layer, package_facts) -> EnvResolve
+        - resolve_env_configs(current_layer, lower_layer, package_facts, interpolate_current) -> EnvResolve
         - interpolate_config_dict(data, env, exclude_keys, error_cls) -> Any
 ===============================================================================
 """
@@ -337,7 +337,7 @@ class EnvResolve(AlwaysTruthy):
     ) -> "EnvResolve":
         """Builds a resolved EnvResolve instance wrapping facts in an immutable MappingProxyType."""
         return cls(
-            raw=raw or EnvConfig(),
+            raw=when_none(raw, lambda: current or EnvConfig()),
             raw_lower=raw_lower,
             current=current or EnvConfig(),
             effective=effective or EnvConfig(),
@@ -455,6 +455,8 @@ def resolve_env_configs(
     current_layer: EnvConfig,
     lower_layer: Optional[EnvConfig] = None,
     package_facts: Optional[Mapping[str, str]] = None,
+    *,
+    interpolate_current: bool = True,
 ) -> EnvResolve:
     """Evaluates the 6-Tier Precedence Model and Kahn's DAG topological sorting.
 
@@ -465,6 +467,11 @@ def resolve_env_configs(
     - Tier 4: Secrets (Package [env.secrets] > Workspace [env.secrets] > secrets_file)
     - Tier 5: Default (Package [env.default] > Workspace [env.default])
     - Tier 6: Fallback (Package [env.fallback] > Workspace [env.fallback])
+
+    When `interpolate_current=False`, `current_layer` entries are treated as already-interpolated
+    literals (skipping `resolve_env_references()` so escaped `\\$VAR` values persisted in compiled
+    `render/` / `install/` configs are never double-evaluated), while still merging with `lower_layer`
+    and `package_facts` using the exact 6-tier precedence.
 
     Returns:
         EnvResolve containing current layer tables, cumulative effective tables, and two-phase EnvImpact.
@@ -477,31 +484,38 @@ def resolve_env_configs(
     # Seed resolution base from host os.environ, with Tier 2 facts taking precedence over Tier 3 ambient context
     base_env: Dict[str, str] = merge_env_dicts(os.environ, all_facts)
 
+    def _resolve_subtable(subtable: Mapping[str, str], eval_base: Mapping[str, str]) -> Dict[str, str]:
+        if not subtable:
+            return {}
+        if not interpolate_current:
+            return normalize_env_dict(subtable)
+        return resolve_env_references(subtable, base_env=eval_base, error_cls=ConfigError)
+
     # 1. Tier 4 (Secrets): Target secrets > Lower secrets
     secrets_base = dict(base_env)
     update_env_dict(secrets_base, lower.secrets, overwrite=True, env_keep=protected_facts)
-    resolved_secrets = resolve_env_references(current_layer.secrets, base_env=secrets_base, error_cls=ConfigError) if current_layer.secrets else {}
+    resolved_secrets = _resolve_subtable(current_layer.secrets, secrets_base)
     effective_secrets = merge_env_dicts(lower.secrets, resolved_secrets)
 
     # 2. Tier 6 (Fallback): Target fallback > Lower fallback (can reference secrets)
     fallback_base = dict(secrets_base)
     update_env_dict(fallback_base, effective_secrets, overwrite=True, env_keep=protected_facts)
     update_env_dict(fallback_base, lower.fallback, overwrite=False)
-    resolved_fallback = resolve_env_references(current_layer.fallback, base_env=fallback_base, error_cls=ConfigError) if current_layer.fallback else {}
+    resolved_fallback = _resolve_subtable(current_layer.fallback, fallback_base)
     effective_fallback = merge_env_dicts(lower.fallback, resolved_fallback)
 
     # 3. Tier 5 (Default): Target default > Lower default (can reference secrets + fallback)
     default_base = dict(fallback_base)
     update_env_dict(default_base, effective_fallback, overwrite=True, env_keep=protected_facts)
     update_env_dict(default_base, lower.default, overwrite=True, env_keep=protected_facts)
-    resolved_default = resolve_env_references(current_layer.default, base_env=default_base, error_cls=ConfigError) if current_layer.default else {}
+    resolved_default = _resolve_subtable(current_layer.default, default_base)
     effective_default = merge_env_dicts(lower.default, resolved_default)
 
     # 4. Tier 1 (Override): Target override > Lower override (can reference all)
     override_base = dict(default_base)
     update_env_dict(override_base, effective_default, overwrite=True, env_keep=protected_facts)
     update_env_dict(override_base, lower.override, overwrite=True)
-    resolved_override = resolve_env_references(current_layer.override, base_env=override_base, error_cls=ConfigError) if current_layer.override else {}
+    resolved_override = _resolve_subtable(current_layer.override, override_base)
     effective_override = merge_env_dicts(lower.override, resolved_override)
 
     current = EnvConfig(

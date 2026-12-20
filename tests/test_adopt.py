@@ -3057,41 +3057,57 @@ render_command = "bash -c 'cat %i %s'"
         self.assertEqual(res_cached.returncode, 1) # 1 means there are staged changes
 
 
-    @patch("drift.adopt.adopt_actions.copy_file")
-    def test_w3_h4_rename_case_only_and_binary(self, mock_copy: MagicMock) -> None:
-        """Verifies W3-H4: case-only rename uses samefile and binary static uses patch_from."""
+    def test_w3_h4_rename_case_only_and_binary(self) -> None:
+        """Verifies W3-H4: case-only rename preserves original on failure, updates casing on success, and binary static uses patch_from."""
         from drift.adopt.adopt_actions import adopt_rename
+        from drift.config.render_engine_config import RenderSourceMatch
+
         pkg = "pkg_h4"
         src_pkg = self.src_dir / pkg
         src_pkg.mkdir(parents=True)
         old_src = src_pkg / "OldFile.bin"
         old_src.write_text("old", encoding="utf-8")
-        
-        # Test 1: case-only rename should not unlink if samefile
-        from drift.config.render_engine_config import RenderSourceMatch
+
+        # Test 1a: case-only rename failure does NOT delete original file
         src_match = RenderSourceMatch(path=old_src, engine=None, target_name="old")
         patch_content = AdoptPatch(src_match=src_match)
+        with patch.object(Path, "samefile", return_value=True), patch(
+            "drift.adopt.adopt_actions.patch_and_edit", return_value=False
+        ):
+            (src_pkg / "oldfile.bin").write_text("dummy", encoding="utf-8")
+            res_fail = adopt_rename(
+                self.workspace_config.render_engine_configs,
+                src_pkg,
+                Path("OldFile.bin"),
+                Path("oldfile.bin"),
+                patch_content,
+            )
+            self.assertIsNone(res_fail)
+            self.assertTrue(old_src.exists())
+
+        # Test 1b: case-only rename success swaps staging file into new_src_file
         with patch.object(Path, "samefile", return_value=True):
-            # mock new_src_file exists
-            (src_pkg / "oldfile.bin").write_text("dummy")
             res = adopt_rename(
                 self.workspace_config.render_engine_configs,
                 src_pkg,
                 Path("OldFile.bin"),
                 Path("oldfile.bin"),
-                patch_content
+                patch_content,
             )
+            assert res is not None
             self.assertEqual(res.name, "oldfile.bin")
-            self.assertTrue(old_src.exists()) # Not unlinked because samefile=True
-            
+            self.assertEqual((src_pkg / "oldfile.bin").read_text(encoding="utf-8"), "old")
+
         # Test 2: binary static rename with no hunk headers copies from patch_from
         old_src.write_text("old", encoding="utf-8")
         patch_from_file = self.install_dir / pkg / "new.bin"
         patch_from_file.parent.mkdir(parents=True)
         patch_from_file.write_text("new_binary_data", encoding="utf-8")
         patch_content = AdoptPatch(patch_from=patch_from_file, src_match=src_match)
-        
-        with patch.object(Path, "samefile", return_value=False):
+
+        with patch("drift.adopt.adopt_actions.copy_file") as mock_copy, patch.object(
+            Path, "samefile", return_value=False
+        ):
             res2 = adopt_rename(
                 self.workspace_config.render_engine_configs,
                 src_pkg,
@@ -4202,14 +4218,14 @@ render_command = "bash -c 'cat %i %s'"
         self.assertIn("Cannot plan adoption when the changed file 'db.conf' is a template", str(ctx_no_render.exception))
         self.assertIn("--with-render", str(ctx_no_render.exception))
 
-        # Calling with dry_run=True (and with_render=False) when render/<pkg>/db.conf does not exist also raises SafeguardError
-        with self.assertRaises(SafeguardError) as ctx_dry_run:
+        # Calling with dry_run=True and no_render=True still raises SafeguardError when baseline is missing
+        with self.assertRaises(SafeguardError) as ctx_dry_no_render:
             run_primitive_adopt_drifts(
                 self.workspace_config,
                 [pkg],
-                AdoptOptions(dry_run=True, with_render=False, no_reverse_sync=True),
+                AdoptOptions(dry_run=True, no_render=True, no_reverse_sync=True),
             )
-        self.assertIn("--with-render", str(ctx_dry_run.exception))
+        self.assertIn("--with-render", str(ctx_dry_no_render.exception))
 
         # Passing both no_render=True and with_render=True must raise ValueError
         with self.assertRaises(ValueError) as ctx_mutex:
@@ -4220,13 +4236,23 @@ render_command = "bash -c 'cat %i %s'"
             )
         self.assertIn("Cannot specify both --no-render and --with-render", str(ctx_mutex.exception))
 
-        # 3. Calling with AdoptOptions(dry_run=True, with_render=True) renders the baseline and plans cleanly!
+        # 3. Calling with AdoptOptions(dry_run=True) uses canonical render/<pkg>/ as a buffer zone
+        #    (matching `drift plan`), compiling the baseline and planning cleanly without mutating src/ or install/!
+        dry_buffer_res = run_primitive_adopt_drifts(
+            self.workspace_config,
+            [pkg],
+            AdoptOptions(dry_run=True, no_reverse_sync=True),
+        )
+        self.assertTrue((render_pkg / "db.conf").is_file())
+        self.assertIn("~ db.conf [Patch applies cleanly to: db.envst.conf]", dry_buffer_res.format_text())
+        self.assertEqual(src_f.read_text(encoding="utf-8"), "PASS=${DB_PASS}\nPOOL=5\n")
+
+        # 4. Explicit AdoptOptions(dry_run=True, with_render=True) also compiles and plans cleanly
         dry_with_render_res = run_primitive_adopt_drifts(
             self.workspace_config,
             [pkg],
             AdoptOptions(dry_run=True, with_render=True, no_reverse_sync=True),
         )
-        self.assertTrue((render_pkg / "db.conf").is_file())
         self.assertIn("~ db.conf [Patch applies cleanly to: db.envst.conf]", dry_with_render_res.format_text())
 
         # Now normal adopt succeeds and preserves ${DB_PASS}

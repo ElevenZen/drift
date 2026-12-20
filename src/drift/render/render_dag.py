@@ -660,6 +660,7 @@ class PackageConfigNode(FileNode[Optional[Path]]):
             package_name=context.package_name,
             workspace_config=self.workspace_config,
             source_files=source_files,
+            interpolate_env=False,
         )
 
 

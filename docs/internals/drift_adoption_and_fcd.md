@@ -55,7 +55,7 @@ During `drift deploy` (Stage 1):
 Implemented across [`src/drift/adopt/`](../../src/drift/adopt/AGENT_MODULE.md) (`adopt_fission`, `adopt_derender`, `adopt_patch`, `adopt_plan`, `adopt_actions`, `adopt_handlers`, `adopt_package`), [`src/drift/primitives/adopt_repo.py`](../../src/drift/primitives/adopt_repo.py) (Layer 5 orchestrator), and [`src/drift/models/adopt_models.py`](../../src/drift/models/adopt_models.py).
 
 ### 3.1 Preparation & Planning Pipeline (`prepare_adopt` $\to$ `plan_package_adopt`)
-1. **Pre-Adoption Sync & Render**: Runs `reverse-sync` (unless `options.no_reverse_sync`) and scoped `render` on drifted packages (unless `options.no_render`, or explicitly forced under `--dry-run --with-render`).
+1. **Pre-Adoption Sync & Render**: Runs `reverse-sync` (skipped under `--dry-run` or `--no-reverse-sync`) and scoped `render` on drifted packages directly into canonical `render/<pkg>/` as a buffer zone (unless `--no-render` is passed). Under `--dry-run`, `reverse-sync` is skipped and render hooks stay suppressed (`no_hooks=True`, unless `--with-render` is explicitly requested) so `src/`, `install/`, and `install/.git/index` remain untouched while compiled baselines in `render/<pkg>/` stay fresh for accurate 3-way de-rendering.
 2. **Scoped Git Cleanliness Guard**: Verifies that `src/<pkg>/` has no uncommitted Git modifications (unless `--force` is passed) so template patching has a clean rollback baseline.
 3. **Drift Partitioning & 3-Way De-Rendered Patch Pre-Computation (`plan_package_adopt`)**:
    * Inspects `git -C install status --porcelain` (with rename detection).

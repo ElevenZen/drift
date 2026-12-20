@@ -196,16 +196,17 @@ target_directory = "~"
     # 6. Enable package in config/drift_workspace.toml
     config_file = target_dir / CONFIG_DIR_NAME / WORKSPACE_CONFIG_FILE_NAME
     if config_file.exists():
+        from ..utils.toml_edit import set_toml_table_bools
+
         config_content = config_file.read_text(encoding="utf-8")
-        if f"{pkg_name} =" not in config_content:
-            if "[packages.enable]" in config_content:
-                config_content = config_content.replace(
-                    "[packages.enable]",
-                    f"[packages.enable]\n{pkg_name} = true"
-                )
-            else:
-                config_content += f"\n[packages.enable]\n{pkg_name} = true\n"
-            config_file.write_text(config_content, encoding="utf-8")
+        edit_res = set_toml_table_bools(
+            config_content,
+            ("packages", "enable"),
+            {pkg_name: True},
+            create_table_if_missing=True,
+        )
+        if edit_res.changed:
+            config_file.write_text(edit_res.text, encoding="utf-8")
             actions.append(f"Enabled package '{pkg_name}' in '{CONFIG_DIR_NAME}/{WORKSPACE_CONFIG_FILE_NAME}'.")
 
     return actions

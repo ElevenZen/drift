@@ -30,7 +30,9 @@ Pipeline Architecture:
          mutating process-global os.environ), and triggers post_render lifecycle
          hook (pkg_config.hooks.trigger_post_render).
 
-    4. Lockfile Action Diffing & Result Assembly (render_package)
+    4. Cross-Phase Render Input Pruning, Lockfile Diffing & Result Assembly (render_package)
+       - Prunes obsolete `.drift/render/` intermediate inputs across Phases 1–3
+         via prune_obsolete_render_inputs (shielding Phase 1 dry-run prunes).
        - Compares assembled RenderLockfile.to_json_text() against initial text
          (accounting for unmaterialized dry-run nodes) to emit SKIP_IDENTICAL
          vs WRITE_CACHE, folds all phase actions via merge_render_actions, and
@@ -60,7 +62,6 @@ Layers (ordered bottom-up by dependency):
 
 from __future__ import annotations
 
-from functools import reduce
 from itertools import chain
 import logging
 from dataclasses import replace
@@ -102,6 +103,7 @@ from .render_digester import (
     DigestionResult,
     digest_render_dag,
     is_drift_internal_path,
+    prune_obsolete_render_inputs,
 )
 from .render_lock import RenderLockfile, RenderBucket
 
@@ -541,13 +543,20 @@ def render_package(
         resolved_hook_flags=hook_flags,
     )
 
-    from .render_digester import prune_obsolete_render_inputs
+    # In dry_run mode, Phase 1 already rebased and logged deletions for obsolete config inputs under
+    # .drift/render/package/ (which remain on disk), so shield them from duplicate DELETE_ITEM logging.
+    already_pruned_dry_run: Tuple[Path, ...] = branch(
+        opts.dry_run,
+        lambda: tuple(phase1_final_res.pruned_paths),
+        lambda: (),
+    )
     pruned_inputs = prune_obsolete_render_inputs(
         real_render_pkg_dir,
         active_paths=chain(
             phase1_final_res.active_paths,
             phase2_final_res.active_paths,
             phase3_res.active_paths,
+            already_pruned_dry_run,
         ),
         dry_run=opts.dry_run,
         log_action=lambda a: _log_render_control_action(a, drift_root=workspace_config.drift_root, silent=opts.silent),
@@ -563,13 +572,9 @@ def render_package(
         hook_hashes=set(phase2_final_res.updated_lockfile.hook_hashes),
         payload_hashes=set(phase3_res.updated_lockfile.payload_hashes),
     )
-    has_unmaterialized_dry_run_nodes = opts.dry_run and bool(
-        phase1_final_res.rendered_paths
-        or phase1_final_res.pruned_paths
-        or phase2_final_res.rendered_paths
-        or phase2_final_res.pruned_paths
-        or phase3_res.rendered_paths
-        or phase3_res.pruned_paths
+    has_unmaterialized_dry_run_nodes = opts.dry_run and any(
+        r.rendered_paths or r.pruned_paths
+        for r in (phase1_final_res, phase2_final_res, phase3_res)
     )
     lock_unchanged = (
         initial_lock_text is not None

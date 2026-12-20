@@ -9,9 +9,7 @@ Layer 3: File Output Compilation (Public Entry Point)
         1. Render Template Content:
             render_template [Layer 2]
         2. Write Destination & Preserve Mode:
-            output_file_path.parent.mkdir
-            output_file_path.write_text
-            shutil.copymode (preserve permissions/mode)
+            file_ops.write_file (atomic temp-file + replace with source mode bits)
 
 Layer 2: Core Render Execution
     render_template(engine_config, drift_root, template_file_path, input_file_path, env, mask_env_keys)
@@ -40,7 +38,6 @@ Layers (ordered bottom-up by dependency):
 """
 
 import os
-import shutil
 import logging
 import subprocess
 from pathlib import Path
@@ -50,6 +47,7 @@ from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Ty
 from ..config.render_engine_config import RenderEngineConfig
 from ..core.constants import CONFIG_DIR_NAME
 from ..utils.func_utils import branch, choose, when_none, when_not_none
+from ..utils.file_ops import write_file
 from ..utils.process_utils import run_command
 from ..core.exceptions import DriftError, RenderError
 from ..utils.env_utils import canonical_env_key, extract_var_refs, prepare_env_lookup, python_envsubst
@@ -206,14 +204,13 @@ def render_template(
             engine_config_input_base_dir=drift_root / CONFIG_DIR_NAME,
             input_file_path_override=input_file_path,
         ).as_posix()
-        cmd = list(map(
-                lambda token: re.sub(
-                    r"%[is]",
-                    lambda m: resolved_input_posix if m.group(0) == "%i" else template_posix,
-                    token,
-                ),
+        placeholders = {"%i": resolved_input_posix, "%s": template_posix}
+        cmd = list(
+            map(
+                lambda token: re.sub(r"%[is]", lambda m: placeholders[m.group(0)], token),
                 engine_config.render_command,
-            ))
+            )
+        )
     else:
         if any("%i" in token for token in engine_config.render_command):
             raise RenderError(
@@ -286,7 +283,6 @@ def render_template_to_file(
         mask_env_keys=mask_env_keys,
     )
 
-    from ..utils.file_ops import write_file
     try:
         mode = template_file_path.stat().st_mode & 0o777
     except OSError as exc:

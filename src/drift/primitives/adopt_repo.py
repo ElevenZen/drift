@@ -97,7 +97,7 @@ from ..models import (
     AdoptStatus,
     PackageAdoptResult,
 )
-from ..utils.func_utils import choose
+from ..utils.func_utils import branch, choose, pluralize
 from ..utils.git_utils import commit_staged_repo_changes
 from .render_repo import RenderOptions, run_primitive_2_render_packages
 from .reverse_sync import run_primitive_1_reverse_sync
@@ -138,12 +138,20 @@ def _sync_and_render_before_adopt(
         return drifted_pkgs, []
 
     hook_flags = options.get_hook_flags(settings=workspace_config.settings)
+    # Render uses canonical render/<pkg>/ as a buffer zone even under `adopt --dry-run`
+    # (matching `drift plan`), while keeping lifecycle hooks suppressed on dry-run so src/
+    # and install/ are never mutated.
+    render_hook_flags = branch(
+        options.dry_run and not options.with_render,
+        lambda: hook_flags.with_overrides(no_hooks=True, dry_run=False),
+        lambda: hook_flags.with_overrides(dry_run=False),
+    )
     render_res = run_primitive_2_render_packages(
         workspace_config,
         target_pkgs=drifted_pkgs,
-        options=RenderOptions.resolve(hook_flags),
+        options=RenderOptions.resolve(render_hook_flags),
     )
-    if hook_flags.no_hooks or hook_flags.dry_run:
+    if render_hook_flags.no_hooks or options.dry_run:
         return drifted_pkgs, []
 
     rendered_set = {
@@ -169,7 +177,6 @@ def execute_converged_drifts(
 
     if converged_by_pkg:
         converged_pkgs = sorted(converged_by_pkg.keys())
-        from ..utils.func_utils import pluralize
         pkg_word = pluralize(len(converged_pkgs), "package")
         commit_staged_repo_changes(
             repo_path=workspace_config.install_path,
@@ -273,7 +280,6 @@ def execute_adopt(
     adopted_pkgs = [p.package for p in package_results if p.has_adopted_changes]
 
     if adopted_pkgs:
-        from ..utils.func_utils import pluralize
         pkg_word = pluralize(len(adopted_pkgs), "package")
         commit_staged_repo_changes(
             repo_path=workspace_config.install_path,

@@ -121,7 +121,6 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 
 def check_midway_states(
-    workspace_config: WorkspaceConfig,
     discovered_pkgs: Sequence[str],
     state_registry: StateRegistry,
     force: bool,
@@ -129,17 +128,20 @@ def check_midway_states(
     """Inspects state registry and returns mapping of package name to error message for midway states."""
     if force:
         return {}
-        
-    errors = {}
-    
+
+    # Note: 'staged' packages are intentionally NOT rejected here (unlike 'staging'/'installing')
+    # so `drift plan` can preview pending updates after manual `drift render && drift stage`.
     midway_pkgs = state_registry.get_midway_packages(target_packages=discovered_pkgs)
-    for pkg, state in midway_pkgs:
-        errors[pkg] = (
-            f"Package '{pkg}' is in midway transaction state '{state}'. "
-            f"Run 'drift rollback {pkg}' or pass '--force'."
+    return dict(
+        starmap(
+            lambda pkg, state: (
+                pkg,
+                f"Package '{pkg}' is in midway transaction state '{state}'. "
+                f"Run 'drift rollback {pkg}' or pass '--force'.",
+            ),
+            midway_pkgs,
         )
-        
-    return errors
+    )
 
 
 def load_source_package_metadata(
@@ -275,7 +277,6 @@ def execute_plan_stage_phase(
     packages_order: Sequence[str],
     pkg_metadata: Dict[str, PackageConfig],
     render_errors: Mapping[str, str],
-    state_registry: StateRegistry,
     skipped_pkgs: FrozenSet[str] = frozenset(),
 ) -> Tuple[Dict[str, PackageStagePlan], Dict[str, str]]:
     """Diffs rendered packages in canonical `render/` against canonical `install/`."""
@@ -289,8 +290,6 @@ def execute_plan_stage_phase(
             packages_order,
         )
     )
-    
-
 
     def _plan_single_stage(pkg: str) -> Tuple[str, PackageStagePlan, Optional[str]]:
         try:
@@ -580,7 +579,7 @@ def preview_deploy(
     state_registry: StateRegistry = load_state_registry(install_base / STATE_REGISTRY_FILE_NAME)
 
     # 2. Check for midway transaction states if not force
-    midway_errors = check_midway_states(workspace_config, discovered_pkgs, state_registry, force=opts.force)
+    midway_errors = check_midway_states(discovered_pkgs, state_registry, force=opts.force)
 
     # 3. Load package configurations from source (dry_run=True isolates compilation from render/)
     pkg_metadata = load_source_package_metadata(workspace_config, discovered_pkgs)
@@ -631,7 +630,6 @@ def preview_deploy(
             packages_order=packages_install_order,
             pkg_metadata=pkg_metadata,
             render_errors=render_errors,
-            state_registry=state_registry,
             skipped_pkgs=skipped_render_pkgs,
         )
     except Exception as e:

@@ -24,7 +24,7 @@ Pipeline Architecture:
          commit_repo_changes(repo_path, commit_message, target_pkgs, repo_name)
            -> _resolve_pkg_stage_targets() (_is_pkg_stageable) + optional state.toml
            -> `git add` -> has_uncommitted_modifications()
-           -> `git commit` (or `git reset -q -- <targets>` when nothing trackable remains)
+           -> `git commit` (or _unstage_repo_targets() when nothing trackable remains)
          commit_staged_repo_changes(repo_path, commit_message, repo_name)
            -> `git diff --cached --quiet` -> `git commit` (never alters working tree)
 
@@ -76,9 +76,10 @@ Layers (ordered bottom-up by dependency):
             * check_repo_git_user_synced(repo_path, expected_name, expected_email) -> Optional[str]
 
     Layer 3: Scoped Staging, Commit & Repository Provisioning Pipelines
-        - Staging Target Resolution:
+        - Staging Target Resolution & Unstaging:
             * _is_pkg_stageable(repo_path, pkg) -> bool
             * _resolve_pkg_stage_targets(repo_path, target_pkgs) -> List[str]
+            * _unstage_repo_targets(repo_path, stage_targets) -> None
         - Commit Pipelines:
             * commit_repo_changes(repo_path, commit_message, target_pkgs, repo_name) -> bool
             * commit_staged_repo_changes(repo_path, commit_message, repo_name) -> bool
@@ -222,9 +223,10 @@ def _split_porcelain_paths(line: str) -> Tuple[str, Optional[str]]:
     """Splits a porcelain v1 line into `(new_path_str, old_path_str_or_None)` (still C-quoted).
 
     Only rename/copy entries (`R`/`C` in either status column) carry an `old -> new` pair, so a
-    plain path literally containing `' -> '` is never mistaken for a rename.
+    plain path literally containing `' -> '` is never mistaken for a rename. Preserves leading/trailing
+    spaces in unquoted paths (only stripping trailing line breaks).
     """
-    path_str = line[3:].strip()
+    path_str = line[3:].rstrip("\r\n")
     if not _check_is_paired_porcelain_status(line[0], line[1]) or " -> " not in path_str:
         return path_str, None
     old_str, new_str = path_str.split(" -> ", 1)
@@ -316,7 +318,12 @@ def parse_git_status_porcelain(
         new_str, old_str = _split_porcelain_paths(line)
 
         if old_str is not None and "R" in stats:
-            renamed.append(_parse_rename_entry(old_str, new_str, pkg_name))
+            # Handle `RD` (renamed in index, then deleted from working tree): the destination no
+            # longer exists, so record old_path as deleted rather than emitting a broken rename.
+            if line[1] == "D":
+                deleted.append(_normalize_pkg_relative_path(Path(unquote_git_path(old_str)), pkg_name))
+            else:
+                renamed.append(_parse_rename_entry(old_str, new_str, pkg_name))
             continue
 
         rel_p = _normalize_pkg_relative_path(Path(unquote_git_path(new_str)), pkg_name)
@@ -348,6 +355,28 @@ def _is_pkg_stageable(repo_path: Path, pkg: str) -> bool:
 def _resolve_pkg_stage_targets(repo_path: Path, target_pkgs: Sequence[str]) -> List[str]:
     """Filters target packages to those that exist on disk or are tracked in git."""
     return [f"{pkg}/" for pkg in target_pkgs if _is_pkg_stageable(repo_path, pkg)]
+
+
+def _unstage_repo_targets(repo_path: Path, stage_targets: Sequence[str]) -> None:
+    """Unstages staged paths without failing on unborn-HEAD repositories."""
+    git_base = ["git", "-C", repo_path.as_posix()]
+    has_head = (
+        run_command(
+            [*git_base, "rev-parse", "--verify", "-q", "HEAD"],
+            text=True,
+            check=False,
+            suppress_output=True,
+        ).returncode
+        == 0
+    )
+    unstage_args: List[str] = branch(
+        has_head,
+        lambda: ["reset", "-q", "--", *stage_targets],
+        bool(stage_targets),
+        lambda: ["rm", "--cached", "--ignore-unmatch", "-r", "-q", "--", *stage_targets],
+        lambda: ["read-tree", "--empty"],
+    )
+    run_command([*git_base, *unstage_args], text=True, check=False, suppress_output=True)
 
 
 def commit_repo_changes(
@@ -407,12 +436,7 @@ def commit_repo_changes(
     if not has_changes:
         # Unstage whatever `git add` just picked up (e.g. non-trackable temp files or render-only
         # control-plane artifacts) so it never leaks into a later, unrelated commit.
-        run_command(
-            ["git", "-C", repo_path.as_posix(), "reset", "-q", "--", *stage_targets],
-            text=True,
-            check=False,
-            suppress_output=True,
-        )
+        _unstage_repo_targets(repo_path, stage_targets)
         return False
 
     # 3. Perform git commit with the given commit message

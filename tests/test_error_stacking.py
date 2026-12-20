@@ -133,11 +133,15 @@ class TestErrorStacking(unittest.TestCase):
         mock_p2.return_value = MagicMock(status="SUCCESS")
         mock_prepare.return_value = StagePlan(pkg_metadata={"pkg_a": MagicMock()}, state_registry=MagicMock())
         mock_execute.return_value = StageResult(packages_changed=["pkg_a"])
-        mock_prepare_deploy.return_value = MagicMock()
-        
+        mock_install_plan = MagicMock()
+        mock_install_plan.packages_install_order = ["pkg_a"]
+        mock_install_plan.state_registry.get_package_state.return_value = "installed"
+        mock_install_plan.rebase_install_dir.return_value = mock_install_plan
+        mock_prepare_deploy.return_value = mock_install_plan
+
         hook_err = HookExecutionError(
             package="pkg_a",
-            hook_name="pre_install",
+            hook_name="post_install",
             message="Hook failed with exit code 127.\nCommand: /bin/false\nStderr: No such file",
             is_fatal=False,
         )

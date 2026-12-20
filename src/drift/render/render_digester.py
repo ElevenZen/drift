@@ -305,7 +305,7 @@ def prune_obsolete_config_files(context: DigestionContext) -> List[Path]:
     pruned: List[Path] = []
 
     for cand in candidates:
-        if cand.is_file() and cand not in active_set:
+        if (cand.is_symlink() or cand.is_file()) and cand not in active_set:
             if not context.dry_run:
                 cand.unlink()
             action = NormalFileAction(action_type=FileActionType.DELETE_ITEM, dst_path=cand)
@@ -350,7 +350,9 @@ def _prune_obsolete_entries(
                 cand.unlink()
                 prune_empty_parents(cand.parent, stop_dir)
         elif cand.is_dir():
-            if not dry_run and not any(cand.iterdir()):
+            if any(cand.iterdir()):
+                continue
+            if not dry_run:
                 cand.rmdir()
                 prune_empty_parents(cand.parent, stop_dir)
         else:

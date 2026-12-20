@@ -60,8 +60,9 @@ from pathlib import Path
 from typing import List, Iterable, Optional, Tuple
 
 from ..core.exceptions import ConfigError
-from ..models import RepairResult
+from ..models import CheckResult, RepairResult
 from ..utils.func_utils import branch
+from ..utils.path_utils import resolve_hybrid_path, to_relative_posix
 from ..core.constants import (
     add_envst_path,
     add_envst_filename,
@@ -166,8 +167,7 @@ def repair_workspace_config(
 
     # 2. Check if main workspace configuration needs to be generated or inspected
     config_res = check_workspace_config(drift_root, quiet=True, check_legacy=False)
-    if config_res.status == ComponentStatus.NOT_FOUND:
-        # check_workspace_config will return BROKEN if legacy main exists.
+    if config_res.status == ComponentStatus.NOT_FOUND and not use_legacy_main:
         actions.append(f"Generated default '{CONFIG_DIR_NAME}/{WORKSPACE_CONFIG_FILE_NAME}'.")
         if not dry_run:
             config_dir.mkdir(parents=True, exist_ok=True)
@@ -255,7 +255,6 @@ def repair_gitignore(
     if gitignore_res.status != ComponentStatus.GOOD:
         actions.append("Updated '.gitignore' with required workspace isolation entries.")
         if not dry_run:
-            from ..utils.path_utils import to_relative_posix
             rules = [
                 f"{to_relative_posix(workspace_config.render_path, drift_root)}/",
                 f"{to_relative_posix(workspace_config.install_path, drift_root)}/",
@@ -267,46 +266,69 @@ def repair_gitignore(
     return actions
 
 
+def _repair_internal_repo(
+    drift_root: Path,
+    repo_dir: Path,
+    check_res: CheckResult,
+    repo_kind: str,
+    description: str,
+    workspace_config: WorkspaceConfig,
+    dry_run: bool = False,
+) -> List[str]:
+    """Repairs an internal Drift Git repository (`render/` or `install/`)."""
+    actions: List[str] = []
+    if check_res.status == ComponentStatus.GOOD:
+        return actions
+
+    if repo_dir.exists() and not repo_dir.is_dir():
+        actions.append(f"⚠️ Error: '{repo_dir.name}' exists as a regular file. Expected a directory.")
+        return actions
+
+    git_dir = repo_dir / ".git"
+    if not git_dir.exists():
+        actions.append(f"Initialized '{repo_dir.name}/' {description} Git repository.")
+        if not dry_run:
+            git_init_repo(repo_dir, repo_kind)
+            configure_repo_git_user(
+                repo_dir,
+                user_name=workspace_config.git_user_name,
+                user_email=workspace_config.git_user_email,
+            )
+    elif (
+        (workspace_config.git_user_name or workspace_config.git_user_email)
+        and is_git_tracked(repo_dir)
+        and not is_bare_repository(repo_dir)
+    ):
+        actions.append(f"Configured git user in '{to_relative_posix(repo_dir, drift_root)}/' repository.")
+        if not dry_run:
+            configure_repo_git_user(
+                repo_dir,
+                user_name=workspace_config.git_user_name,
+                user_email=workspace_config.git_user_email,
+            )
+    else:
+        actions.append(
+            f"⚠️ Error in '{repo_dir.name}/' Git repository: {check_res.details}. Manual resolution required."
+        )
+
+    return actions
+
+
 def repair_render_repo(
     drift_root: Path,
     workspace_config: WorkspaceConfig,
     dry_run: bool = False,
 ) -> List[str]:
     """Repairs the render/ sandbox Git repository."""
-    actions: List[str] = []
-    render_res = check_render_repo(drift_root, workspace_config=workspace_config)
-    render_dir = workspace_config.render_path
-
-    if render_res.status == ComponentStatus.GOOD:
-        return actions
-
-    if render_dir.exists() and not render_dir.is_dir():
-        actions.append(f"⚠️ Error: '{render_dir.name}' exists as a regular file. Expected a directory.")
-        return actions
-
-    git_dir = render_dir / ".git"
-    if not git_dir.exists():
-        actions.append(f"Initialized '{render_dir.name}/' sandbox Git repository.")
-        if not dry_run:
-            git_init_repo(render_dir, "render")
-            configure_repo_git_user(
-                render_dir,
-                user_name=workspace_config.git_user_name,
-                user_email=workspace_config.git_user_email,
-            )
-    elif (workspace_config.git_user_name or workspace_config.git_user_email) and is_git_tracked(render_dir) and not is_bare_repository(render_dir):
-        from ..utils.path_utils import to_relative_posix
-        actions.append(f"Configured git user in '{to_relative_posix(render_dir, drift_root)}/' repository.")
-        if not dry_run:
-            configure_repo_git_user(
-                render_dir,
-                user_name=workspace_config.git_user_name,
-                user_email=workspace_config.git_user_email,
-            )
-    else:
-        actions.append(f"⚠️ Error in '{render_dir.name}/' Git repository: {render_res.details}. Manual resolution required.")
-
-    return actions
+    return _repair_internal_repo(
+        drift_root=drift_root,
+        repo_dir=workspace_config.render_path,
+        check_res=check_render_repo(drift_root, workspace_config=workspace_config),
+        repo_kind="render",
+        description="sandbox",
+        workspace_config=workspace_config,
+        dry_run=dry_run,
+    )
 
 
 def repair_install_repo(
@@ -315,40 +337,15 @@ def repair_install_repo(
     dry_run: bool = False,
 ) -> List[str]:
     """Repairs the install/ local state Git repository."""
-    actions: List[str] = []
-    install_res = check_install_repo(drift_root, workspace_config=workspace_config)
-    install_dir = workspace_config.install_path
-
-    if install_res.status == ComponentStatus.GOOD:
-        return actions
-
-    if install_dir.exists() and not install_dir.is_dir():
-        actions.append(f"⚠️ Error: '{install_dir.name}' exists as a regular file. Expected a directory.")
-        return actions
-
-    git_dir = install_dir / ".git"
-    if not git_dir.exists():
-        actions.append(f"Initialized '{install_dir.name}/' local state Git repository.")
-        if not dry_run:
-            git_init_repo(install_dir, "install")
-            configure_repo_git_user(
-                install_dir,
-                user_name=workspace_config.git_user_name,
-                user_email=workspace_config.git_user_email,
-            )
-    elif (workspace_config.git_user_name or workspace_config.git_user_email) and is_git_tracked(install_dir) and not is_bare_repository(install_dir):
-        from ..utils.path_utils import to_relative_posix
-        actions.append(f"Configured git user in '{to_relative_posix(install_dir, drift_root)}/' repository.")
-        if not dry_run:
-            configure_repo_git_user(
-                install_dir,
-                user_name=workspace_config.git_user_name,
-                user_email=workspace_config.git_user_email,
-            )
-    else:
-        actions.append(f"⚠️ Error in '{install_dir.name}/' Git repository: {install_res.details}. Manual resolution required.")
-
-    return actions
+    return _repair_internal_repo(
+        drift_root=drift_root,
+        repo_dir=workspace_config.install_path,
+        check_res=check_install_repo(drift_root, workspace_config=workspace_config),
+        repo_kind="install",
+        description="local state",
+        workspace_config=workspace_config,
+        dry_run=dry_run,
+    )
 
 
 def repair_internal_gitignores(
@@ -440,8 +437,12 @@ def repair_engine_inputs(
             actions.append(f"⚠️ Warning: Render engine '{engine.name}' has no input file configured. Manual creation required.")
             continue
             
-        from ..utils.path_utils import resolve_hybrid_path
-        input_path = resolve_hybrid_path(engine.input_file, config_dir)
+        input_path = resolve_hybrid_path(
+            engine.input_file,
+            config_dir,
+            field_desc=f"render engine '{engine.name}' input_file",
+            error_cls=ConfigError,
+        )
 
         if input_path.exists():
             continue

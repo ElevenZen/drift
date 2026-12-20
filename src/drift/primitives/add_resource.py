@@ -7,11 +7,12 @@ Architecture & Call Chain Overview
 Pipeline Architecture:
     1. Pre-flight Preparation & Planning (Read-Only except prepare_source hook):
         prepare_add_resources(workspace_config, package_name, import_paths, dry_run=False, flags=None) [Layer 4]
-            - Package Source Validation (assert_package_source_exists [Layer 1])
-            - Package Import Context Resolution (resolve_package_import_context [Layer 1]):
+            - Package Source & Path Existence Validation (assert_package_source_exists,
+              assert_import_paths_exist [Layer 1])
+            - Package Import Context Resolution (_resolve_and_reload_import_context [Layer 1]):
                 * Resolves HookExecFlags (applying dry_run=True override when dry_run is active)
                 * Loads PackageConfig.from_source_dir when check_has_source_package_config is True
-                * Triggers PackageHooks.trigger_prepare_source after loading PackageConfig
+                * Triggers PackageHooks.trigger_prepare_source and reloads PackageConfig if dynamic
             - Ignore Rules Resolution (DriftIgnore.load_from_dir)
             - Worklist Resolution (generate_import_worklist [Layer 2])
             - Global Conflict Assertion (assert_no_import_conflicts [Layer 2])
@@ -33,7 +34,8 @@ Pipeline Architecture:
 Layers (ordered bottom-up by dependency):
     Layer 1: Pre-flight Verification & Context Resolution
         assert_package_source_exists
-        resolve_package_import_context
+        assert_import_paths_exist
+        _resolve_and_reload_import_context
     Layer 2: Worklist Resolution & Conflict Detection
         ScopedPackageIgnore
         resolve_single_import_worklist
@@ -97,6 +99,13 @@ def assert_package_source_exists(workspace_config: WorkspaceConfig, package_name
     return src_pkg_dir
 
 
+def assert_import_paths_exist(import_paths: Sequence[Path]) -> None:
+    """Validates that every requested import path exists on disk (or is a symlink) before hooks run."""
+    first_missing = next(filter(lambda p: not (p.exists() or p.is_symlink()), import_paths), None)
+    if first_missing is not None:
+        raise FileNotFoundError(f"Import path does not exist: '{first_missing.as_posix()}'")
+
+
 def _resolve_and_reload_import_context(
     workspace_config: WorkspaceConfig,
     src_pkg_dir: Path,
@@ -142,22 +151,6 @@ def _resolve_and_reload_import_context(
         workspace_config.default_target_path.resolve(),
         workspace_config.render_engine_configs,
     )
-
-def _resolve_target_directory_only(
-    workspace_config: WorkspaceConfig,
-    src_pkg_dir: Path,
-    dry_run: bool = False,
-) -> Path:
-    """Fast-path lookup for the target directory prior to prepare_source execution."""
-    if check_has_source_package_config(workspace_config, src_pkg_dir):
-        pkg_config = PackageConfig.from_source_dir(
-            package_dir=src_pkg_dir,
-            workspace_config=workspace_config,
-            dry_run=dry_run,
-            silent=True,
-        )
-        return pkg_config.get_target_directory().resolve()
-    return workspace_config.default_target_path.resolve()
 
 
 # =============================================================================
@@ -328,13 +321,15 @@ def prepare_add_resources(
     effective_dry_run = dry_run or bool(when_not_none(flags, lambda f: f.dry_run))
     src_pkg_dir = assert_package_source_exists(workspace_config, package_name)
 
-    target_directory = _resolve_target_directory_only(workspace_config, src_pkg_dir, dry_run=effective_dry_run)
-    ignore_handler = DriftIgnore.load_from_dir(src_pkg_dir, is_source=True)
-    worklist = generate_import_worklist(target_directory, import_paths, ignore_handler)
+    # Validate hook-independent path existence before running prepare_source so typos fail fast
+    # without mutating src/<pkg>/, then compile worklist against the post-hook target_directory.
+    assert_import_paths_exist(import_paths)
 
     src_dir_to_render, target_directory, render_engines = _resolve_and_reload_import_context(
         workspace_config, src_pkg_dir, flags=flags, dry_run=effective_dry_run
     )
+    ignore_handler = DriftIgnore.load_from_dir(src_pkg_dir, is_source=True)
+    worklist = generate_import_worklist(target_directory, import_paths, ignore_handler)
 
     assert_no_import_conflicts(
         drift_root=workspace_config.drift_root,

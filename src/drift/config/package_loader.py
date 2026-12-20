@@ -166,6 +166,7 @@ def load_package_config_rendered(
             workspace_config=workspace_config,
             source_files=[package_toml_path],
             tier=tier,
+            interpolate_env=False,
         )
     except ConfigError:
         raise

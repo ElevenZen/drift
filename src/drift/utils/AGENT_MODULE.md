@@ -67,7 +67,7 @@
 ### [`file_ops.py`](file_ops.py) — Physical Filesystem Mutations (with Optional `sudo`)
 * `ensure_dir(path: Path, sudo: bool = False) -> None`: Creates directory hierarchy (`mkdir -p`).
 * `assert_writable(path: Path, sudo: bool = False) -> None`: Raises `PermissionError` if `path` (or nearest existing ancestor) is not writable.
-* `prune_empty_parents(dir_path: Path, limit_dir: Path) -> None`: Removes empty parent directories upward stopping at `limit_dir`.
+* `prune_empty_parents(dir_path: Path, limit_dir: Path, sudo: bool = False) -> None`: Removes empty parent directories upward stopping at `limit_dir` (delegating to `sudo rmdir` when `sudo=True` and directory inspection raises `PermissionError`).
 * `copy_permissions(src: Path, dst: Path, sudo: bool = False) -> None`: Synchronizes POSIX file mode bits (`& 0o777`) from `src` to `dst`, skipping symlinks and logging failures symmetrically.
 * `remove_tree(path: Path, sudo: bool = False) -> None`: Recursively removes a directory tree or file (`rm -rf` / `shutil.rmtree` with read-only clearing).
 * `remove_file_or_empty_dir(path: Path, sudo: bool = False) -> bool`: Safely removes a file, symlink, or **empty** directory (`rmdir`); skips non-empty directories with a warning (and lets `sudo rmdir` enforce emptiness on unreadable `0o700` dirs on POSIX).
@@ -90,8 +90,8 @@
 * `EnvImpact`: Compiled two-phase environment delta (`defaults`, `overrides`, `secret_keys`, `declared_keys`) exposing:
   * `.restricted_env(base_env=os.environ, *, case_insensitive=None) -> Dict[str, str]`: Closed over declared keys (preserving declared key casing invariant to host casing variations on Windows) for deterministic Render DAG Merkle hashing.
   * `.full_env(base_env=os.environ, *, case_insensitive=None) -> Dict[str, str]`: Full environment for TOML interpolation and explicit subprocess execution (merged via `merge_env_dicts`, zero `os.environ` mutation).
-* `build_env_impact(effective: EnvConfig, all_facts=None, *, case_insensitive=None) -> EnvImpact` & `EnvResolve(current, effective, all_facts)`: Pure `@dataclass(frozen=True)` with `EnvResolve.create(current=None, effective=None, all_facts=None)` wrapping `all_facts` in `MappingProxyType` and `@cached_property .impact -> EnvImpact` derived lazily from `(effective, all_facts)`.
-* `resolve_env_configs(current_layer, lower_layer=None, package_facts=None) -> EnvResolve`: Resolves the 6-tier environment hierarchy purely in-memory via `merge_env_dicts` and `update_env_dict`.
+* `build_env_impact(effective: EnvConfig, all_facts=None, *, case_insensitive=None) -> EnvImpact` & `EnvResolve(current, effective, raw, all_facts)`: Pure `@dataclass(frozen=True)` with `EnvResolve.create(current=None, effective=None, raw=None, all_facts=None)` (defaulting `raw` from `current` when omitted, wrapping `all_facts` in `MappingProxyType`) and `@cached_property .impact -> EnvImpact` derived lazily from `(effective, all_facts)`.
+* `resolve_env_configs(current_layer, lower_layer=None, package_facts=None, *, interpolate_current=True) -> EnvResolve`: Resolves the 6-tier environment hierarchy purely in-memory via `merge_env_dicts` and `update_env_dict` (preserving `raw` pre-interpolation values and skipping `${VAR}` expansion of `current_layer` when `interpolate_current=False`).
 * `topological_sort(graph: Mapping[T, Set[T]], error_cls=ValueError) -> List[T]`: Generic Kahn's algorithm topological sort with cycle detection.
 * `topological_sort_env(raw_env: Mapping[str, str], error_cls=ConfigError, *, case_insensitive=None) -> List[str]`: Sorts environment variable keys by `${VAR}` reference dependencies (matching references via `canonical_env_key` on Windows).
 * `interpolate_config_dict(data: Dict[str, Any], env: Mapping[str, str], exclude_keys=None, error_cls=ConfigError) -> Dict[str, Any]`: Recursively interpolates `${VAR}` across parsed config dictionaries.

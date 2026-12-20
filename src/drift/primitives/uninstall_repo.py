@@ -553,9 +553,10 @@ def uninstall_one_package(
         backup_overwritten = context.backup_pkg_dir / BackupSubfolder.OVERWRITTEN.value
         if backup_overwritten.is_dir():
             for a in plan.restored:
-                if a.src_path and a.src_path.exists():
+                if a.src_path and (a.src_path.exists() or a.src_path.is_symlink()):
                     # Preserve sudo: backups from sudo packages can be root-owned in backup/<pkg>/overwritten/.
                     remove_tree(a.src_path, context.sudo)
+                    prune_empty_parents(a.src_path.parent, context.backup_pkg_dir, sudo=context.sudo)
             prune_empty_parents(backup_overwritten, context.backup_pkg_dir, sudo=context.sudo)
 
         # 4. Post-uninstall hook (load_envs-gated via PackageHooks.trigger)

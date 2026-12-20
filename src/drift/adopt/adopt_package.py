@@ -10,7 +10,10 @@ paths in the `install/` repository index and deriving the 5-state `AdoptStatus`:
      to `AdoptStatus`.
    - `_derive_adopt_result_status`: Aggregates `PackageAdoptResult` statuses into a
      workspace-wide `AdoptStatus`.
-2. Converged Staging & Dry-Run Simulation:
+2. Exact Index Leaf Resolution & Converged Staging:
+   - `_check_is_git_index_tracked`: Verifies exact leaf membership in `install/`'s Git index.
+   - `_resolve_stage_path_for_entry`: Maps empty-dir / deleted-`.drift_keep` paths to their exact index leaf.
+   - `_stage_resolved_paths`: Stages exact leaf paths via literal-pathspec `git add` / non-recursive `git rm --cached`.
    - `stage_converged_package_drifts`: Stages `plan.converged_files` in `install/<pkg>/`.
    - `_dry_run_package_adopt`: Produces a simulated `PackageAdoptResult` without mutations.
 3. Single-Package Execution:
@@ -24,11 +27,11 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-import subprocess
 from typing import List, Optional, Sequence
 
 from ..config.package_config import PackageConfig
 from ..config.workspace_config import WorkspaceConfig
+from ..core.constants import DRIFT_KEEP_FILE_NAME
 from ..core.exceptions import SafeguardError
 from ..models.adopt_models import (
     AdoptOptions,
@@ -38,7 +41,9 @@ from ..models.adopt_models import (
     PackageAdoptResult,
     get_rename_patch_key,
 )
-from ..utils.func_utils import branch
+from ..utils.file_inspect import is_concrete_dir
+from ..utils.func_utils import branch, partition
+from ..utils.process_utils import run_command
 from .adopt_handlers import (
     handle_single_addition,
     handle_single_deletion,
@@ -80,39 +85,78 @@ def _derive_adopt_result_status(package_results: Sequence[PackageAdoptResult]) -
     return AdoptStatus.SKIPPED
 
 
+def _check_is_git_index_tracked(install_base: Path, rel_repo_path: Path) -> bool:
+    """Returns True when `rel_repo_path` is tracked as an exact file entry in `install_base`'s Git index."""
+    target = rel_repo_path.as_posix()
+    res = run_command(
+        [
+            "git",
+            "--literal-pathspecs",
+            "-C",
+            install_base.as_posix(),
+            "ls-files",
+            "--",
+            target,
+        ],
+        text=True,
+        check=False,
+        suppress_output=True,
+    )
+    if res.returncode != 0:
+        return False
+    return target in res.stdout.splitlines()
+
+
+def _resolve_stage_path_for_entry(
+    install_base: Path,
+    pkg: str,
+    install_pkg_dir: Path,
+    rel_path: Path,
+) -> Path:
+    """Maps a planned addition/deletion path back to its exact Git index leaf (preserving `.drift_keep`)."""
+    candidate = install_pkg_dir / rel_path
+    if is_concrete_dir(candidate):
+        return rel_path / DRIFT_KEEP_FILE_NAME
+    # Non-recursive `git rm --cached` requires the exact index leaf path, so map deleted
+    # empty-dir stubs back to `<rel>/.drift_keep` when the directory itself is not a tracked file.
+    if not candidate.exists() and not candidate.is_symlink():
+        keep_rel = rel_path / DRIFT_KEEP_FILE_NAME
+        if not _check_is_git_index_tracked(install_base, Path(pkg) / rel_path) and _check_is_git_index_tracked(
+            install_base, Path(pkg) / keep_rel
+        ):
+            return keep_rel
+    return rel_path
+
+
 def _stage_resolved_paths(install_base: Path, pkg: str, paths: Sequence[Path]) -> bool:
-    """Stages paths via git add (or git rm for missing paths). Returns True on success."""
+    """Stages exact leaf paths via literal-pathspec git add / non-recursive git rm --cached."""
     if not paths:
         return True
-        
-    from ..utils.process_utils import run_command
-    
+
     pkg_dir = install_base / pkg
-    existing_paths = [p for p in paths if (pkg_dir / p).exists() or (pkg_dir / p).is_symlink()]
-    missing_paths = [p for p in paths if not ((pkg_dir / p).exists() or (pkg_dir / p).is_symlink())]
-    
-    success = True
-    if existing_paths:
-        stage_args = [(Path(pkg) / p).as_posix() for p in existing_paths]
+    existing_paths, missing_paths = partition(
+        lambda p: (pkg_dir / p).exists() or (pkg_dir / p).is_symlink(),
+        paths,
+    )
+
+    def _run_stage_cmd(git_args: Sequence[str], group: Sequence[Path], label: str) -> bool:
+        if not group:
+            return True
+        stage_args = [(Path(pkg) / p).as_posix() for p in group]
         res = run_command(
-            ["git", "-C", install_base.as_posix(), "add", "--", *stage_args],
-            text=True, check=False, suppress_output=True
+            ["git", "--literal-pathspecs", "-C", install_base.as_posix(), *git_args, "--", *stage_args],
+            text=True,
+            check=False,
+            suppress_output=True,
         )
         if res.returncode != 0:
-            logger.warning(f"Staging adopted additions/modifications for '{pkg}' failed: {res.stderr.strip()}")
-            success = False
-            
-    if missing_paths:
-        stage_args = [(Path(pkg) / p).as_posix() for p in missing_paths]
-        res = run_command(
-            ["git", "-C", install_base.as_posix(), "rm", "--cached", "--ignore-unmatch", "-r", "-q", "--", *stage_args],
-            text=True, check=False, suppress_output=True
-        )
-        if res.returncode != 0:
-            logger.warning(f"Staging adopted deletions for '{pkg}' failed: {res.stderr.strip()}")
-            success = False
-            
-    return success
+            logger.warning(f"Staging {label} for '{pkg}' failed: {res.stderr.strip()}")
+            return False
+        return True
+
+    add_ok = _run_stage_cmd(("add",), existing_paths, "adopted additions/modifications")
+    rm_ok = _run_stage_cmd(("rm", "--cached", "--ignore-unmatch", "-q"), missing_paths, "adopted deletions")
+    return add_ok and rm_ok
 
 
 def stage_converged_package_drifts(
@@ -230,11 +274,9 @@ def execute_package_adopt(
             )
             if outcome == ItemAdoptOutcome.ADOPTED:
                 adopted_additions.append(rel_path.as_posix())
-                from ..core.constants import DRIFT_KEEP_FILE_NAME
-                if (install_pkg_dir / rel_path).is_dir():
-                    resolved_paths.append(rel_path / DRIFT_KEEP_FILE_NAME)
-                else:
-                    resolved_paths.append(rel_path)
+                resolved_paths.append(
+                    _resolve_stage_path_for_entry(workspace_config.install_path, plan.package, install_pkg_dir, rel_path)
+                )
             elif outcome == ItemAdoptOutcome.CONFLICT:
                 conflicted_files.append(rel_path.as_posix())
             else:
@@ -249,11 +291,9 @@ def execute_package_adopt(
             )
             if outcome == ItemAdoptOutcome.ADOPTED:
                 adopted_deletions.append(rel_path.as_posix())
-                from ..core.constants import DRIFT_KEEP_FILE_NAME
-                if (install_pkg_dir / rel_path).is_dir():
-                    resolved_paths.append(rel_path / DRIFT_KEEP_FILE_NAME)
-                else:
-                    resolved_paths.append(rel_path)
+                resolved_paths.append(
+                    _resolve_stage_path_for_entry(workspace_config.install_path, plan.package, install_pkg_dir, rel_path)
+                )
             elif outcome == ItemAdoptOutcome.CONFLICT:
                 conflicted_files.append(rel_path.as_posix())
             else:
@@ -325,11 +365,9 @@ def execute_package_adopt(
             has_adopted_changes=has_adopted,
             has_unresolved_files=has_unresolved,
         ),
-        lambda: branch(
-            has_adopted,
-            lambda: AdoptStatus.PARTIAL,
-            lambda: AdoptStatus.FAILED,
-        ),
+        has_adopted,
+        lambda: AdoptStatus.PARTIAL,
+        lambda: AdoptStatus.FAILED,
     )
     return PackageAdoptResult(
         package=plan.package,

@@ -35,8 +35,7 @@ Pipeline Architecture:
             - Applies planned actions via execute_delivery_actions
 
     4. Staging Transaction & Orchestration:
-        stage_modified_packages(packages_to_stage, pkg_metadata, state_registry) [Layer 4]
-            * assert_can_escalate (if sudo required)
+        stage_modified_packages(packages_to_stage, state_registry) [Layer 4]
             * state_registry.set_package_state("staging") & save
             * execute_package_stage for each modified package in packages_stage_order
             * state_registry.set_package_state("staged") & save
@@ -83,7 +82,6 @@ from ..core.folder_delivery import (
 from ..models import PackageStagePlan, StageOptions, StagePlan, StageResult
 from ..utils.file_inspect import is_render_only_control_path
 from ..utils.func_utils import format_counted_items, partition, star_filter
-from ..utils.process_utils import assert_can_escalate
 from ..core.folder_diff import compare_folders
 from ..core.ignore import IgnoreHandler
 from ..core.state_registry import load_state_registry, StateRegistry
@@ -213,7 +211,6 @@ def execute_package_stage(
 
 def stage_modified_packages(
     packages_to_stage: Sequence[PackageStagePlan],
-    pkg_metadata: Mapping[str, PackageConfig],
     state_registry: StateRegistry,
 ) -> None:
     """Applies physical changes and manages staging state transitions for packages with changes."""
@@ -373,7 +370,6 @@ def execute_stage_packages(
     if not dry_run and packages_to_stage:
         stage_modified_packages(
             packages_to_stage=packages_to_stage,
-            pkg_metadata=plan.pkg_metadata,
             state_registry=plan.state_registry,
         )
 

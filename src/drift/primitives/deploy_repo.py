@@ -127,7 +127,7 @@ from .install_repo import (
     InstallOptions,
 )
 from .workspace_gc import run_primitive_9_purge_workspace_garbage, purge_redundant_wal_folders
-from .package_assertions import assert_target_packages_enabled
+from .package_assertions import assert_target_packages_enabled, check_dirty_staged_pkgs
 from ..hooks.lifecycle_hooks import HookExecFlags
 from ..core.exceptions import (
     DriftDetectedError,
@@ -207,7 +207,6 @@ def check_and_prevent_system_drifts(
     # reverse-sync skips them so staged updates are not clobbered, and without --force we must not
     # overwrite host files before the user either applies, rolls back, or forces deployment.
     if not force and state_registry is not None:
-        from .package_assertions import check_dirty_staged_pkgs
         dirty_staged_pkgs: Tuple[str, ...] = check_dirty_staged_pkgs(workspace_config, target_pkgs, state_registry)
         if dirty_staged_pkgs:
             pkg_cmd_str = shlex.join(dirty_staged_pkgs)
@@ -513,11 +512,18 @@ def execute_physical_install_step(
         return install_res.packages, CompletedStep(4, "physical_install")
     except Exception as e:
         if isinstance(e, HookExecutionError) and not e.is_fatal:
-            # No rollback needed: commit packages that finished delivery, but leave packages still
-            # 'staged' (non-fatal pre-hook failure restored their state, or never attempted)
-            # uncommitted so 'drift apply' / 'drift rollback' keep operating on the pending payload.
+            # No rollback needed: commit ONLY packages that actually completed delivery in this run.
+            # Packages after `e.package` were never attempted; `e.package` itself is committable
+            # only if its post-delivery state reached 'installed' (i.e. post-hook failure, not a
+            # pre-hook failure whose state was restored to 'staged'/None/midway).
+            install_order: Tuple[str, ...] = tuple(install_plan.packages_install_order)
+            attempted_pkgs: Tuple[str, ...] = branch(
+                e.package in install_order,
+                lambda: install_order[: install_order.index(e.package) + 1],
+                lambda: (),
+            )
             committable_pkgs: List[str] = list(
-                filter(lambda p: install_plan.state_registry.get_package_state(p) != "staged", pkgs_to_install)
+                filter(lambda p: install_plan.state_registry.get_package_state(p) == "installed", attempted_pkgs)
             )
             try:
                 if committable_pkgs:

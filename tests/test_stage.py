@@ -1710,7 +1710,6 @@ class TestStageDependencies(unittest.TestCase):
         with patch("drift.core.file_action.copy_file", side_effect=spy_copy_file):
             stage_modified_packages(
                 packages_to_stage=custom_sequence,
-                pkg_metadata=plan.pkg_metadata,
                 state_registry=plan.state_registry,
             )
 
@@ -1909,7 +1908,7 @@ pre_install = "{ext_hook_on_host.as_posix()}"
         (pkg_other_src / "other.conf").write_text("o=2\n", encoding="utf-8")
         render_package(self.workspace_config, pkg_other_src)
 
-        with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo_batch:
+        with patch("drift.utils.process_utils.assert_can_escalate") as mock_sudo_batch:
             res_batch = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo, pkg_other])
             self.assertEqual(res_batch.packages_changed, [pkg_other])
             mock_sudo_batch.assert_not_called()

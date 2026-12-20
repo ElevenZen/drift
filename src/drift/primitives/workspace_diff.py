@@ -44,15 +44,19 @@ Layers (ordered bottom-up by dependency):
         get_pending_delta_worklist
         ensure_empty_file
     Layer 2: Side-by-Side Diff Pair Collectors
+        _build_repo_diff_pairs_for_entry
         collect_repo_diff_pairs
         collect_pending_delta_pairs
     Layer 3: Structured Diff Collectors, Output Filters & Terminal Git Diff Runners
         collect_git_repo_diff_details
         collect_pending_folder_diff_details
+        _decode_diff_header_token
+        split_diff_header_paths
         extract_paths_from_diff_header
         is_diff_output_chunk_candidate
         is_stat_line_candidate
         filter_diff_output
+        emit_filtered_git_diff
         run_repo_diff
         run_pending_delta_diff
     Layer 4: Diff Strategy Dispatchers

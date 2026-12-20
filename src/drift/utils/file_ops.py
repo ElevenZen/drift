@@ -188,8 +188,14 @@ def prune_empty_parents(dir_path: Path, limit_dir: Path, sudo: bool = False) -> 
         if not (curr.exists() and curr.is_dir()):
             break
         try:
-            if any(curr.iterdir()):
-                break
+            try:
+                if any(curr.iterdir()):
+                    break
+            except PermissionError:
+                # Root-owned 0o700 directories cannot be listed unprivileged; let elevated `rmdir`
+                # enforce emptiness atomically instead of leaking empty root-owned parent dirs.
+                if not use_sudo:
+                    break
             branch(
                 use_sudo,
                 lambda: run_command(["rmdir", curr.as_posix()], sudo=True),
@@ -432,16 +438,22 @@ def copy_file(
         copy_symlink(src, dst, sudo=sudo)
         return
 
-    # Mode-only shortcut: content matches (preserving exact line endings) while permissions differ
+    # Mode-only shortcut: content matches (preserving exact line endings) while permissions differ.
+    # Under sudo, root-owned 0o600 files may not be readable unprivileged; fall through to elevated copy.
     if (
         line_ending == LineEnding.PRESERVE
         and dst.is_file()
         and not dst.is_symlink()
         and not src.is_symlink()
-        and is_mode_only_change(src, dst, convert_line_endings=False)
+        and (not sudo or (os.access(src, os.R_OK) and os.access(dst, os.R_OK)))
     ):
-        copy_permissions(src, dst, sudo=sudo)
-        return
+        try:
+            if is_mode_only_change(src, dst, convert_line_endings=False):
+                copy_permissions(src, dst, sudo=sudo)
+                return
+        except PermissionError:
+            if not sudo:
+                raise
 
     # Line-ending conversion path (for sudo, we convert in-memory and write via elevated write_file)
     if sudo and sys.platform != "win32" and line_ending != LineEnding.PRESERVE and not is_binary_file(src):

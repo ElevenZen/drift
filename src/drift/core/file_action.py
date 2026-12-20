@@ -27,8 +27,8 @@ Pipeline Architecture:
        - rollback_package_wal reads actions.json via load_wal_actions
          (_parse_wal_line -> FileAction.from_dict), reverses entries in LIFO
          order via _undo_single_wal_action, restores prior backups via
-         restore_wal_stash (_restore_single_stash_path), and cleans up via
-         clear_package_wal.
+         restore_wal_stash (_list_stash_rel_paths -> _restore_single_stash_path),
+         and cleans up via clear_package_wal.
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -63,6 +63,7 @@ Layers (ordered bottom-up by dependency):
         load_wal_actions(wal_file) -> List[FileAction]
         _undo_single_wal_action(action, pkg_backup_root, sudo) -> None
         _restore_single_stash_path(rel_path, stash_root, pkg_backup_root, sudo) -> None
+        _list_stash_rel_paths(stash_root, sudo) -> List[Path]
         restore_wal_stash(pkg_backup_root, sudo) -> None
         clear_package_wal(pkg_backup_root, sudo) -> None
         rollback_package_wal(pkg_backup_root, sudo) -> bool
@@ -73,6 +74,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
@@ -548,18 +550,55 @@ def _restore_single_stash_path(
     move_tree(stash_item, dest_item, sudo, chown=False, resolve_symlinks=False)
 
 
+def _list_stash_rel_paths(stash_root: Path, sudo: bool) -> List[Path]:
+    """Lists relative files, symlinks, and empty directories under stash_root (escalating on PermissionError)."""
+    try:
+        return list_folder_paths(
+            stash_root,
+            resolve_symlinks=False,
+            dir_mode=DirMode.ONLY_EMPTY_DIR,
+        )
+    except PermissionError:
+        if not (sudo and sys.platform != "win32"):
+            raise
+        from ..utils.process_utils import run_command
+
+        res = run_command(
+            [
+                "find",
+                stash_root.as_posix(),
+                "(",
+                "-type",
+                "f",
+                "-o",
+                "-type",
+                "l",
+                "-o",
+                "(",
+                "-type",
+                "d",
+                "-empty",
+                ")",
+                ")",
+                "-print0",
+            ],
+            sudo=True,
+            text=True,
+            suppress_output=True,
+        )
+        found_paths = tuple(
+            filter(lambda p: p != stash_root, map(Path, filter(None, res.stdout.split("\0"))))
+        )
+        return sorted(set(map(lambda p: p.relative_to(stash_root), found_paths)))
+
+
 def restore_wal_stash(pkg_backup_root: Path, sudo: bool = False) -> None:
     """Moves all stashed backup items from backup/<pkg>/wal/stash/ back to backup/<pkg>/."""
     stash_root = pkg_backup_root / BackupSubfolder.WAL / BackupSubfolder.STASH
     if not stash_root.is_dir():
         return
 
-    stash_rel_paths = list_folder_paths(
-        stash_root,
-        resolve_symlinks=False,
-        dir_mode=DirMode.ONLY_EMPTY_DIR,
-    )
-    for rel_path in stash_rel_paths:
+    for rel_path in _list_stash_rel_paths(stash_root, sudo=sudo):
         _restore_single_stash_path(rel_path, stash_root, pkg_backup_root, sudo)
 
     remove_tree(stash_root, sudo)
@@ -572,9 +611,9 @@ def clear_package_wal(pkg_backup_root: Path, sudo: bool = False) -> None:
         remove_tree(wal_dir, sudo)
     for subfolder in (BackupSubfolder.OVERWRITTEN, BackupSubfolder.DELETED):
         sub_dir = pkg_backup_root / subfolder.value
-        if sub_dir.is_dir() and not any(sub_dir.iterdir()):
+        if sub_dir.is_dir():
             remove_file_or_empty_dir(sub_dir, sudo)
-    if pkg_backup_root.is_dir() and not any(pkg_backup_root.iterdir()):
+    if pkg_backup_root.is_dir():
         remove_file_or_empty_dir(pkg_backup_root, sudo)
 
 
