@@ -74,6 +74,11 @@ Audit systematically against these 7 lenses:
    - Check POSIX vs Windows behavior (`PureWindowsPath`, `\\?\` prefixes,
      case-insensitive env keys, `as_posix()` formatting, zero `os.environ` mutation).
    - Check `bool` / `nan` / `inf` bounds and strict `isinstance(val, EnumCls)`.
+   - Check test portability on macOS APFS and Windows NTFS: no case-colliding
+     setup writes (`Foo` vs `foo`), no unguarded `chmod(..., 0o111)` (use
+     `stat.S_IWRITE` on `win32` + restore in `finally:`), no raw `Path("/...")`
+     passed to strict absolute validators, and `if os.name != "nt":` when
+     mocking `sys.platform = "linux"` with native `PosixPath` expectations.
 
 5. **Exception Handling & Fail-Fast Guarantees**
    - Are read-only I/O comparisons (`contents_differ`, symlink `resolve()`)

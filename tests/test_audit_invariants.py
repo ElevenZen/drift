@@ -266,6 +266,38 @@ class TestAuditInvariants(unittest.TestCase):
             self.assertEqual(len(sml006), 1)
             self.assertIn("items is None", sml006[0].message)
 
+    def test_sml007_cross_os_test_portability(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sample = root / "tests" / "test_sample_portability.py"
+            sample.parent.mkdir(parents=True)
+            sample.write_text(
+                "import os\n"
+                "import stat\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "\n"
+                "def test_bad(self, p):\n"
+                "    HookCommand(external_path=Path('/bad/script.sh'), cwd=Path('/tmp'))\n"
+                "    p.chmod(p.stat().st_mode ^ 0o111)\n"
+                "\n"
+                "def test_good(self, p):\n"
+                "    HookCommand(external_path=Path('/ok/script.sh').resolve(), cwd=self.root)\n"
+                "    with self.assertRaises(ValueError):\n"
+                "        HookCommand(external_path=Path('/expected_error.sh'))\n"
+                "    if os.name != 'nt':\n"
+                "        PackageContext(target_dir=Path('/posix/only'))\n"
+                "    bit = stat.S_IWRITE if sys.platform == 'win32' else 0o111\n"
+                "    p.chmod(p.stat().st_mode ^ bit)\n",
+                encoding="utf-8",
+            )
+            findings = audit_mod.audit_python_file(sample, root, include_warnings=True)
+            sml007 = [f for f in findings if f.rule_id == "SML007"]
+            self.assertEqual(len(sml007), 3)
+            self.assertTrue(any("/bad/script.sh" in f.message for f in sml007))
+            self.assertTrue(any("/tmp" in f.message for f in sml007))
+            self.assertTrue(any("0o111" in f.message for f in sml007))
+
 
 if __name__ == "__main__":
     unittest.main()

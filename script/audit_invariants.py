@@ -21,7 +21,8 @@ Pipeline Architecture:
                  ├── check_first_error_short_circuit (SML003)
                  ├── scan_inline_annotations (SML004)
                  ├── check_validate_method_discipline (SML005)
-                 └── check_non_none_default_is_none (SML006)
+                 ├── check_non_none_default_is_none (SML006)
+                 └── check_cross_os_test_portability (SML007)
       -> format_human_report() / format_json_report() / handle_agy_stop_hook()
 
 Layers (Bottom-Up):
@@ -807,6 +808,139 @@ def _check_non_none_default_is_none(
     return tuple(findings)
 
 
+STRICT_ABSOLUTE_TEST_CTORS: FrozenSet[str] = frozenset(
+    {
+        "HookCommand",
+        "PackageContext",
+        "WorkspaceConfig",
+        "PackageInstallContext",
+        "PackageStagePlan",
+        "PackageRenderResult",
+        "PackageAdoptPlan",
+        "AddResourcePlan",
+    }
+)
+
+
+def _build_parent_map(tree: ast.AST) -> Dict[ast.AST, ast.AST]:
+    parents: Dict[ast.AST, ast.AST] = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    return parents
+
+
+def _has_enclosing_guard(
+    node: ast.AST,
+    parents: Mapping[ast.AST, ast.AST],
+    *,
+    allow_assert_raises: bool = False,
+    allow_platform_guard: bool = False,
+) -> bool:
+    cur: Optional[ast.AST] = node
+    while cur in parents:
+        cur = parents[cur]
+        if allow_assert_raises and isinstance(cur, ast.With):
+            for item in cur.items:
+                if isinstance(item.context_expr, ast.Call):
+                    fn = item.context_expr.func
+                    fn_name = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else "")
+                    if fn_name == "assertRaises":
+                        return True
+        if allow_platform_guard and isinstance(cur, ast.If):
+            test_src = ast.unparse(cur.test)
+            if any(tok in test_src for tok in ("win32", "os.name", "sys.platform")):
+                return True
+        if allow_platform_guard and isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in cur.decorator_list:
+                dec_src = ast.unparse(dec)
+                if any(tok in dec_src for tok in ("win32", "os.name", "sys.platform")):
+                    return True
+    return False
+
+
+def _check_cross_os_test_portability(
+    tree: ast.AST,
+    source: str,
+    rel_posix: str,
+    spans: Sequence[Tuple[int, int, str]],
+) -> Tuple[AuditFinding, ...]:
+    """Flags high-confidence Windows/macOS test portability pitfalls in `tests/` (SML007).
+
+    1. Un-resolved POSIX-rooted `Path("/...")` passed directly into strict-absolute domain
+       constructors outside `assertRaises` or `os.name` / `sys.platform` guards.
+    2. `.chmod(...)` using POSIX execute bits (`0o111`) without a `win32` / `os.name` guard.
+    """
+    parents = _build_parent_map(tree)
+    source_lines = source.splitlines()
+    findings: List[AuditFinding] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+
+        # Check 1: strict-absolute constructor called with raw unresolved Path("/...")
+        fn_name = (
+            node.func.id
+            if isinstance(node.func, ast.Name)
+            else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+        )
+        if fn_name in STRICT_ABSOLUTE_TEST_CTORS and not _has_enclosing_guard(
+            node, parents, allow_assert_raises=True, allow_platform_guard=True
+        ):
+            for arg in chain(node.args, (kw.value for kw in node.keywords)):
+                if (
+                    isinstance(arg, ast.Call)
+                    and isinstance(arg.func, ast.Name)
+                    and arg.func.id == "Path"
+                    and arg.args
+                    and isinstance(arg.args[0], ast.Constant)
+                    and isinstance(arg.args[0].value, str)
+                    and arg.args[0].value.startswith("/")
+                ):
+                    findings.append(
+                        AuditFinding(
+                            rule_id="SML007",
+                            rule_name="cross-os-test-portability",
+                            severity=Severity.WARNING,
+                            rel_path=rel_posix,
+                            line=arg.lineno,
+                            symbol=_enclosing_symbol(spans, arg.lineno),
+                            message=(
+                                f"Unresolved POSIX-rooted `Path({arg.args[0].value!r})` passed directly to "
+                                f"`{fn_name}(...)` is State 2 (partially anchored) on Windows; use "
+                                "`self.root / ...` or `.resolve()`."
+                            ),
+                        )
+                    )
+
+        # Check 2: .chmod(...) using 0o111 without a win32 / os.name guard
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "chmod":
+            line_text = source_lines[node.lineno - 1] if 0 < node.lineno <= len(source_lines) else ""
+            if (
+                "0o111" in line_text
+                and "win32" not in line_text
+                and "os.name" not in line_text
+                and not _has_enclosing_guard(node, parents, allow_platform_guard=True)
+            ):
+                findings.append(
+                    AuditFinding(
+                        rule_id="SML007",
+                        rule_name="cross-os-test-portability",
+                        severity=Severity.WARNING,
+                        rel_path=rel_posix,
+                        line=node.lineno,
+                        symbol=_enclosing_symbol(spans, node.lineno),
+                        message=(
+                            "`.chmod(...)` toggling POSIX execute bits (`0o111`) is a no-op on Windows; "
+                            "branch on `sys.platform == 'win32'` (toggle `stat.S_IWRITE`) and restore mode in `finally:`."
+                        ),
+                    )
+                )
+
+    return tuple(findings)
+
+
 def audit_python_file(
     file_path: Path,
     repo_root: Path,
@@ -819,6 +953,7 @@ def audit_python_file(
     spans = _build_symbol_spans(tree)
 
     is_prod_drift = rel_posix.startswith("src/drift/")
+    is_test_file = rel_posix.startswith("tests/")
     hard_findings: Tuple[AuditFinding, ...] = (
         tuple(
             chain(
@@ -843,6 +978,7 @@ def audit_python_file(
             _scan_inline_annotations(source, rel_posix, spans),
             _check_validate_method_discipline(tree, rel_posix, spans) if is_prod_drift else (),
             _check_non_none_default_is_none(tree, rel_posix, spans) if is_prod_drift else (),
+            _check_cross_os_test_portability(tree, source, rel_posix, spans) if is_test_file else (),
         )
     )
     return hard_findings + smell_findings
