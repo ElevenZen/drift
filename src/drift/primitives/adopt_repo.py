@@ -125,7 +125,7 @@ def _sync_and_render_before_adopt(
     Returns:
         Tuple of (drifted_pkgs, rendered_pkgs), both sublists of package_names.
     """
-    if not options.no_reverse_sync and package_names:
+    if not options.dry_run and not options.no_reverse_sync and package_names:
         run_primitive_1_reverse_sync(
             workspace_config,
             package_names=package_names,
@@ -169,7 +169,8 @@ def execute_converged_drifts(
 
     if converged_by_pkg:
         converged_pkgs = sorted(converged_by_pkg.keys())
-        pkg_word = choose(len(converged_pkgs) == 1, "package", "packages")
+        from ..utils.func_utils import pluralize
+        pkg_word = pluralize(len(converged_pkgs), "package")
         commit_staged_repo_changes(
             repo_path=workspace_config.install_path,
             commit_message=f"Adopt: Auto-resolved converged drifts for {pkg_word} {', '.join(converged_pkgs)}",
@@ -272,7 +273,8 @@ def execute_adopt(
     adopted_pkgs = [p.package for p in package_results if p.has_adopted_changes]
 
     if adopted_pkgs:
-        pkg_word = choose(len(adopted_pkgs) == 1, "package", "packages")
+        from ..utils.func_utils import pluralize
+        pkg_word = pluralize(len(adopted_pkgs), "package")
         commit_staged_repo_changes(
             repo_path=workspace_config.install_path,
             commit_message=f"Adopt: Resolved and locked drifts for {pkg_word} {', '.join(adopted_pkgs)}",

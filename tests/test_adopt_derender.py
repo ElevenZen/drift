@@ -15,7 +15,7 @@ from drift.adopt.adopt_derender import (
     _DerenderSpan,
     _anchor_conflict_clusters_to_t_clean,
     _apply_clean_spans_to_template,
-    _build_clean_edit_spans,
+    _build_clean_edit_spans, _extract_clean_pos_replacement,
     _build_positive_conflict_spans,
     _build_zero_conflict_spans,
     _classify_orthogonal_units,
@@ -396,6 +396,20 @@ class TestAdoptDerender(unittest.TestCase):
             zero_spans[1],
             _DerenderSpan(t_start=5, t_end=5, r_start=4, r_end=4, h_start=4, h_end=6, is_conflict=True),
         )
+
+
+    def test_single_skel_edit_empty_derendered_lines_raises_value_error(self) -> None:
+        """Verifies W3-L10: SINGLE_SKEL_EDIT with empty derendered_lines raises ValueError."""
+        t_tokens = [tokenize_line("t\n")]
+        h_tokens = [tokenize_line("h\n")]
+        rh_unit = DiffUnit(
+            relation=DiffRelation.RH,
+            unit_type=DiffUnitType.SINGLE_SKEL_EDIT,
+            src_start=0, src_end=1, dst_start=0, dst_end=1,
+            derendered_lines=(),
+        )
+        with self.assertRaises(ValueError):
+            _extract_clean_pos_replacement(rh_unit, 0, 1, t_tokens, h_tokens)
 
     def test_layer3_clean_edit_spans_and_eof_newline_transitions(self) -> None:
         """Verifies clean edit span resolution, EOF-newline-only drift, and conflict-envelope filtering."""

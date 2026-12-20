@@ -100,7 +100,9 @@ Pipeline Architecture:
     5. Display Unified Diff Synthesis & Patch Entry Point:
         generate_derendered_patch(target_file, patch_from, render_pkg_dir, ...) [Layer 5]
             - Reads `T` from `target_file`, `H` from `patch_from`, and `R` via
-              read_rendered_baseline_lines (raising `SafeguardError` if `R` is missing)
+              read_rendered_baseline_lines (raising `SafeguardError` if `R` is missing) through
+              read_derender_lines (Git-compatible '\\r\\n' / '\\n' / '\\r' splitting normalized to
+              '\\n'-terminated lines, lossless UTF-8 decoding, `SafeguardError` on binary files)
             - Builds `TwoStepDerenderPlan` via `build_two_step_derender_plan`
             - Synthesizes human-readable preview diff via build_display_unified_diff:
                 * Splices Step 2 `ConflictCluster` `diff3` marker blocks onto `t_clean_lines` via
@@ -137,6 +139,7 @@ Layers (ordered bottom-up by dependency):
         build_two_step_derender_plan
     Layer 5: Display Unified Diff Synthesis & Patch Entry Point
         build_display_unified_diff
+        read_derender_lines
         read_rendered_baseline_lines
         generate_derendered_patch
 ===============================================================================
@@ -148,7 +151,8 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 import difflib
 from functools import reduce
-from itertools import accumulate, chain, starmap
+from itertools import accumulate, chain, repeat, starmap
+from operator import add
 from pathlib import Path
 from typing import List, Optional, Sequence, Set, Tuple, TYPE_CHECKING
 
@@ -176,7 +180,12 @@ from .adopt_fission import (
     refine_single_line_units,
     tokenize_line,
 )
-from .adopt_patch import splice_conflict_clusters_diff3
+from .adopt_patch import (
+    decode_source_bytes,
+    sanitize_display_text,
+    splice_conflict_clusters_diff3,
+    split_text_lines,
+)
 
 if TYPE_CHECKING:
     from ..config.render_engine_config import RenderSourceMatch
@@ -710,10 +719,12 @@ def _extract_clean_pos_replacement(
             return None
         return tuple(t.stripped_line for t in t_tokens[t_start:t_end])
 
-    if (
-        rh_unit.unit_type == DiffUnitType.SINGLE_SKEL_EDIT
-        and rh_unit.derendered_lines
-    ):
+    if rh_unit.unit_type == DiffUnitType.SINGLE_SKEL_EDIT:
+        if not rh_unit.derendered_lines:
+            raise ValueError(
+                f"SINGLE_SKEL_EDIT unit at R[{rh_unit.src_start}:{rh_unit.src_end}) is missing its "
+                "de-rendered replacement lines."
+            )
         return rh_unit.derendered_lines
 
     return tuple(h.stripped_line for h in h_tokens[rh_unit.dst_start : rh_unit.dst_end])
@@ -733,7 +744,7 @@ def _build_clean_edit_spans(
     """Resolves all non-conflicting `rh_pos` and `rh_zero` edits into clean `_DerenderSpan`s via `bisect`.
 
     Pipeline Stages:
-        1. **Positive-`R`-Length Clean Edits (`pos_clean_spans` — Cases 1.1, 1.2, 2.1, 2.3, 2.4, and EOF-newline drift)**:
+        1. **Positive-`R`-Length Clean Edits (`pos_clean_spans` — Cases 1.1, 1.2, 2.1, 2.2, 4.1, and EOF-newline drift)**:
            - **Candidate Filtering (`candidate_pos_rh`)**: Keeps `rh_pos` units `e` that are either
              non-`EQUAL` or touch the end of `H` (`e.dst_end == len(h_tokens)`, to detect EOF-newline-only
              drift), AND are strictly disjoint from every merged positive conflict interval in
@@ -986,9 +997,9 @@ def build_two_step_derender_plan(
            so Step 2 can splice `diff3` conflict markers (`T` vs `R` vs `H`) at exact 0-based coordinates.
 
     Args:
-        t_lines: Line sequence of the source template `T` (`splitlines(keepends=True)`).
-        r_lines: Line sequence of the rendered baseline `R` (`splitlines(keepends=True)`).
-        h_lines: Line sequence of the host-modified file `H` (`splitlines(keepends=True)`).
+        t_lines: Line sequence of the source template `T` (`read_derender_lines`, newline-terminated).
+        r_lines: Line sequence of the rendered baseline `R` (`read_derender_lines`, newline-terminated).
+        h_lines: Line sequence of the host-modified file `H` (`read_derender_lines`, newline-terminated).
 
     Returns:
         `TwoStepDerenderPlan(t_lines, t_clean_lines, clean_hunks, conflict_clusters)` with
@@ -1068,10 +1079,33 @@ def build_display_unified_diff(
     return choose(bool(diff_lines), "\n".join(diff_lines) + "\n", "")
 
 
+def read_derender_lines(file_path: Path) -> Tuple[str, ...]:
+    """Reads `T`, `R`, or `H` as `'\\n'`-terminated lines for 3-way de-rendering.
+
+    Splits only on Git-compatible line breaks (`\\r\\n`, `\\n`, `\\r`) and normalizes them to `'\\n'`
+    (the final line keeps no terminator when the file lacks a trailing newline). Undecodable bytes are
+    preserved via surrogate escapes so Step 1 writes them back byte-for-byte.
+
+    Raises:
+        SafeguardError: If `file_path` is a binary file (contains NUL bytes).
+    """
+    raw = file_path.read_bytes()
+    if b"\x00" in raw:
+        raise SafeguardError(
+            f"Cannot de-render binary file '{file_path.as_posix()}'. Adopt it as a static file instead."
+        )
+    src_text = split_text_lines(decode_source_bytes(raw))
+    line_endings = chain(
+        repeat("\n", max(len(src_text.lines) - 1, 0)),
+        (choose(src_text.has_eof_newline, "\n", ""),),
+    )
+    return tuple(map(add, src_text.lines, line_endings))
+
+
 def read_rendered_baseline_lines(
     render_pkg_dir: Path,
     rel_rendered_path: Path,
-) -> List[str]:
+) -> Tuple[str, ...]:
     """Reads the rendered baseline `R` from `render/<pkg>/<rel_rendered_path>`.
 
     Raises:
@@ -1084,7 +1118,7 @@ def read_rendered_baseline_lines(
             f"rendered baseline '{render_candidate.as_posix()}' does not exist. "
             f"Please run 'drift adopt' with '--with-render'."
         )
-    return render_candidate.read_text(encoding="utf-8").splitlines(keepends=True)
+    return read_derender_lines(render_candidate)
 
 
 def generate_derendered_patch(
@@ -1108,8 +1142,8 @@ def generate_derendered_patch(
     Returns:
         An `AdoptPatch` populated with `clean_hunks`, `conflict_clusters`, `has_conflict`, and `display_diff`.
     """
-    t_lines = target_file.read_text(encoding="utf-8").splitlines(keepends=True)
-    h_lines = patch_from.read_text(encoding="utf-8").splitlines(keepends=True)
+    t_lines = read_derender_lines(target_file)
+    h_lines = read_derender_lines(patch_from)
     r_lines = read_rendered_baseline_lines(
         render_pkg_dir=render_pkg_dir,
         rel_rendered_path=rel_rendered_path,
@@ -1120,7 +1154,7 @@ def generate_derendered_patch(
     fromfile = f"a/{posix_target}"
     tofile = f"b/{posix_target}"
 
-    display_diff = build_display_unified_diff(plan, fromfile=fromfile, tofile=tofile)
+    display_diff = sanitize_display_text(build_display_unified_diff(plan, fromfile=fromfile, tofile=tofile))
     return AdoptPatch(
         src_match=src_match,
         patch_from=patch_from,

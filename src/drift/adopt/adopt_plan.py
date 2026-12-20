@@ -90,10 +90,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 import logging
 from pathlib import Path
-import subprocess
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from ..config.package_config import PackageConfig
+from ..config.package_loader import check_has_source_package_config
 from ..config.render_engine_config import RenderEngineRegistry, RenderSourceMatch
 from ..config.workspace_config import WorkspaceConfig
 from ..core.constants import DRIFT_KEEP_FILE_NAME, STATE_REGISTRY_FILE_NAME
@@ -106,6 +106,7 @@ from ..models.adopt_models import (
     get_rename_patch_key,
 )
 from ..utils.file_inspect import contents_differ, permissions_differ
+from ..utils.file_ops import write_file
 from ..utils.func_utils import branch, choose, partition
 from ..utils.git_utils import (
     GitStatusChanges,
@@ -114,6 +115,7 @@ from ..utils.git_utils import (
     parse_git_status_porcelain,
 )
 from ..utils.path_utils import to_relative_path
+from ..utils.process_utils import run_command
 from .adopt_derender import generate_derendered_patch
 from .adopt_patch import (
     check_patch_conflicts,
@@ -153,37 +155,75 @@ def get_drifted_packages(workspace_config: WorkspaceConfig) -> List[str]:
     return sorted(drifted)
 
 
+def load_source_package_config(
+    workspace_config: WorkspaceConfig,
+    src_pkg_dir: Path,
+    dry_run: bool = True,
+) -> Optional[PackageConfig]:
+    """Loads the source PackageConfig, or returns None when the package has no source config file.
+
+    Invalid source configs fail fast (no silent fallback to workspace defaults).
+    """
+    return branch(
+        check_has_source_package_config(workspace_config, src_pkg_dir),
+        lambda: PackageConfig.from_source_dir(
+            src_pkg_dir,
+            workspace_config,
+            dry_run=dry_run,
+            silent=True,
+        ),
+        lambda: None,
+    )
+
+
 def _resolve_package_source_context(
     workspace_config: WorkspaceConfig,
     pkg: str,
     dry_run: bool = True,
 ) -> Tuple[Path, RenderEngineRegistry]:
-    """Resolves (src_dir_to_render, render_engines) for a package."""
+    """Resolves (src_dir_to_render, render_engines), using workspace defaults only when no source config exists."""
     src_pkg_dir = workspace_config.source_path / pkg
-    render_engines = workspace_config.render_engine_configs
-    try:
-        pkg_config = PackageConfig.from_source_dir(
-            src_pkg_dir,
-            workspace_config,
-            dry_run=dry_run,
-            silent=True,
-        )
-        return (
-            pkg_config.get_source_directory_to_render(),
-            pkg_config.get_render_engines(),
-        )
-    except Exception:
-        return src_pkg_dir, render_engines
+    pkg_config = load_source_package_config(workspace_config, src_pkg_dir, dry_run=dry_run)
+    if pkg_config is None:
+        return src_pkg_dir, workspace_config.render_engine_configs
+    return pkg_config.get_source_directory_to_render(), pkg_config.get_render_engines()
+
+
+def _resolve_git_index_path(install_base: Path) -> Path:
+    """Resolves the absolute path of the install/ repository's Git index file (worktree-aware)."""
+    res = run_command(
+        ["git", "-C", install_base.as_posix(), "rev-parse", "--git-path", "index"],
+        text=True,
+        suppress_output=True,
+    )
+    index_path = Path(res.stdout.strip())
+    from ..utils.path_utils import check_is_absolute_path
+    return branch(check_is_absolute_path(index_path), lambda: index_path, lambda: install_base / index_path)
+
+
+def _restore_git_index_snapshot(index_path: Path, snapshot: Optional[bytes]) -> None:
+    """Restores the Git index file byte-for-byte (removing it when it did not exist before)."""
+    if snapshot is None:
+        index_path.unlink(missing_ok=True)
+        return
+    write_file(index_path, snapshot)
 
 
 @contextmanager
 def _temporary_stage_package_index(install_base: Path, pkg: str) -> Iterator[None]:
-    """Temporarily stages a package in install/ for rename & diff inspection, restoring index on exit."""
-    res_add = subprocess.run(
-        ["git", "-C", install_base.as_posix(), "add", "--all", pkg],
-        capture_output=True,
+    """Temporarily stages install/<pkg>/ for rename & diff inspection, restoring the exact prior index on exit.
+
+    The Git index file is snapshotted byte-for-byte before 'git add --all -- <pkg>' and restored in
+    'finally:', so pre-existing staged state (in any package) survives planning and dry-runs leave
+    '.git/index' untouched.
+    """
+    index_path = _resolve_git_index_path(install_base)
+    snapshot = branch(index_path.is_file(), index_path.read_bytes, lambda: None)
+    res_add = run_command(
+        ["git", "--literal-pathspecs", "-C", install_base.as_posix(), "add", "--all", "--", pkg],
         text=True,
         check=False,
+        suppress_output=True,
     )
     if res_add.returncode != 0:
         logger.warning(
@@ -192,16 +232,7 @@ def _temporary_stage_package_index(install_base: Path, pkg: str) -> Iterator[Non
     try:
         yield
     finally:
-        res_rst = subprocess.run(
-            ["git", "-C", install_base.as_posix(), "restore", "--staged", "--", pkg],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res_rst.returncode != 0:
-            logger.warning(
-                f"Unstaging install changes for '{pkg}' exited with code {res_rst.returncode}: {res_rst.stderr.strip()}"
-            )
+        _restore_git_index_snapshot(index_path, snapshot)
 
 
 def _normalize_keep_file_drifts(
@@ -226,14 +257,12 @@ def _normalize_keep_file_drifts(
             f"'.drift_keep' must always be an empty stub file."
         )
 
-    non_empty_keeps = [
+    keep_sizes: List[Tuple[Path, int]] = [
         (rel_add, (install_pkg_dir / rel_add).stat().st_size)
         for rel_add in raw_additions
-        if rel_add.name == DRIFT_KEEP_FILE_NAME
-        and (install_pkg_dir / rel_add).is_file()
-        and (install_pkg_dir / rel_add).stat().st_size > 0
+        if rel_add.name == DRIFT_KEEP_FILE_NAME and (install_pkg_dir / rel_add).is_file()
     ]
-    for rel_add, size in non_empty_keeps:
+    for rel_add, size in filter(lambda entry: entry[1] > 0, keep_sizes):
         logger.warning(
             f"⚠️  [CORRUPT] Keep file '{rel_add.as_posix()}' is not empty (size={size} bytes). "
             f"'.drift_keep' must always be 0 bytes."
@@ -468,19 +497,23 @@ def _route_package_drifts(
 # ==============================================================================
 
 
+def resolve_source_git_root(src_dir: Path) -> Path:
+    """Resolves the Git toplevel containing `src_dir` once per package (falling back to `src_dir` itself)."""
+    try:
+        return get_git_toplevel(src_dir)
+    except (RuntimeError, OSError):
+        return src_dir
+
+
 def assert_source_file_clean(
     src_file: Path,
     pkg: str,
+    git_root: Path,
     force: bool = False,
 ) -> None:
-    """Verifies that a target source file is clean before adopting drifts into it."""
-    if not src_file.exists():
+    """Verifies that a target source file (including a broken symlink) is clean in `git_root` before adopting into it."""
+    if not (src_file.exists() or src_file.is_symlink()):
         return
-
-    try:
-        git_root = get_git_toplevel(src_file.parent)
-    except Exception:
-        git_root = src_file.parent
 
     if not has_uncommitted_modifications(git_root, src_file):
         return
@@ -508,16 +541,17 @@ def _assert_deletion_source_clean(
     src_dir_to_render: Path,
     pkg: str,
     rel_del: Path,
+    git_root: Path,
     force: bool = False,
 ) -> None:
     """Asserts that the source file or directory targeted by a deletion drift is clean in Git."""
     target_src = src_dir_to_render / rel_del
     if target_src.is_dir() and not target_src.is_symlink():
-        assert_source_file_clean(target_src, pkg=pkg, force=force)
+        assert_source_file_clean(target_src, pkg=pkg, git_root=git_root, force=force)
         return
     target_existing_src = resolve_source_file_path(render_engines, src_dir_to_render, rel_del)
     if target_existing_src is not None:
-        assert_source_file_clean(target_existing_src.path, pkg=pkg, force=force)
+        assert_source_file_clean(target_existing_src.path, pkg=pkg, git_root=git_root, force=force)
 
 
 def _build_static_adopt_patch(
@@ -556,6 +590,7 @@ def _precompute_modification_patch(
     render_pkg_dir: Path,
     render_engines: RenderEngineRegistry,
     rel_mod: Path,
+    git_root: Path,
     force: bool = False,
 ) -> AdoptPatch:
     """Pre-computes a 3-way de-rendered or static AdoptPatch for a modified file."""
@@ -568,7 +603,7 @@ def _precompute_modification_patch(
             f"Cannot precompute modification patch for '{rel_mod.as_posix()}' in package '{pkg}': "
             f"source file for '{rel_mod.as_posix()}' does not exist."
         )
-    assert_source_file_clean(src_match.path, pkg=pkg, force=force)
+    assert_source_file_clean(src_match.path, pkg=pkg, git_root=git_root, force=force)
     src_rel_path = to_relative_path(src_match.path, src_dir_to_render)
 
     def _compute_static_diff() -> str:
@@ -610,6 +645,7 @@ def _precompute_rename_patch(
     render_engines: RenderEngineRegistry,
     old_rel: Path,
     new_rel: Path,
+    git_root: Path,
     force: bool = False,
 ) -> AdoptPatch:
     """Pre-computes a 3-way de-rendered or static AdoptPatch for a renamed source file."""
@@ -620,7 +656,7 @@ def _precompute_rename_patch(
             f"Cannot precompute rename patch for '{old_rel.as_posix()} -> {new_rel.as_posix()}' in package '{pkg}': "
             f"source file for '{old_rel.as_posix()}' does not exist."
         )
-    assert_source_file_clean(old_src_match.path, pkg=pkg, force=force)
+    assert_source_file_clean(old_src_match.path, pkg=pkg, git_root=git_root, force=force)
     src_rel_path = to_relative_path(old_src_match.path, src_dir_to_render)
     return branch(
         old_src_match.is_templated,
@@ -653,13 +689,18 @@ def _precompute_package_drift_patches(
     drifts: PackageDriftFiles,
     force: bool = False,
 ) -> Dict[str, AdoptPatch]:
-    """Asserts source cleanliness for divergent targets and pre-computes structured AdoptPatch objects."""
+    """Asserts source cleanliness for divergent targets and pre-computes structured AdoptPatch objects.
+
+    The source Git toplevel is resolved once per package (not per file) via resolve_source_git_root.
+    """
+    git_root = resolve_source_git_root(src_dir_to_render)
     for rel_del in drifts.deletions:
         _assert_deletion_source_clean(
             render_engines=render_engines,
             src_dir_to_render=src_dir_to_render,
             pkg=pkg,
             rel_del=rel_del,
+            git_root=git_root,
             force=force,
         )
     mod_entries = {
@@ -670,6 +711,7 @@ def _precompute_package_drift_patches(
             render_pkg_dir=render_pkg_dir,
             render_engines=render_engines,
             rel_mod=rel_mod,
+            git_root=git_root,
             force=force,
         )
         for rel_mod in drifts.modifications
@@ -683,6 +725,7 @@ def _precompute_package_drift_patches(
             render_engines=render_engines,
             old_rel=old_rel,
             new_rel=new_rel,
+            git_root=git_root,
             force=force,
         )
         for old_rel, new_rel in drifts.renames
@@ -701,16 +744,21 @@ def plan_package_adopt(
     skip_patches: bool = False,
     prepare_source_already_triggered: bool = False,
     force: bool = False,
+    dry_run: bool = False,
 ) -> PackageAdoptPlan:
     """Plans drift adoption for a single package via a 3-stage pipeline:
     1. Collect & normalize raw Git status in install/<pkg>/.
     2. Route drifts into converged_files, additions, deletions, modifications, and renames.
     3. Validate source file cleanliness and pre-compute unified/de-rendered AdoptPatch objects.
+
+    Planning never mutates install/, src/, or the install/ Git index: the temporary 'git add --all'
+    used for rename detection is undone by restoring a byte-exact index snapshot. `dry_run` (or
+    `skip_patches`) compiles the source config into an ephemeral render directory.
     """
     install_base = workspace_config.install_path
     src_pkg_dir = workspace_config.source_path / pkg
     src_dir_to_render, render_engines = _resolve_package_source_context(
-        workspace_config, pkg, dry_run=skip_patches
+        workspace_config, pkg, dry_run=dry_run or skip_patches
     )
     install_pkg_dir = install_base / pkg
     render_pkg_dir = workspace_config.render_path / pkg

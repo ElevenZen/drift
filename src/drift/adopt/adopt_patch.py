@@ -5,6 +5,16 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Pipeline Architecture:
+    0. Git-Compatible Source Text I/O (Shared by Planning, Probing & Application):
+        split_text_lines(text) / read_source_text(src_file) [Layer 0]
+            - Splits only on '\\r\\n' / '\\n' / '\\r' (never '\\f', '\\v', '\\x85', '\\u2028', ...)
+            - Decodes UTF-8 losslessly (decode_source_bytes, surrogateescape) and rejects binary (NUL) files
+            -> Returns SourceText(lines, has_eof_newline, dominant line_ending)
+        write_source_lines(src_file, lines, eof_newline, line_ending) [Layer 0]
+            - Joins via _join_lines_with_eof_newline and writes atomically via file_ops.write_file
+        sanitize_display_text(text) [Layer 0]
+            - Replaces surrogate escapes with U+FFFD for printable previews
+
     1. Raw Unified Diff Extraction (Planning Stage):
         - Tracked Modifications & Renames in install/:
             generate_install_git_patch(install_base, pkg_rel_path, old_rel_path) [Layer 1]
@@ -36,7 +46,7 @@ Pipeline Architecture:
             - Returns True immediately if patch_content.conflict_clusters is non-empty or
               (patch_content.has_conflict and not patch_content.clean_hunks)
             - _check_patch_hunks_conflict(src_file, clean_hunks):
-                * Reads src_file into newline-stripped src_lines and src_has_eof_nl
+                * Reads src_file via read_source_text (missing/unreadable/binary -> conflict)
                 * Probes every hunk via _check_hunk_matches(src_lines, hunk, src_has_eof_nl):
                     - _check_hunk_valid: verifies 0 <= t_start <= t_end and len(old_lines) == t_end - t_start
                     - Verifies src_lines[t_start:t_end] == old_lines
@@ -54,7 +64,7 @@ Pipeline Architecture:
                 * Step 2 (T_clean -> T_merged): _apply_step2_conflict_clusters(src_file, conflict_clusters)
                     - Splices diff3 blocks ('<<<<<<< ', '||||||| ', '=======', '>>>>>>> ') via
                       splice_conflict_clusters_diff3 -> _format_conflict_cluster_diff3
-                    - Writes joined text via _join_lines_with_eof_newline
+                    - Writes via write_source_lines (preserving dominant line ending; OSError -> False)
             - Static Single-Step Path (when patch_content.conflict_clusters is empty):
                 * Step 1: _apply_step1_clean_hunks(src_file, clean_hunks, accept_conflicts=accept_conflicts)
                     - Applies CleanPatchHunks in reverse order via _apply_hunk_to_lines:
@@ -64,11 +74,19 @@ Pipeline Architecture:
                           ('<<<<<<< ', '=======', '>>>>>>> ') via _format_hunk_2way_conflict
                           (trimming shared prefix/suffix context via _common_context_prefix_len)
                     - Resolves output EOF newline via _resolve_step1_eof_newline and writes via
-                      _join_lines_with_eof_newline
+                      write_source_lines (preserving dominant line ending; OSError -> False)
             -> Returns bool (True if applied and written)
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
+    Layer 0: Git-Compatible Source Text I/O
+        SourceText
+        split_text_lines
+        decode_source_bytes
+        sanitize_display_text
+        read_source_text
+        _join_lines_with_eof_newline
+        write_source_lines
     Layer 1: Raw Unified Diff Extraction
         generate_install_git_patch
         generate_source_to_install_patch
@@ -87,7 +105,6 @@ Layers (ordered bottom-up by dependency):
         _common_context_prefix_len
         _format_hunk_2way_conflict
         _apply_hunk_to_lines
-        _join_lines_with_eof_newline
         _resolve_step1_eof_newline
         _apply_step1_clean_hunks
         _format_conflict_cluster_diff3
@@ -99,6 +116,7 @@ Layers (ordered bottom-up by dependency):
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
 from functools import reduce
 from itertools import starmap
@@ -110,11 +128,101 @@ from typing import List, Optional, Sequence, Tuple
 
 from ..core.exceptions import SafeguardError
 from ..models.adopt_models import AdoptPatch, CleanPatchHunk, ConflictCluster
-from ..utils.func_utils import SpliceSpan, choose, splice_spans
+from ..utils.file_ops import write_file
+from ..utils.func_utils import SpliceSpan, branch, choose, splice_spans
 
 logger = logging.getLogger(__name__)
 
 _UNIFIED_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+# Git-compatible line breaks only: unlike `str.splitlines()`, never split on `\f`, `\v`,
+# `\x1c`-`\x1e`, `\x85`, `\u2028`, or `\u2029`, which would drift line indices against `@@` hunks.
+_LINE_BREAK_RE = re.compile(r"\r\n|\n|\r")
+# Lossless byte <-> str round-trip for non-UTF-8 source bytes (undecodable bytes become lone surrogates).
+_SOURCE_TEXT_ERRORS = "surrogateescape"
+
+
+@dataclass(frozen=True)
+class SourceText:
+    """Newline-stripped lines of a text file plus its trailing-newline state and dominant line ending."""
+    lines: Tuple[str, ...]
+    has_eof_newline: bool
+    line_ending: str = "\n"
+
+
+def split_text_lines(text: str) -> SourceText:
+    """Splits `text` only on `\\r\\n`, `\\n`, or `\\r`, recording EOF-newline state and the dominant line ending."""
+    if not text:
+        return SourceText(lines=(), has_eof_newline=False)
+    parts = _LINE_BREAK_RE.split(text)
+    has_eof_newline = parts[-1] == ""
+    ending_counts = Counter(_LINE_BREAK_RE.findall(text))
+    return SourceText(
+        lines=tuple(choose(has_eof_newline, parts[:-1], parts)),
+        has_eof_newline=has_eof_newline,
+        line_ending=branch(
+            bool(ending_counts),
+            lambda: ending_counts.most_common(1)[0][0],
+            lambda: "\n",
+        ),
+    )
+
+
+def decode_source_bytes(raw: bytes) -> str:
+    """Decodes source file bytes as UTF-8, preserving undecodable bytes losslessly via surrogate escapes."""
+    return raw.decode("utf-8", errors=_SOURCE_TEXT_ERRORS)
+
+
+def sanitize_display_text(text: str) -> str:
+    """Replaces lone surrogate escapes with U+FFFD so preview text is always printable."""
+    return text.encode("utf-8", errors=_SOURCE_TEXT_ERRORS).decode("utf-8", errors="replace")
+
+
+def read_source_text(src_file: Path) -> Optional[SourceText]:
+    """Reads a regular text file into `SourceText`, returning `None` if missing, unreadable, or binary (NUL bytes)."""
+    if not src_file.is_file():
+        return None
+    try:
+        raw = src_file.read_bytes()
+    except OSError:
+        return None
+    return branch(
+        b"\x00" in raw,
+        lambda: None,
+        lambda: split_text_lines(decode_source_bytes(raw)),
+    )
+
+
+def _join_lines_with_eof_newline(
+    lines: Sequence[str],
+    eof_newline: bool,
+    line_ending: str = "\n",
+) -> str:
+    """Joins newline-stripped `lines` with `line_ending`, appending one more when `eof_newline` is True."""
+    return choose(
+        bool(lines),
+        line_ending.join(lines) + choose(eof_newline, line_ending, ""),
+        "",
+    )
+
+
+def write_source_lines(
+    src_file: Path,
+    lines: Sequence[str],
+    eof_newline: bool,
+    line_ending: str,
+) -> bool:
+    """Atomically writes newline-stripped `lines` joined by `line_ending`, returning `False` on `OSError`.
+
+    A symlinked `src_file` is written through to its resolved target (never replaced by a regular file).
+    """
+    out_text = _join_lines_with_eof_newline(lines, eof_newline, line_ending)
+    target_file = branch(src_file.is_symlink(), src_file.resolve, lambda: src_file)
+    try:
+        write_file(target_file, out_text.encode("utf-8", errors=_SOURCE_TEXT_ERRORS))
+        return True
+    except OSError as exc:
+        logger.error(f"Failed to write patched file '{src_file.as_posix()}': {exc}")
+        return False
 
 
 @dataclass(frozen=True)
@@ -137,7 +245,7 @@ class _RawHunk:
 
 def _has_hunk_headers(patch_text: str) -> bool:
     """Returns True if a raw unified diff string contains at least one '@@' hunk header."""
-    return any(line.startswith("@@") for line in patch_text.splitlines())
+    return any(line.startswith("@@") for line in split_text_lines(patch_text).lines)
 
 
 def generate_install_git_patch(
@@ -202,7 +310,7 @@ def _step_parse_hunk_line(
     state: Tuple[List[_RawHunk], Optional[_RawHunk]],
     line: str,
 ) -> Tuple[List[_RawHunk], Optional[_RawHunk]]:
-    """Pure reducer step accumulating unified diff hunks from newline-stripped lines (`splitlines()`).
+    """Pure reducer step accumulating unified diff hunks from newline-stripped lines (`split_text_lines`).
 
     Pre-hunk Git headers ('diff --git', 'index', '---', '+++') are ignored while `cur` is None.
     Once inside a hunk ('@@ ... @@'), each newline-stripped `line` must start with:
@@ -292,7 +400,7 @@ def parse_unified_patch_hunks(
     # Parse the unified diff into a list of raw hunks, each represented as a tuple
     initial_state: Tuple[List[_RawHunk], Optional[_RawHunk]] = ([], None)
     raw_hunks, last_hunk = reduce(
-        _step_parse_hunk_line, patch_content.splitlines(), initial_state
+        _step_parse_hunk_line, split_text_lines(patch_content).lines, initial_state
     )
     all_hunks = [*raw_hunks, *(choose(last_hunk is not None, [last_hunk], []))]
     if not all_hunks or any(not h.is_count_valid for h in all_hunks):
@@ -352,16 +460,11 @@ def _check_patch_hunks_conflict(
     """Pure-Python conflict probe for a sequence of `CleanPatchHunk`s against `src_file`."""
     if not clean_hunks:
         return False
-    if not src_file.is_file():
+    src_text = read_source_text(src_file)
+    if src_text is None:
         return True
-    try:
-        src_text = src_file.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return True
-    src_has_eof_nl = src_text.endswith(("\n", "\r"))
-    src_lines = src_text.splitlines()
     return any(
-        not _check_hunk_matches(src_lines, hunk, src_has_eof_nl=src_has_eof_nl)
+        not _check_hunk_matches(src_text.lines, hunk, src_has_eof_nl=src_text.has_eof_newline)
         for hunk in clean_hunks
     )
 
@@ -372,8 +475,10 @@ def check_patch_conflicts(
 ) -> bool:
     """Determines whether applying `patch_content` to `src_file` has any conflicts.
 
-    Returns `True` immediately if `patch_content.has_conflict` or `patch_content.conflict_clusters`
-    is truthy; otherwise probes `patch_content.clean_hunks` in pure Python against `src_file`.
+    Returns `True` immediately if `patch_content.conflict_clusters` is non-empty, or if
+    `patch_content.has_conflict` is set without any `clean_hunks` to probe; otherwise probes
+    `patch_content.clean_hunks` in pure Python against `src_file` (missing, unreadable, or
+    binary files always conflict).
     """
     if patch_content.conflict_clusters or (
         patch_content.has_conflict and not patch_content.clean_hunks
@@ -459,25 +564,16 @@ def _apply_hunk_to_lines(
     return [*lines[:start_idx], *conflict_replacement, *lines[end_idx:]]
 
 
-def _join_lines_with_eof_newline(
-    lines: Sequence[str],
-    eof_newline: bool,
-) -> str:
-    """Joins newline-stripped `lines` and appends a trailing newline when `eof_newline` is True."""
-    return choose(
-        bool(lines),
-        "\n".join(lines) + choose(eof_newline, "\n", ""),
-        "",
-    )
-
-
 def _resolve_step1_eof_newline(
     src_lines: Sequence[str],
     last_hunk: CleanPatchHunk,
     src_has_eof_nl: bool,
 ) -> bool:
-    """Resolves the output file's trailing newline state after applying Step 1 `clean_hunks`."""
-    hunk_at_eof = last_hunk.t_end == len(src_lines)
+    """Resolves the output file's trailing newline state after applying Step 1 `clean_hunks`.
+
+    A last hunk reaching (or, when mismatched, overshooting) the end of `src_lines` owns the EOF state.
+    """
+    hunk_at_eof = last_hunk.t_end >= len(src_lines)
     last_hunk_active = hunk_at_eof and _check_hunk_matches(
         src_lines,
         last_hunk,
@@ -495,18 +591,17 @@ def _apply_step1_clean_hunks(
     clean_hunks: Sequence[CleanPatchHunk],
     accept_conflicts: bool = False,
 ) -> bool:
-    """Applies structured `CleanPatchHunk` slices to `src_file` in reverse order."""
+    """Applies structured `CleanPatchHunk` slices to `src_file` in reverse order.
+
+    Preserves the file's dominant line ending and writes atomically; returns `False` when `src_file`
+    is missing, unreadable, binary, unwritable, or a hunk mismatches with `accept_conflicts=False`.
+    """
     if not clean_hunks:
         return True
-    if not src_file.is_file():
-        return False
-    try:
-        src_text = src_file.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    src_text = read_source_text(src_file)
+    if src_text is None:
         return False
 
-    src_has_eof_nl = src_text.endswith(("\n", "\r"))
-    src_lines = src_text.splitlines()
     rev_hunks = list(reversed(clean_hunks))
     try:
         merged_lines = reduce(
@@ -514,25 +609,20 @@ def _apply_step1_clean_hunks(
                 cur_lines,
                 h,
                 accept_conflicts,
-                src_has_eof_nl=src_has_eof_nl,
+                src_has_eof_nl=src_text.has_eof_newline,
             ),
             rev_hunks,
-            src_lines,
+            list(src_text.lines),
         )
     except ValueError:
         return False
 
     final_eof_nl = _resolve_step1_eof_newline(
-        src_lines,
+        src_text.lines,
         clean_hunks[-1],
-        src_has_eof_nl,
+        src_text.has_eof_newline,
     )
-    out_text = _join_lines_with_eof_newline(merged_lines, final_eof_nl)
-    try:
-        src_file.write_text(out_text, encoding="utf-8")
-        return True
-    except OSError:
-        return False
+    return write_source_lines(src_file, merged_lines, final_eof_nl, src_text.line_ending)
 
 
 def _format_conflict_cluster_diff3(
@@ -570,24 +660,24 @@ def _apply_step2_conflict_clusters(
     src_file: Path,
     conflict_clusters: Sequence[ConflictCluster],
 ) -> bool:
-    """Injects Step 2 3-way conflict clusters onto `T_clean` (`src_file` after Step 1)."""
+    """Injects Step 2 3-way conflict clusters onto `T_clean` (`src_file` after Step 1).
+
+    Preserves the dominant line ending and returns `False` (instead of raising) on missing,
+    unreadable, binary, or unwritable files.
+    """
     if not conflict_clusters:
         return True
-    if not src_file.is_file():
+    t_clean = read_source_text(src_file)
+    if t_clean is None:
         return False
 
-    t_clean_text = src_file.read_text(encoding="utf-8", errors="replace")
-    has_eof_nl = t_clean_text.endswith(("\n", "\r"))
-    t_clean_lines = t_clean_text.splitlines()
-    merged_lines = splice_conflict_clusters_diff3(t_clean_lines, conflict_clusters)
+    merged_lines = splice_conflict_clusters_diff3(t_clean.lines, conflict_clusters)
     # step 2 always conflicts,
     # so always add a trailing newline if the last cluster touches EOF,
     # otherwise preserve the original EOF state
-    touches_eof = conflict_clusters[-1].t_clean_end == len(t_clean_lines)
-    final_eof_nl = choose(touches_eof, True, has_eof_nl)
-    out_text = _join_lines_with_eof_newline(merged_lines, final_eof_nl)
-    src_file.write_text(out_text, encoding="utf-8")
-    return True
+    touches_eof = conflict_clusters[-1].t_clean_end == len(t_clean.lines)
+    final_eof_nl = choose(touches_eof, True, t_clean.has_eof_newline)
+    return write_source_lines(src_file, merged_lines, final_eof_nl, t_clean.line_ending)
 
 
 def apply_source_patch(
@@ -609,7 +699,11 @@ def apply_source_patch(
     2. Step 2 (Conflict Clusters: `T_clean -> T_merged`):
        When `conflict_clusters` is non-empty and `accept_conflicts=True`, injects 3-way `diff3`
        conflict blocks (`<<<<<<<`, `|||||||`, `=======`, `>>>>>>>`) at `[t_clean_start, t_clean_end)`
-       in reverse cluster order so adjacent clean edits and conflict anchors never collide.
+       in a single forward `splice_spans` pass over disjoint, sorted clusters so adjacent clean
+       edits and conflict anchors never collide.
+
+    Both steps split lines only on `\\r\\n` / `\\n` / `\\r`, preserve the file's dominant line ending and
+    undecodable bytes, refuse binary files, and write atomically via `file_ops.write_file`.
     """
     if patch_content.has_conflict and not patch_content.has_changes:
         return False

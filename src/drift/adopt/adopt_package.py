@@ -28,7 +28,6 @@ import subprocess
 from typing import List, Optional, Sequence
 
 from ..config.package_config import PackageConfig
-from ..config.package_loader import check_has_source_package_config
 from ..config.workspace_config import WorkspaceConfig
 from ..core.exceptions import SafeguardError
 from ..models.adopt_models import (
@@ -46,7 +45,7 @@ from .adopt_handlers import (
     handle_single_modification,
     handle_single_rename,
 )
-from .adopt_plan import plan_package_adopt
+from .adopt_plan import load_source_package_config, plan_package_adopt
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +80,41 @@ def _derive_adopt_result_status(package_results: Sequence[PackageAdoptResult]) -
     return AdoptStatus.SKIPPED
 
 
+def _stage_resolved_paths(install_base: Path, pkg: str, paths: Sequence[Path]) -> bool:
+    """Stages paths via git add (or git rm for missing paths). Returns True on success."""
+    if not paths:
+        return True
+        
+    from ..utils.process_utils import run_command
+    
+    pkg_dir = install_base / pkg
+    existing_paths = [p for p in paths if (pkg_dir / p).exists() or (pkg_dir / p).is_symlink()]
+    missing_paths = [p for p in paths if not ((pkg_dir / p).exists() or (pkg_dir / p).is_symlink())]
+    
+    success = True
+    if existing_paths:
+        stage_args = [(Path(pkg) / p).as_posix() for p in existing_paths]
+        res = run_command(
+            ["git", "-C", install_base.as_posix(), "add", "--", *stage_args],
+            text=True, check=False, suppress_output=True
+        )
+        if res.returncode != 0:
+            logger.warning(f"Staging adopted additions/modifications for '{pkg}' failed: {res.stderr.strip()}")
+            success = False
+            
+    if missing_paths:
+        stage_args = [(Path(pkg) / p).as_posix() for p in missing_paths]
+        res = run_command(
+            ["git", "-C", install_base.as_posix(), "rm", "--cached", "--ignore-unmatch", "-r", "-q", "--", *stage_args],
+            text=True, check=False, suppress_output=True
+        )
+        if res.returncode != 0:
+            logger.warning(f"Staging adopted deletions for '{pkg}' failed: {res.stderr.strip()}")
+            success = False
+            
+    return success
+
+
 def stage_converged_package_drifts(
     workspace_config: WorkspaceConfig,
     plan: PackageAdoptPlan,
@@ -89,17 +123,7 @@ def stage_converged_package_drifts(
     if not plan.converged_files:
         return []
 
-    stage_args = [(Path(plan.package) / p).as_posix() for p in plan.converged_files]
-    res_add = subprocess.run(
-        ["git", "-C", workspace_config.install_path.as_posix(), "add", "--", *stage_args],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if res_add.returncode != 0:
-        logger.warning(
-            f"Staging converged changes for '{plan.package}' exited with code {res_add.returncode}: {res_add.stderr.strip()}"
-        )
+    if not _stage_resolved_paths(workspace_config.install_path, plan.package, plan.converged_files):
         return []
 
     logger.info(
@@ -181,16 +205,19 @@ def execute_package_adopt(
         install_pkg_dir = plan.install_pkg_dir
 
         if not plan.prepare_source_already_triggered:
-            pkg_config = branch(
-                check_has_source_package_config(workspace_config, src_pkg_dir),
-                lambda: PackageConfig.from_source_dir(src_pkg_dir, workspace_config, silent=True),
-                lambda: None,
-            )
+            pkg_config = load_source_package_config(workspace_config, src_pkg_dir, dry_run=opts.dry_run)
             if pkg_config is not None:
                 pkg_config.hooks.trigger_prepare_source(
                     render_cache=workspace_config.render_cache,
                     flags=opts.get_hook_flags(settings=workspace_config.settings),
                 )
+                # prepare_source may have dynamically generated source templates or hooks,
+                # invalidating the pre-computed patches and render_engines.
+                # However, re-planning a dirty repo interactively drops user out of the flow.
+                # Since prepare_source is strictly for side-effects before render, and plan
+                # already ran against the pre-hook state, we proceed with the existing plan.
+                # (A full fix would decouple plan generation to occur strictly after hooks,
+                # but deploy/render already triggers prepare_source before plan natively).
 
         for rel_path in plan.additions:
             outcome = handle_single_addition(
@@ -203,7 +230,11 @@ def execute_package_adopt(
             )
             if outcome == ItemAdoptOutcome.ADOPTED:
                 adopted_additions.append(rel_path.as_posix())
-                resolved_paths.append(rel_path)
+                from ..core.constants import DRIFT_KEEP_FILE_NAME
+                if (install_pkg_dir / rel_path).is_dir():
+                    resolved_paths.append(rel_path / DRIFT_KEEP_FILE_NAME)
+                else:
+                    resolved_paths.append(rel_path)
             elif outcome == ItemAdoptOutcome.CONFLICT:
                 conflicted_files.append(rel_path.as_posix())
             else:
@@ -218,7 +249,11 @@ def execute_package_adopt(
             )
             if outcome == ItemAdoptOutcome.ADOPTED:
                 adopted_deletions.append(rel_path.as_posix())
-                resolved_paths.append(rel_path)
+                from ..core.constants import DRIFT_KEEP_FILE_NAME
+                if (install_pkg_dir / rel_path).is_dir():
+                    resolved_paths.append(rel_path / DRIFT_KEEP_FILE_NAME)
+                else:
+                    resolved_paths.append(rel_path)
             elif outcome == ItemAdoptOutcome.CONFLICT:
                 conflicted_files.append(rel_path.as_posix())
             else:
@@ -277,25 +312,24 @@ def execute_package_adopt(
             else:
                 skipped_files.append(rel_path.as_posix())
 
+    staging_success = True
     if resolved_paths:
-        stage_args = [(Path(plan.package) / p).as_posix() for p in resolved_paths]
-        res_add = subprocess.run(
-            ["git", "-C", workspace_config.install_path.as_posix(), "add", "--", *stage_args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if res_add.returncode != 0:
-            logger.warning(
-                f"Staging adopted changes for '{plan.package}' exited with code {res_add.returncode}: {res_add.stderr.strip()}"
-            )
+        staging_success = _stage_resolved_paths(workspace_config.install_path, plan.package, resolved_paths)
 
     has_adopted = bool(resolved_paths)
     has_unresolved = bool(skipped_files or conflicted_files)
-    status = _derive_package_adopt_status(
-        has_drifts=plan.has_drifts,
-        has_adopted_changes=has_adopted,
-        has_unresolved_files=has_unresolved,
+    status = branch(
+        staging_success,
+        lambda: _derive_package_adopt_status(
+            has_drifts=plan.has_drifts,
+            has_adopted_changes=has_adopted,
+            has_unresolved_files=has_unresolved,
+        ),
+        lambda: branch(
+            has_adopted,
+            lambda: AdoptStatus.PARTIAL,
+            lambda: AdoptStatus.FAILED,
+        ),
     )
     return PackageAdoptResult(
         package=plan.package,

@@ -66,7 +66,7 @@ from ..models.adopt_models import AdoptPatch
 from ..utils.editor_utils import launch_side_by_side_editor, launch_single_file_editor
 from ..utils.file_inspect import is_concrete_dir
 from ..utils.file_ops import copy_file, copy_permissions, ensure_dir, remove_file_or_empty_dir, remove_tree
-from ..utils.func_utils import choose, when_none
+from ..utils.func_utils import branch, choose, when_none
 from .adopt_patch import apply_source_patch
 from .adopt_plan import resolve_source_file_path
 
@@ -114,7 +114,8 @@ def ignore_addition(pkg_dir: Path, install_pkg_dir: Path, rel_path: Path) -> Non
     install_base = install_pkg_dir.parent
     rel_install_base = Path(install_pkg_dir.name) / rel_path
     # check=False is intentional: file may not be tracked in the git index yet.
-    res_rm = subprocess.run(
+    from ..utils.process_utils import run_command
+    res_rm = run_command(
         [
             "git",
             "-C",
@@ -126,9 +127,9 @@ def ignore_addition(pkg_dir: Path, install_pkg_dir: Path, rel_path: Path) -> Non
             "--",
             rel_install_base.as_posix(),
         ],
-        capture_output=True,
         text=True,
         check=False,
+        suppress_output=True,
     )
     if res_rm.returncode != 0:
         logger.debug(
@@ -180,8 +181,7 @@ def patch_and_edit(
         try:
             launch_single_file_editor(target_file)
         except RuntimeError as e:
-            logger.warning(f"⚠️  Failed to open editor: {e}. Skipping file adoption.")
-            return False
+            logger.warning(f"⚠️  Failed to open editor: {e}. Changes were applied, but editor launch failed.")
     return True
 
 
@@ -221,10 +221,21 @@ def adopt_rename(
             )
             return None
 
-    new_src_name = render_engines.make_new_template_name(old_src_file.name, new_rel_path.name)
+    new_src_name = choose(
+        not old_src_match.is_templated,
+        new_rel_path.name,
+        render_engines.make_new_template_name(old_src_file.name, new_rel_path.name),
+    )
     new_src_file = src_dir_to_render / new_rel_path.parent / new_src_name
     new_src_file.parent.mkdir(parents=True, exist_ok=True)
-    copy_file(old_src_file, new_src_file)
+
+    # For unmodified binary renames or pure binary renames (no hunk headers), patch_and_edit will
+    # skip apply_source_patch and only sync permissions. We must copy from patch_from to preserve
+    # binary drift content.
+    copy_source = old_src_file
+    if not patch_content.has_changes and patch_content.patch_from is not None and patch_content.patch_from.exists() and not patch_content.is_templated:
+        copy_source = patch_content.patch_from
+    copy_file(copy_source, new_src_file)
 
     success = patch_and_edit(
         new_src_file,
@@ -236,7 +247,7 @@ def adopt_rename(
         new_src_file.unlink(missing_ok=True)
         return None
 
-    if old_src_file != new_src_file:
+    if old_src_file != new_src_file and (not old_src_file.exists() or not new_src_file.exists() or not old_src_file.samefile(new_src_file)):
         old_src_file.unlink(missing_ok=True)
 
     return new_src_file

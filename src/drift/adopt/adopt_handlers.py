@@ -555,8 +555,7 @@ def _prompt_rename_clean_interactive(
             try:
                 adopt_actions.launch_single_file_editor(new_src_file)
             except RuntimeError as e:
-                logger.warning(f"⚠️  Failed to open editor: {e}.")
-                return ItemAdoptOutcome.SKIPPED
+                logger.warning(f"⚠️  Failed to open editor: {e}. Rename was applied, but editor launch failed.")
         elif choice == "3":
             assert patch_from is not None
             return choose(
@@ -618,10 +617,9 @@ def _prompt_rename_conflict_interactive(
         if choice == "2":
             try:
                 adopt_actions.launch_single_file_editor(new_src_file)
-                return ItemAdoptOutcome.ADOPTED
             except RuntimeError as e:
-                logger.warning(f"⚠️  Failed to open editor: {e}. Skipping file adoption.")
-                return ItemAdoptOutcome.SKIPPED
+                logger.warning(f"⚠️  Failed to open editor: {e}. Rename was applied, but editor launch failed.")
+            return ItemAdoptOutcome.ADOPTED
         if choice == "3":
             assert patch_from is not None
             return choose(
@@ -761,7 +759,6 @@ def handle_modification_non_interactive(
             )
         patch_from = _require_patch_from(patch_content)
         copy_file(patch_from, src_file)
-        copy_permissions(patch_from, src_file)
         return ItemAdoptOutcome.ADOPTED
 
     if accept_conflicts:
@@ -849,13 +846,11 @@ def _prompt_static_modification_clean_interactive(
     if choice in ["1", "2"]:
         patch_from = _require_patch_from(patch_content)
         copy_file(patch_from, src_file)
-        copy_permissions(patch_from, src_file)
         if choice == "2":
             try:
                 adopt_actions.launch_single_file_editor(src_file)
             except RuntimeError as e:
-                logger.warning(f"⚠️  Failed to open editor: {e}.")
-                return ItemAdoptOutcome.SKIPPED
+                logger.warning(f"⚠️  Failed to open editor: {e}. Modifications were applied, but editor launch failed.")
         return ItemAdoptOutcome.ADOPTED
     if choice == "3":
         return choose(
