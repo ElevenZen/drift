@@ -695,7 +695,7 @@ def configure_package(context):
             no_cache=False,
         )
         self.assertEqual(res_warm.rendered_count, 0)
-        self.assertEqual(res_warm.skipped_count, 1)
+        self.assertEqual(res_warm.skipped_count, 2)
 
         # Pass 3 (Forced via no_cache=True): bypasses cache and re-renders both nodes (2)
         res_forced = render_hooks(

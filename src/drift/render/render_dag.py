@@ -14,27 +14,37 @@ Pipeline Architecture:
        - collect_node_subtree_hashes gathers active Merkle hashes (and nested
          subtree_hashes) from rendered EngineOutputFileNode.input_node trees so
          CachedNode preserves child lockfile hashes across warm cache hits.
+       - compute_dependency_fingerprint digests the non-source Merkle
+         dependencies (input_node, env_node, engine_node) of engine templates
+         so RenderCache rejects stale entries when any of them changes.
+       - _record_digested_hashes hashes a materialized output after writing,
+         attaching subtree_hashes and registering it in active_hashes and
+         RenderCache; dry-run (unmaterialized) outputs are never hashed so stale
+         on-disk bytes never mix with new dependency hashes.
 
     2. Polymorphic Leaf Artifact Digestion
        - IndependentFileNode: enforces 0o755 on expected_executable_src_paths
          (non-dry-run) and computes its Merkle hash.
        - StaticFileNode / EngineOutputFileNode: checks lockfile cache via
-         check_and_apply_cache, copies static files or compiles templates via
-         render_template_to_file with read-only context.env_impact.full_env()
-         (or None when engine_config.use_env is False, without mutating os.environ),
-         applies 0o755 for configured hooks before Merkle hashing, attaches
-         subtree_hashes (EngineOutputFileNode), and populates context.cache.
-       - DirectoryNode: checks cache, creates directory and touches .drift_keep
-         stub, tracks both directory and .drift_keep in rendered/skipped paths.
+         check_and_apply_cache, atomically copies static files via
+         file_ops.copy_file or compiles templates via render_template_to_file
+         with read-only context.env_impact.full_env() (or None when
+         engine_config.use_env is False, without mutating os.environ), applies
+         0o755 for configured hooks, then _record_digested_hashes.
+       - DirectoryNode: checks cache only while its .drift_keep stub exists,
+         creates directory and touches .drift_keep stub, tracks both directory
+         and .drift_keep in rendered/skipped paths.
        - CachedNode: reuses cached NodeHashes, preserves existing .drift_keep,
          propagates merkle_hash and subtree_hashes to active_hashes, and emits
-         SKIP_IDENTICAL.
+         SKIP_IDENTICAL (its optional engine input dependency is digested first
+         so intermediate inputs stay active for pruning).
 
     3. Phase 1 / 2 / 3 Root Container Digestion
        - PackageConfigNode (Phase 1): parses/merges dependency TOMLs, applies
          dynamic drift_package.py via apply_package_hook, interpolates variables
-         via resolve_and_interpolate_package_config, writes .drift/drift_package.toml
-         (or SKIP_IDENTICAL), prunes obsolete configs via prune_obsolete_config_files,
+         via resolve_and_interpolate_package_config, atomically writes
+         .drift/drift_package.toml via file_ops.write_file (or SKIP_IDENTICAL),
+         prunes obsolete configs via prune_obsolete_config_files,
          updates RenderBucket.CONFIG + saves lockfile, and constructs PackageConfig.
        - PackageHooksNode (Phase 2): hashes container, prunes obsolete hooks via
          prune_obsolete_hooks, updates RenderBucket.HOOKS, and saves lockfile.
@@ -44,12 +54,13 @@ Pipeline Architecture:
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
-    Layer 1: Logging, Executable Permission & Subtree Hash Helpers
-        _log_digested_action(action, context) -> None
+    Layer 1: Executable Permission, Subtree Hash & Fingerprint Helpers
         check_missing_executable_mode(path, expected_executable_paths) -> bool
         ensure_executable_mode(path, label) -> None
         _apply_executable_mode_if_configured(dst_path, context) -> None
         collect_node_subtree_hashes(node) -> Tuple[str, ...]
+        compute_dependency_fingerprint(deps) -> Optional[str]
+        _record_digested_hashes(node, context, materialized, cache_src_path) -> None
 
     Layer 2: Base & Primitive DAG Nodes
         Node, TextNode, JsonNode, PathNode, FileNode, UnknownPathNode,
@@ -68,11 +79,10 @@ from __future__ import annotations
 import json
 import logging
 import hashlib
-import shutil
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import FrozenSet, List, Optional, Any, Generic, Tuple, TypeVar, TYPE_CHECKING
+from typing import FrozenSet, List, Optional, Any, Generic, Sequence, Tuple, TypeVar, Union, TYPE_CHECKING
 
 _DstT = TypeVar("_DstT", bound=Optional[Path])
 _SrcT = TypeVar("_SrcT", bound=Optional[Path])
@@ -86,18 +96,10 @@ if TYPE_CHECKING:
     from .render_digester import DigestionContext
 
 from ..core.constants import PACKAGE_CONFIG_FILE_NAME
-from ..core.file_action import FileAction, NormalFileAction, FileActionType, format_action_line
+from ..core.file_action import NormalFileAction, FileActionType, format_action_line
+from ..utils.file_ops import copy_file, write_file
+from ..utils.func_utils import branch, choose, when_none, when_not_none
 from .render_cache import NodeHashes
-from ..utils.func_utils import branch, choose
-
-
-def _log_digested_action(action: FileAction, context: "DigestionContext") -> None:
-    """Logs action line using logger.debug when context.silent=True, or logger.info otherwise."""
-    line = format_action_line(action, drift_root=context.drift_root)
-    if context.silent:
-        logger.debug(line)
-    else:
-        logger.info(line)
 
 
 def check_missing_executable_mode(path: Path, expected_executable_paths: FrozenSet[Path]) -> bool:
@@ -140,8 +142,64 @@ def collect_node_subtree_hashes(node: "Node") -> Tuple[str, ...]:
     return tuple(dict.fromkeys((*own_active, *nested)))
 
 
+def compute_dependency_fingerprint(deps: Sequence[Optional["Node"]]) -> Optional[str]:
+    """Digests the merkle_hashes of positional optional dependencies into a RenderCache fingerprint.
+
+    Absent dependencies (`None`, e.g. no `input_file` or `use_env = false`) contribute a stable
+    placeholder so slot positions stay distinct. Returns None when any present dependency has an
+    unresolved merkle_hash (e.g. an input file that still needs digestion), signalling that the
+    cache cannot be consulted.
+    """
+    present: Tuple["Node", ...] = tuple(filter(None, deps))
+    if any(map(lambda dep: dep.merkle_hash is None, present)):
+        return None
+    tokens: Tuple[str, ...] = tuple(
+        map(lambda dep: when_none(when_not_none(dep, lambda n: n.merkle_hash), "-"), deps)
+    )
+    return hashlib.sha256("\0".join(tokens).encode("utf-8")).hexdigest()
+
+
+def _record_digested_hashes(
+    node: Union["FileNode[Any]", "DirectoryNode"],
+    context: "DigestionContext",
+    materialized: bool,
+    cache_src_path: Optional[Path],
+) -> None:
+    """Hashes a freshly materialized output and registers it in active_hashes and RenderCache.
+
+    Unmaterialized outputs (dry-run) keep `hashes = None`: hashing would mix stale on-disk
+    bytes with new dependency hashes and pollute active_hashes, the lockfile, and RenderCache.
+    """
+    from .render_hasher import compute_merkle_node_hash, format_hash_log
+
+    node.hashes = None
+    if not materialized:
+        logger.debug(
+            f"[Digest] {node.__class__.__name__} '{node.dst_path.as_posix()}': "
+            "dry-run output not materialized; hashes left unresolved."
+        )
+        return
+    m_h = compute_merkle_node_hash(node, package_render_dir=context.absolute_package_render_dir)
+    if node.hashes is not None:
+        node.hashes = replace(node.hashes, subtree_hashes=collect_node_subtree_hashes(node))
+    context.add_active_hash(m_h)
+    if node.hashes is not None:
+        for sub_h in node.hashes.subtree_hashes:  # type: ignore[reportGeneralTypeIssues]
+            context.add_active_hash(sub_h)
+    logger.debug(
+        f"[Digest] {node.__class__.__name__} '{node.dst_path.as_posix()}': "
+        f"own_hash={format_hash_log(node.own_hash)}, merkle_hash={format_hash_log(m_h)}."
+    )
+    context.cache.set(
+        node.dst_path,
+        node.hashes,
+        src_path=cache_src_path,
+        dependency_fingerprint=node.dependency_fingerprint,
+    )
+
+
 # =====================================================================
-# Layer 1: Node Definitions & Invariants
+# Layer 2: Base & Primitive DAG Nodes
 # =====================================================================
 
 @dataclass
@@ -159,6 +217,11 @@ class Node:
     @property
     def merkle_hash(self) -> Optional[str]:
         return self.hashes.merkle_hash if self.hashes else None
+
+    @property
+    def dependency_fingerprint(self) -> Optional[str]:
+        """RenderCache dependency fingerprint beyond the source path (None for non-engine nodes)."""
+        return None
 
     def digest(self, context: "DigestionContext") -> None:
         """Default digestion for leaf/dependency nodes."""
@@ -256,13 +319,12 @@ class StaticFileNode(FileNode[Path]):
 
     def digest(self, context: "DigestionContext") -> None:
         from .render_digester import check_and_apply_cache
-        from .render_hasher import compute_merkle_node_hash, format_hash_log
 
         if check_and_apply_cache(self, self.dst_path, context):
             return
 
         if not self.src_path.is_file():
-            raise FileNotFoundError(f"Static source file not found: {self.src_path}")
+            raise FileNotFoundError(f"Static source file not found: {self.src_path.as_posix()}")
 
         action_type = (
             FileActionType.UPDATE_COPY
@@ -275,26 +337,15 @@ class StaticFileNode(FileNode[Path]):
             dst_path=self.dst_path,
         )
         context.result.actions.append(action)
-        _log_digested_action(action, context)
+        context.log_action(action)
 
         if not context.dry_run:
-            self.dst_path.parent.mkdir(parents=True, exist_ok=True)
             if self.src_path != self.dst_path:
-                try:
-                    shutil.copy2(self.src_path, self.dst_path)
-                except shutil.SameFileError:
-                    pass
+                copy_file(self.src_path, self.dst_path)
             _apply_executable_mode_if_configured(self.dst_path, context)
 
-        self.hashes = None
-        m_h = compute_merkle_node_hash(self, package_render_dir=context.absolute_package_render_dir)
         context.result.rendered_paths.append(self.dst_path)
-        context.add_active_hash(m_h)
-        logger.debug(
-            f"[Digest] StaticFileNode '{self.dst_path}': own_hash={format_hash_log(self.own_hash)}, merkle_hash={format_hash_log(m_h)}."
-        )
-        if context.cache is not None:
-            context.cache.set(self.dst_path, self.hashes, src_path=self.src_path)
+        _record_digested_hashes(self, context, materialized=not context.dry_run, cache_src_path=self.src_path)
 
 
 @dataclass(init=False)
@@ -307,10 +358,10 @@ class DirectoryNode(PathNode[Path, Optional[Path]]):
     def digest(self, context: "DigestionContext") -> None:
         from ..core.constants import DRIFT_KEEP_FILE_NAME
         from .render_digester import check_and_apply_cache
-        from .render_hasher import compute_merkle_node_hash, format_hash_log
 
         keep_file = self.dst_path / DRIFT_KEEP_FILE_NAME
-        if check_and_apply_cache(self, self.dst_path, context):
+        # The lockfile hashes only directory path + mode, so a deleted .drift_keep stub must bypass the cache
+        if keep_file.is_file() and check_and_apply_cache(self, self.dst_path, context):
             context.result.skipped_paths.append(keep_file)
             return
 
@@ -324,31 +375,35 @@ class DirectoryNode(PathNode[Path, Optional[Path]]):
             dst_path=self.dst_path,
         )
         context.result.actions.append(action)
-        _log_digested_action(action, context)
+        context.log_action(action)
 
-        self.hashes = None
-        m_h = compute_merkle_node_hash(self, package_render_dir=context.absolute_package_render_dir)
         context.result.rendered_paths.append(self.dst_path)
         context.result.rendered_paths.append(keep_file)
-        context.add_active_hash(m_h)
-        logger.debug(
-            f"[Digest] DirectoryNode '{self.dst_path}': own_hash={format_hash_log(self.own_hash)}, merkle_hash={format_hash_log(m_h)}."
+        _record_digested_hashes(
+            self,
+            context,
+            materialized=not context.dry_run,
+            cache_src_path=when_none(self.src_path, self.dst_path),
         )
-        if context.cache is not None:
-            context.cache.set(self.dst_path, self.hashes, src_path=self.src_path or self.dst_path)
 
 
 @dataclass(init=False)
 class CachedNode(FileNode[Path]):
-    """Node representing an output already digested in the current run."""
+    """Node representing an output already digested in the current run.
+
+    `depends_on` optionally carries an engine template's expanded `input_node` so the
+    intermediate input artifact is still digested (and recorded as active for pruning)
+    on warm cache hits; the cached hashes themselves are never recomputed.
+    """
 
     def __init__(
         self,
         dst_path: Path,
         src_path: Path,
         hashes: Optional[NodeHashes] = None,
+        depends_on: Optional[List[Node]] = None,
     ):
-        super().__init__(dst_path=dst_path, src_path=src_path, hashes=hashes)
+        super().__init__(dst_path=dst_path, src_path=src_path, depends_on=depends_on, hashes=hashes)
 
     def digest(self, context: "DigestionContext") -> None:
         from ..core.constants import DRIFT_KEEP_FILE_NAME
@@ -397,9 +452,13 @@ class EngineOutputFileNode(FileNode[Path]):
         self.engine_node = engine_node
         self.engine_config = engine_config
 
+    @property
+    def dependency_fingerprint(self) -> Optional[str]:
+        """Fingerprint of the input file node, env projection, and engine definition merkle_hashes."""
+        return compute_dependency_fingerprint((self.input_node, self.env_node, self.engine_node))
+
     def digest(self, context: "DigestionContext") -> None:
         from .render_digester import check_and_apply_cache
-        from .render_hasher import compute_merkle_node_hash, format_hash_log
         from .render_core import render_template_to_file
 
         if check_and_apply_cache(self, self.dst_path, context):
@@ -407,13 +466,13 @@ class EngineOutputFileNode(FileNode[Path]):
 
         tmpl = self.src_path
         if not tmpl.is_file():
-            raise FileNotFoundError(f"Template source file not found: {tmpl}")
+            raise FileNotFoundError(f"Template source file not found: {tmpl.as_posix()}")
 
         dst = self.dst_path
         in_file = self.input_node.dst_path if isinstance(self.input_node, PathNode) and self.input_node.dst_path is not None else None
 
         if self.engine_config is None:
-            raise ValueError(f"EngineOutputFileNode for '{self.dst_path}' lacks engine_config")
+            raise ValueError(f"EngineOutputFileNode for '{self.dst_path.as_posix()}' lacks engine_config")
 
         action = NormalFileAction(
             action_type=FileActionType.RENDER_ITEM,
@@ -422,7 +481,7 @@ class EngineOutputFileNode(FileNode[Path]):
             reason=self.engine_config.name,
         )
         context.result.actions.append(action)
-        _log_digested_action(action, context)
+        context.log_action(action)
 
         if not context.dry_run:
             template_env = branch(
@@ -446,17 +505,8 @@ class EngineOutputFileNode(FileNode[Path]):
             )
             _apply_executable_mode_if_configured(dst, context)
 
-        self.hashes = None
-        m_h = compute_merkle_node_hash(self, package_render_dir=context.absolute_package_render_dir)
-        if self.hashes is not None:
-            self.hashes = replace(self.hashes, subtree_hashes=collect_node_subtree_hashes(self))
         context.result.rendered_paths.append(self.dst_path)
-        context.add_active_hash(m_h)
-        logger.debug(
-            f"[Digest] EngineOutputFileNode '{self.dst_path}': own_hash={format_hash_log(self.own_hash)}, merkle_hash={format_hash_log(m_h)} (engine={self.engine_config.name})."
-        )
-        if context.cache is not None:
-            context.cache.set(self.dst_path, self.hashes, src_path=tmpl)
+        _record_digested_hashes(self, context, materialized=not context.dry_run, cache_src_path=tmpl)
 
 
 @dataclass(init=False)
@@ -499,10 +549,8 @@ class PackageConfigNode(FileNode[Optional[Path]]):
         from ..core.exceptions import ConfigError
         from ..hooks.package_config_hook import apply_package_hook
         from ..utils.config_utils import parse_config_toml, parse_syntax_version
-        from ..utils.func_utils import when_none
         from ..utils.toml_utils import merge_toml, dump_toml
         from .render_digester import prune_obsolete_config_files
-        from .render_hasher import compute_merkle_node_hash, format_hash_log
         from .render_lock import RenderBucket
         
         # 1. Parse and merge TOMLs from resolved dependencies
@@ -531,7 +579,9 @@ class PackageConfigNode(FileNode[Optional[Path]]):
                         )
                     combined_dict = merge_toml(combined_dict, parsed_dep)
                 else:
-                    raise FileNotFoundError(f"Dependency output file not found: {dep.dst_path}")
+                    raise FileNotFoundError(
+                        f"Dependency output file not found: {when_not_none(dep.dst_path, lambda p: p.as_posix())}"
+                    )
 
         # 2. Dynamic Python package hook
         combined_dict, hook_path = apply_package_hook(
@@ -545,7 +595,7 @@ class PackageConfigNode(FileNode[Optional[Path]]):
         if not combined_dict:
             raise ConfigError(
                 f"Package configuration for '{self.package_dir.name}' is empty. "
-                f"At least one configuration file or package hook in '{self.package_dir}' must provide valid configuration."
+                f"At least one configuration file or package hook in '{self.package_dir.as_posix()}' must provide valid configuration."
             )
 
         # 3. Variable stitching & interpolation
@@ -574,25 +624,22 @@ class PackageConfigNode(FileNode[Optional[Path]]):
             dst_path=target_path,
         )
         context.result.actions.append(action)
-        _log_digested_action(action, context)
+        context.log_action(action)
 
         if not context.dry_run and not already_matched:
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(new_content, encoding="utf-8")
+            write_file(target_path, new_content)
 
-        # 5. Merkle hash calculation
-        self.hashes = None
-        m_h = compute_merkle_node_hash(self, package_render_dir=context.absolute_package_render_dir)
+        # 5. Merkle hash calculation (an already-matched target is materialized even on dry-run)
         if already_matched:
             context.result.skipped_paths.append(self.dst_path)
         else:
             context.result.rendered_paths.append(self.dst_path)
-        context.add_active_hash(m_h)
-        logger.debug(
-            f"[Digest] PackageConfigNode '{self.dst_path}': own_hash={format_hash_log(self.own_hash)}, merkle_hash={format_hash_log(m_h)}."
+        _record_digested_hashes(
+            self,
+            context,
+            materialized=already_matched or not context.dry_run,
+            cache_src_path=self.src_path,
         )
-        if context.cache is not None:
-            context.cache.set(self.dst_path, self.hashes, src_path=self.src_path)
 
         # 6. Prune obsolete configs
         pruned = prune_obsolete_config_files(context)

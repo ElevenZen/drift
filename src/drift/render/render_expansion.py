@@ -15,21 +15,23 @@ Pipeline Architecture:
        - expand_node_dependencies replaces UnknownPathNode entries via
          expand_unknown_path (memoized by translation-aware path_node_key and
          guarded against cycles via visiting_paths -> CyclicDependencyError).
-       - Directories route to create_node_for_dir (translate_path -> cache hit
-         CachedNode -> assert_no_render_collisions -> DirectoryNode).
+       - Directories route to create_node_for_dir (translate_path ->
+         assert_no_render_collisions -> cache hit CachedNode -> DirectoryNode).
        - Files route to create_node_for_file: matches filename suffix against
          ctx.render_engines, translates destination via translate_path, returns
-         IndependentFileNode if untranslated & non-template, rejects N:1
-         output collisions via assert_no_render_collisions (RenderCollisionError)
-         before checking process cache (bypassing cache if configured hooks
-         lack +x via check_missing_executable_mode), rejects template targets
-         matching .drift_ignore via assert_not_driftignore_template_target
-         (ConfigError), recursively expands engine.input_file via
-         derive_engine_input_context + expand_unknown_path (with visiting_engines
-         cycle detection), resolves per-engine env dependency via
-         ctx.resolve_env_node_for_engine (exact variable projection for internal
-         engines, None when use_env=False, shared env_node otherwise), and returns
-         EngineOutputFileNode or StaticFileNode.
+         IndependentFileNode if untranslated & non-template, and rejects N:1
+         output collisions via assert_no_render_collisions (RenderCollisionError).
+         Static files then consult the process cache (_lookup_cached_hashes,
+         bypassed if configured hooks lack +x via check_missing_executable_mode)
+         before returning StaticFileNode. Templates first run every invariant
+         check and dependency expansion — assert_not_driftignore_template_target
+         (ConfigError), _expand_engine_input (derive_engine_input_context +
+         expand_unknown_path with visiting_engines cycle detection), engine
+         node, and ctx.resolve_env_node_for_engine (exact variable projection
+         for internal engines, None when use_env=False, shared env_node
+         otherwise) — and only then consult the cache keyed by
+         compute_dependency_fingerprint(input, env, engine), returning
+         CachedNode (depending on input_node) or EngineOutputFileNode.
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -39,8 +41,10 @@ Layers (ordered bottom-up by dependency):
         translate_path(path, translation_map) -> Path
         assert_no_render_collisions(dst_path, src_path, collision_map, package_name) -> None
         assert_not_driftignore_template_target(dst_path, file_path, package_name, package_render_dir) -> None
+        _lookup_cached_hashes(dst_path, src_path, ctx, dependency_fingerprint) -> Optional[NodeHashes]
 
     Layer 2: Recursive AST Node Factory & Expansion
+        _expand_engine_input(engine, ctx) -> Optional[Node]
         create_node_for_file(file_path, ctx) -> Node
         create_node_for_dir(dir_path, ctx) -> Node
         expand_unknown_path(path, ctx) -> Node
@@ -77,7 +81,7 @@ from ..core.exceptions import RenderCollisionError, ConfigError, CyclicDependenc
 from ..utils.env_utils import canonical_env_key, extract_var_refs, prepare_env_lookup
 from ..utils.func_utils import branch, choose, when_none, when_not_none
 from ..utils.path_utils import encode_dot_prefix, to_relative_posix
-from .render_cache import RenderCache
+from .render_cache import NodeHashes, RenderCache
 from .render_dag import (
     Node,
     JsonNode,
@@ -88,6 +92,7 @@ from .render_dag import (
     CachedNode,
     EngineOutputFileNode,
     check_missing_executable_mode,
+    compute_dependency_fingerprint,
 )
 
 
@@ -286,9 +291,47 @@ def assert_not_driftignore_template_target(
         )
 
 
+def _lookup_cached_hashes(
+    dst_path: Path,
+    src_path: Path,
+    ctx: ExpansionContext,
+    dependency_fingerprint: Optional[str] = None,
+) -> Optional[NodeHashes]:
+    """Queries the process-level RenderCache, bypassing it when a configured hook source/output lacks +x."""
+    has_missing_exec_bit = (
+        check_missing_executable_mode(dst_path, ctx.expected_executable_dst_paths)
+        or check_missing_executable_mode(src_path, ctx.expected_executable_src_paths)
+    )
+    return branch(
+        has_missing_exec_bit,
+        lambda: None,
+        lambda: ctx.cache.get(dst_path, src_path=src_path, dependency_fingerprint=dependency_fingerprint),
+    )
+
+
+def _expand_engine_input(engine: "RenderEngineConfig", ctx: ExpansionContext) -> Optional[Node]:
+    """Recursively expands engine.input_file (if declared), raising CyclicDependencyError on engine input cycles."""
+    if engine.input_file is None:
+        return None
+    if engine.name in ctx.visiting_engines:
+        cycle_str = " -> ".join(ctx.visiting_engines + [engine.name])
+        raise CyclicDependencyError(
+            f"Cyclic dependency detected: render engine inputs form a cycle: {cycle_str}."
+        )
+    ctx.visiting_engines.append(engine.name)
+    try:
+        return expand_unknown_path(engine.input_file, ctx.derive_engine_input_context())
+    finally:
+        ctx.visiting_engines.pop()
+
+
 def create_node_for_file(file_path: Path, ctx: ExpansionContext) -> Node:
     """Creates a concrete Node for a file path based on running cache, engine matching,
     path translation, and collision detection.
+
+    Every invariant check (collisions, `.drift_ignore` template targets, engine input cycles)
+    runs before the RenderCache is consulted so warm-cache runs cannot mask newly introduced
+    configuration errors.
     """
     # 1. Determine stripped path by matching engine suffix strictly against the filename (never ancestor folders)
     engine = branch(
@@ -313,58 +356,51 @@ def create_node_for_file(file_path: Path, ctx: ExpansionContext) -> Node:
     assert_no_render_collisions(dst_path, file_path, ctx.collision_map, ctx.package_name)
     ctx.collision_map[dst_path] = file_path
 
-    # 5. Check process-level running cache for the translated dst_path (bypassing if configured hook lacks +x)
-    has_missing_exec_bit = (
-        check_missing_executable_mode(dst_path, ctx.expected_executable_dst_paths)
-        or check_missing_executable_mode(file_path, ctx.expected_executable_src_paths)
-    )
-    cached_hashes = branch(
-        has_missing_exec_bit,
-        lambda: None,
-        lambda: ctx.cache.get(dst_path, src_path=file_path),
-    )
-    if cached_hashes is not None:
-        return CachedNode(dst_path, src_path=file_path, hashes=cached_hashes)
-
-    if engine:
-        assert_not_driftignore_template_target(dst_path, file_path, ctx.package_name, ctx.package_render_dir)
-        # Recursively expand input template if engine declares an input_file
-        input_node: Optional[Node] = None
-        if engine.input_file is not None:
-            if engine.name in ctx.visiting_engines:
-                cycle_str = " -> ".join(ctx.visiting_engines + [engine.name])
-                raise CyclicDependencyError(
-                    f"Cyclic dependency detected: render engine inputs form a cycle: {cycle_str}."
-                )
-            ctx.visiting_engines.append(engine.name)
-            try:
-                input_ctx = ctx.derive_engine_input_context()
-                input_node = expand_unknown_path(engine.input_file, input_ctx)
-            finally:
-                ctx.visiting_engines.pop()
-        template_node = IndependentFileNode(file_path)
-        engine_node = ctx.get_engine_node(engine)
-        resolved_env_node = ctx.resolve_env_node_for_engine(engine, file_path)
-
-        return EngineOutputFileNode(
-            dst_path=dst_path,
-            input_node=input_node,
-            template_node=template_node,
-            env_node=resolved_env_node,
-            engine_node=engine_node,
-            engine_config=engine,
-        )
-    else:
+    # 5. Static files: the source stat fingerprint fully determines the cached output
+    if engine is None:
+        cached_static = _lookup_cached_hashes(dst_path, file_path, ctx)
+        if cached_static is not None:
+            return CachedNode(dst_path, src_path=file_path, hashes=cached_static)
         return StaticFileNode(dst_path=dst_path, src_path=file_path)
+
+    # 6. Templates: validate targets and expand every dependency before consulting the cache
+    assert_not_driftignore_template_target(dst_path, file_path, ctx.package_name, ctx.package_render_dir)
+    input_node = _expand_engine_input(engine, ctx)
+    engine_node = ctx.get_engine_node(engine)
+    resolved_env_node = ctx.resolve_env_node_for_engine(engine, file_path)
+
+    # 7. Cache hit requires matching engine/env/input dependency hashes (None when the input still needs digestion)
+    fingerprint = compute_dependency_fingerprint((input_node, resolved_env_node, engine_node))
+    cached_template = branch(
+        fingerprint is None,
+        lambda: None,
+        lambda: _lookup_cached_hashes(dst_path, file_path, ctx, dependency_fingerprint=fingerprint),
+    )
+    if cached_template is not None:
+        return CachedNode(
+            dst_path,
+            src_path=file_path,
+            hashes=cached_template,
+            depends_on=list(filter(None, (input_node,))),
+        )
+    return EngineOutputFileNode(
+        dst_path=dst_path,
+        input_node=input_node,
+        template_node=IndependentFileNode(file_path),
+        env_node=resolved_env_node,
+        engine_node=engine_node,
+        engine_config=engine,
+    )
 
 
 def create_node_for_dir(dir_path: Path, ctx: ExpansionContext) -> Node:
+    """Creates a DirectoryNode (or CachedNode on a valid cache hit) after collision detection."""
     dst_path = translate_path(dir_path, ctx.path_translation)
+    assert_no_render_collisions(dst_path, dir_path, ctx.collision_map, ctx.package_name)
+    ctx.collision_map[dst_path] = dir_path
     cached_hashes = ctx.cache.get(dst_path, src_path=dir_path)
     if cached_hashes is not None:
         return CachedNode(dst_path, src_path=dir_path, hashes=cached_hashes)
-    assert_no_render_collisions(dst_path, dir_path, ctx.collision_map, ctx.package_name)
-    ctx.collision_map[dst_path] = dir_path
     return DirectoryNode(dst_path=dst_path, src_path=dir_path)
 
 

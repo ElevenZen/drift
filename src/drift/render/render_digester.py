@@ -15,19 +15,30 @@ Pipeline Architecture:
          output lacks executable bits (check_missing_executable_mode).
        - Queries context.lockfile.check_lockfile_matches; on hit, attaches
          collect_node_subtree_hashes(node) onto NodeHashes.subtree_hashes,
-         updates context.result.skipped_paths, active_hashes, context.cache,
-         and appends SKIP_IDENTICAL.
+         updates context.result.skipped_paths, active_hashes, context.cache
+         (with node.dependency_fingerprint), and appends SKIP_IDENTICAL.
 
     3. Phase-Scoped Obsolete Pruning
+       - _list_prune_candidates(root): enumerates files, symlinks, and empty
+         directories under root (DirMode.ONLY_EMPTY_DIR) without descending
+         into child symlinks (a symlinked root itself is still resolved), so
+         pruning never deletes inside external symlink targets.
+       - _prune_obsolete_entries(candidates, active_set, stop_dir, dry_run,
+         log_action): unlinks obsolete files and (broken) symlinks and removes
+         empty directories, logging each DELETE_ITEM.
        - prune_obsolete_config_files(context): prunes unrendered
          drift_package[.local].toml across .drift/, .drift/render/, and
          .drift/render/package/.
        - prune_obsolete_hooks(context): prunes obsolete scripts and empty
-         directories under .drift/hooks/ via _prune_obsolete_entries.
+         directories under .drift/hooks/.
        - prune_obsolete_payload_files(context): prunes obsolete payload files
-         and empty directories via list_folder_paths(DirMode.ONLY_EMPTY_DIR)
-         and _prune_obsolete_entries while shielding .drift/ via
+         and empty directories while shielding .drift/ via
          is_drift_internal_path.
+       - prune_obsolete_render_inputs(package_render_dir, active_paths, dry_run,
+         log_action): cross-phase pruning of unreferenced intermediate engine
+         inputs under .drift/render/workspace/ and .drift/render/package/
+         (invoked by render_package after Phase 3 with the union of all
+         phase active paths).
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -40,10 +51,12 @@ Layers (ordered bottom-up by dependency):
         DigestionContext (execution flags, env_impact, hash_file,
         log_action, save_lockfile, add_active_hash)
         check_and_apply_cache(node, target_path, context) -> bool
-        _prune_obsolete_entries(candidates, active_set, stop_dir, context) -> List[Path]
+        _list_prune_candidates(root) -> List[Path]
+        _prune_obsolete_entries(candidates, active_set, stop_dir, dry_run, log_action) -> List[Path]
         prune_obsolete_config_files(context) -> List[Path]
         prune_obsolete_hooks(context) -> List[Path]
         prune_obsolete_payload_files(context) -> List[Path]
+        prune_obsolete_render_inputs(package_render_dir, active_paths, dry_run, log_action) -> List[Path]
 
     Layer 3: Top-Level Graph Digester & Orchestrator
         topological_sort_nodes(root_node) -> List[Node]
@@ -55,8 +68,9 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
+from itertools import chain
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +78,7 @@ from ..core.constants import (
     DRIFT_INTERNAL_DIR_NAME,
     DRIFT_INTERNAL_RENDER_DIR_NAME,
     DRIFT_INTERNAL_PACKAGE_INPUT_DIR_NAME,
+    DRIFT_INTERNAL_WORKSPACE_INPUT_DIR_NAME,
     DRIFT_INTERNAL_HOOKS_DIR_NAME,
     PACKAGE_CONFIG_FILE_NAME,
     PACKAGE_CONFIG_LOCAL_FILE_NAME,
@@ -149,7 +164,7 @@ class DigestionContext:
 
     drift_root: Path
     package_name: str
-    # relative path to package render directory (e.g., "src/my_package/.drift/render/") or absolute path for external render directories
+    # package render directory (e.g. "render/<pkg>/"), relative to drift_root or absolute
     package_render_dir: Path
     lockfile: RenderLockfile
     bucket: RenderBucket
@@ -218,12 +233,13 @@ def check_and_apply_cache(
 
     Returns True if cache hit (skipped), False if execution/generation is needed.
     """
+    target_posix = target_path.as_posix()
     if context.force:
-        logger.debug(f"[Cache] Force bypass (context.force=True) for '{target_path}'.")
+        logger.debug(f"[Cache] Force bypass (context.force=True) for '{target_posix}'.")
         return False
 
     if check_missing_executable_mode(target_path, context.expected_executable_dst_paths):
-        logger.debug(f"[Cache] Executable permission missing for configured hook '{target_path}'; forcing update.")
+        logger.debug(f"[Cache] Executable permission missing for configured hook '{target_posix}'; forcing update.")
         return False
 
     cached = context.lockfile.check_lockfile_matches(
@@ -239,15 +255,20 @@ def check_and_apply_cache(
         context.result.skipped_paths.append(target_path)
         context.add_active_hash(enriched.merkle_hash)
         src_path = getattr(node, "src_path", None)
-        if context.cache is not None:
-            context.cache.set(target_path, enriched, src_path=src_path)
+        context.cache.set(
+            target_path,
+            enriched,
+            src_path=src_path,
+            dependency_fingerprint=node.dependency_fingerprint,
+        )
 
+        # Only engine-rendered templates carry an engine name; static files and directories have no reason
         engine_name = getattr(getattr(node, "engine_config", None), "name", None)
         action = NormalFileAction(
             action_type=FileActionType.SKIP_IDENTICAL,
             src_path=src_path or target_path,
             dst_path=target_path,
-            reason=engine_name or "<unnamed engine>",
+            reason=when_none(engine_name, ""),
         )
         context.result.actions.append(action)
         from .render_hasher import format_hash_log
@@ -257,10 +278,10 @@ def check_and_apply_cache(
                 drift_root=context.drift_root,
             )
         )
-        logger.debug(f"[Cache] Cache HIT for '{target_path}': merkle_hash={format_hash_log(cached.merkle_hash)}.")
+        logger.debug(f"[Cache] Cache HIT for '{target_posix}': merkle_hash={format_hash_log(cached.merkle_hash)}.")
         return True
 
-    logger.debug(f"[Cache] Cache MISS for '{target_path}' (bucket={context.bucket.value}).")
+    logger.debug(f"[Cache] Cache MISS for '{target_posix}' (bucket={context.bucket.value}).")
     return False
 
 
@@ -294,29 +315,48 @@ def prune_obsolete_config_files(context: DigestionContext) -> List[Path]:
     return sorted(pruned)
 
 
+def _list_prune_candidates(root: Path) -> List[Path]:
+    """Lists files, symlinks, and empty directories under root (prefixed by root) for pruning.
+
+    Child symlinks are returned as leaves and never traversed, so pruning cannot delete files
+    inside external symlink targets; the root itself is resolved first so symlinked roots
+    (e.g. macOS `/var -> /private/var`) are still enumerated.
+    """
+    return list_folder_paths(
+        root.resolve(),
+        base_rel=root,
+        resolve_symlinks=False,
+        dir_mode=DirMode.ONLY_EMPTY_DIR,
+    )
+
+
 def _prune_obsolete_entries(
     candidates: Sequence[Path],
     active_set: Set[Path],
     stop_dir: Path,
-    context: DigestionContext,
+    dry_run: bool,
+    log_action: Callable[[FileAction], None],
 ) -> List[Path]:
-    """Deletes obsolete files and empty directories from `candidates` not in `active_set`, logging each action."""
+    """Deletes obsolete files, (broken) symlinks, and empty directories from `candidates` not in `active_set`.
+
+    Symlinks are unlinked without dereferencing; each pruned entry is logged as DELETE_ITEM.
+    """
     pruned: List[Path] = []
     for cand in reversed(candidates):
         if cand in active_set:
             continue
-        if cand.is_file():
-            if not context.dry_run:
+        if cand.is_symlink() or cand.is_file():
+            if not dry_run:
                 cand.unlink()
                 prune_empty_parents(cand.parent, stop_dir)
-            context.log_action(NormalFileAction(action_type=FileActionType.DELETE_ITEM, dst_path=cand))
-            pruned.append(cand)
         elif cand.is_dir():
-            if not context.dry_run and not any(cand.iterdir()):
+            if not dry_run and not any(cand.iterdir()):
                 cand.rmdir()
                 prune_empty_parents(cand.parent, stop_dir)
-            context.log_action(NormalFileAction(action_type=FileActionType.DELETE_ITEM, dst_path=cand))
-            pruned.append(cand)
+        else:
+            continue
+        log_action(NormalFileAction(action_type=FileActionType.DELETE_ITEM, dst_path=cand))
+        pruned.append(cand)
     return sorted(pruned)
 
 
@@ -325,8 +365,13 @@ def prune_obsolete_hooks(context: DigestionContext) -> List[Path]:
     hooks_dir = context.absolute_package_render_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_HOOKS_DIR_NAME
     if not hooks_dir.is_dir():
         return []
-    candidates = list_folder_paths(hooks_dir, base_rel=hooks_dir, dir_mode=DirMode.ONLY_EMPTY_DIR)
-    return _prune_obsolete_entries(candidates, set(context.result.active_paths), hooks_dir, context)
+    return _prune_obsolete_entries(
+        _list_prune_candidates(hooks_dir),
+        set(context.result.active_paths),
+        hooks_dir,
+        context.dry_run,
+        context.log_action,
+    )
 
 
 def prune_obsolete_payload_files(context: DigestionContext) -> List[Path]:
@@ -334,11 +379,49 @@ def prune_obsolete_payload_files(context: DigestionContext) -> List[Path]:
     disk_pkg = context.absolute_package_render_dir
     if not disk_pkg.is_dir():
         return []
-    candidates = list_folder_paths(disk_pkg, base_rel=disk_pkg, dir_mode=DirMode.ONLY_EMPTY_DIR)
     payload_candidates: Tuple[Path, ...] = tuple(
-        filter(lambda cand: not is_drift_internal_path(cand, disk_pkg), candidates)
+        filter(lambda cand: not is_drift_internal_path(cand, disk_pkg), _list_prune_candidates(disk_pkg))
     )
-    return _prune_obsolete_entries(payload_candidates, set(context.result.active_paths), disk_pkg, context)
+    return _prune_obsolete_entries(
+        payload_candidates,
+        set(context.result.active_paths),
+        disk_pkg,
+        context.dry_run,
+        context.log_action,
+    )
+
+
+def prune_obsolete_render_inputs(
+    package_render_dir: Path,
+    active_paths: Iterable[Path],
+    dry_run: bool,
+    log_action: Callable[[FileAction], None],
+) -> List[Path]:
+    """Prunes intermediate engine inputs under .drift/render/{workspace,package}/ absent from `active_paths`.
+
+    Engine input files are shared across phases (a Phase 2 hook template and a Phase 3 payload
+    template may consume the same `input_file`), so callers must pass the union of every phase's
+    active paths (`DigestionResult.active_paths`) to avoid deleting inputs owned by another phase.
+    """
+    render_internal = package_render_dir / DRIFT_INTERNAL_DIR_NAME / DRIFT_INTERNAL_RENDER_DIR_NAME
+    input_roots: Tuple[Path, ...] = tuple(
+        filter(
+            Path.is_dir,
+            (
+                render_internal / DRIFT_INTERNAL_WORKSPACE_INPUT_DIR_NAME,
+                render_internal / DRIFT_INTERNAL_PACKAGE_INPUT_DIR_NAME,
+            ),
+        )
+    )
+    active_set: Set[Path] = set(active_paths)
+    return sorted(chain.from_iterable(
+        map(
+            lambda root: _prune_obsolete_entries(
+                _list_prune_candidates(root), active_set, root, dry_run, log_action
+            ),
+            input_roots,
+        )
+    ))
 
 
 # =====================================================================

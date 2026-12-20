@@ -11,8 +11,9 @@ Pipeline Architecture:
          an empty RenderLockfile when missing, malformed, or carrying a missing/
          mismatched `syntax_version`.
        - Serializes deterministically via to_json_text() (`syntax_version = 1`
-         and sorted hash lists) and writes atomically via temp file + os.replace,
-         skipping disk writes when existing content is identical.
+         and sorted hash lists) and writes atomically via file_ops.write_file
+         (unique temp file + os.replace), skipping disk writes when existing
+         content is identical.
 
     2. Bucket Updates & Merkle Cache Matching
        - get_bucket_hashes and update_bucket_hashes (delegating to
@@ -20,8 +21,9 @@ Pipeline Architecture:
          isolate Phase 1, Phase 2, and Phase 3 active hash sets.
        - check_lockfile_matches(bucket, node, drift_root, package_render_dir)
          hashes FileNode or DirectoryNode on disk relative to package_render_dir,
-         combines resolved dependency hashes into a candidate Merkle hash, and
-         returns NodeHashes on bucket membership hit (or None on miss).
+         combines resolved dependency hashes into a candidate Merkle hash via
+         the shared render_hasher.combine_merkle_hash formula, and returns
+         NodeHashes on bucket membership hit (or None on miss).
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -39,7 +41,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -55,6 +56,9 @@ from ..core.constants import (
     RENDER_LOCK_FILE_NAME,
     SYNTAX_VERSION_KEY,
 )
+
+from ..utils.file_ops import write_file
+from ..utils.func_utils import choose
 
 logger = logging.getLogger(__name__)
 
@@ -146,17 +150,7 @@ class RenderLockfile:
             except OSError:
                 pass
 
-        temp_path = internal_dir / f".{RENDER_LOCK_FILE_NAME}.tmp.{os.getpid()}"
-        try:
-            temp_path.write_text(json_text, encoding="utf-8")
-            os.replace(temp_path, lock_path)
-        except Exception:
-            if temp_path.exists():
-                try:
-                    temp_path.unlink()
-                except OSError:
-                    pass
-            raise
+        write_file(lock_path, json_text)
 
     def get_bucket_hashes(self, bucket: RenderBucket) -> Set[str]:
         """Returns the set of hashes for the specified bucket."""
@@ -202,85 +196,53 @@ class RenderLockfile:
     ) -> Optional[NodeHashes]:
         """Checks if a node matches the recorded lockfile Merkle hash for the bucket.
 
+        Hashes the FileNode / DirectoryNode output on disk and combines it with resolved
+        dependency hashes via the shared `combine_merkle_hash` formula.
         Returns NodeHashes(own_hash, merkle_hash) on a cache hit.
-        Returns None if missing on disk, unhashable, or not in the lockfile bucket.
+        Returns None if missing on disk, unhashable, dependencies unresolved, or not in the lockfile bucket.
         """
         from .render_cache import NodeHashes
-        from .render_hasher import hash_file_disk, hash_directory_disk, hash_text, format_hash_log
+        from .render_hasher import (
+            combine_merkle_hash,
+            describe_unresolved_dependencies,
+            format_hash_log,
+            hash_directory_disk,
+            hash_file_disk,
+        )
         from .render_dag import FileNode, DirectoryNode
 
-        if isinstance(node, FileNode):
-            disk_path = drift_root / node.dst_path
-            if not disk_path.is_file():
-                logger.debug(
-                    f"[Lockfile] MISS for '{node.dst_path}': file not found on disk at '{disk_path}'."
-                )
-                return None
-            own_h = hash_file_disk(disk_path, package_render_dir=package_render_dir)
-            if own_h is None:
-                logger.debug(
-                    f"[Lockfile] MISS for '{node.dst_path}': failed to compute own_hash (package_render_dir='{package_render_dir}')."
-                )
-                return None
-            unresolved = [
-                getattr(d, "dst_path", getattr(d, "src_path", getattr(d, "value", str(d))))
-                for d in node.depends_on
-                if d.merkle_hash is None
-            ]
-            if unresolved:
-                logger.debug(
-                    f"[Lockfile] MISS for '{node.dst_path}': dependency merkle_hash unresolved: {unresolved}."
-                )
-                return None
-            dep_hashes = [d.merkle_hash for d in node.depends_on if d.merkle_hash is not None]
-            dep_str = ":".join(dep_hashes)
-            candidate_m = (
-                hash_text(f"{node.__class__.__name__}:{own_h}:{dep_str}")
-                if dep_str
-                else hash_text(f"{node.__class__.__name__}:{own_h}")
-            )
-            bucket_hashes = self.get_bucket_hashes(bucket)
-            if candidate_m in bucket_hashes:
-                logger.debug(
-                    f"[Lockfile] HIT for '{node.dst_path}' in bucket '{bucket.value}': cand={format_hash_log(candidate_m)}."
-                )
-                return NodeHashes(own_hash=own_h, merkle_hash=candidate_m)
-            sample_hashes = [format_hash_log(h) for h in sorted(list(bucket_hashes))[:5]]
+        if not isinstance(node, (FileNode, DirectoryNode)):
+            return None
+        is_dir_node = isinstance(node, DirectoryNode)
+        label = choose(is_dir_node, "directory ", "")
+        disk_path = drift_root / node.dst_path
+        dst_posix = node.dst_path.as_posix()
+        if not choose(is_dir_node, disk_path.is_dir, disk_path.is_file)():
+            logger.debug(f"[Lockfile] MISS for {label}'{dst_posix}': not found on disk at '{disk_path.as_posix()}'.")
+            return None
+        own_h = choose(is_dir_node, hash_directory_disk, hash_file_disk)(disk_path, package_render_dir=package_render_dir)
+        if own_h is None:
+            logger.debug(f"[Lockfile] MISS for {label}'{dst_posix}': failed to compute own_hash.")
+            return None
+        candidate_m = combine_merkle_hash(node, own_h)
+        if candidate_m is None:
             logger.debug(
-                f"[Lockfile] MISS for '{node.dst_path}' in bucket '{bucket.value}': "
-                f"cand={format_hash_log(candidate_m)} not in bucket (sample={sample_hashes}). "
-                f"(own_h={format_hash_log(own_h)}, dep_str={format_hash_log(dep_str)}, package_render_dir='{package_render_dir}')."
+                f"[Lockfile] MISS for {label}'{dst_posix}': dependency merkle_hash unresolved: "
+                f"{list(describe_unresolved_dependencies(node))}."
             )
             return None
-
-        elif isinstance(node, DirectoryNode):
-            disk_path = drift_root / node.dst_path
-            if not disk_path.is_dir():
-                logger.debug(
-                    f"[Lockfile] MISS for directory '{node.dst_path}': directory not found on disk at '{disk_path}'."
-                )
-                return None
-            own_h = hash_directory_disk(disk_path, package_render_dir=package_render_dir)
-            if own_h is None:
-                logger.debug(
-                    f"[Lockfile] MISS for directory '{node.dst_path}': failed to compute own_hash."
-                )
-                return None
-            candidate_m = hash_text(f"DirectoryNode:{own_h}")
-            bucket_hashes = self.get_bucket_hashes(bucket)
-            if candidate_m in bucket_hashes:
-                logger.debug(
-                    f"[Lockfile] HIT for directory '{node.dst_path}' in bucket '{bucket.value}': cand={format_hash_log(candidate_m)}."
-                )
-                return NodeHashes(own_hash=own_h, merkle_hash=candidate_m)
-            sample_hashes = [format_hash_log(h) for h in sorted(list(bucket_hashes))[:5]]
+        bucket_hashes = self.get_bucket_hashes(bucket)
+        if candidate_m in bucket_hashes:
             logger.debug(
-                f"[Lockfile] MISS for directory '{node.dst_path}' in bucket '{bucket.value}': "
-                f"cand={format_hash_log(candidate_m)} not in bucket (sample={sample_hashes}). "
-                f"(own_h={format_hash_log(own_h)}, package_render_dir='{package_render_dir}')."
+                f"[Lockfile] HIT for {label}'{dst_posix}' in bucket '{bucket.value}': cand={format_hash_log(candidate_m)}."
             )
-            return None
-
+            return NodeHashes(own_hash=own_h, merkle_hash=candidate_m)
+        sample_hashes = list(map(format_hash_log, sorted(bucket_hashes)[:5]))
+        logger.debug(
+            f"[Lockfile] MISS for {label}'{dst_posix}' in bucket '{bucket.value}': "
+            f"cand={format_hash_log(candidate_m)} not in bucket (sample={sample_hashes}) "
+            f"(own_h={format_hash_log(own_h)})."
+        )
         return None
 
     def contains_hash(self, hash_str: Optional[str]) -> bool:

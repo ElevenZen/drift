@@ -132,8 +132,8 @@ def _is_renderable_payload_item(
         )
         return False
 
-    # 3. Skip root .drift_ignore (already handled by handle_driftignore_file)
-    if rel.name in DRIFT_IGNORE_FILE_NAME_LIST:
+    # 3. Skip root .drift_ignore
+    if len(rel.parts) == 1 and rel.name in DRIFT_IGNORE_FILE_NAME_LIST:
         return False
 
     # 4. Skip drift_hooks/ (handled in Phase 2) and .drift/ internal directory if present
@@ -162,10 +162,11 @@ def build_phase3_payload_dag(
         dir_mode=DirMode.ONLY_EMPTY_DIR,
         ignore_junk_files=True,
     )
-    payload_items = filter(
+    payload_items = list(filter(
         lambda item: _is_renderable_payload_item(item, src_dir_to_render, pkg_config),
         all_items,
-    )
+    ))
+
     return build_package_dag(
         root_cls=PackagePayloadNode,
         items=payload_items,
@@ -208,18 +209,13 @@ def merge_render_actions(*action_groups: Sequence[FileAction]) -> List[FileActio
     all_items = tuple(chain.from_iterable(action_groups))
     passthru_actions = tuple(filter(lambda a: a.dst_path is None, all_items))
     path_actions = filter(lambda a: a.dst_path is not None, all_items)
-    merged_by_dst: Dict[Path, FileAction] = reduce(
-        lambda acc, act: {
-            **acc,
-            act.dst_path: branch(  # type: ignore[dict-item]
-                act.dst_path in acc,
-                lambda: _merge_render_action_pair(acc[act.dst_path], act),  # type: ignore[index]
-                lambda: act,
-            ),
-        },
-        path_actions,
-        {},
-    )
+    merged_by_dst: Dict[Path, FileAction] = {}
+    for act in path_actions:
+        assert act.dst_path is not None
+        if act.dst_path in merged_by_dst:
+            merged_by_dst[act.dst_path] = _merge_render_action_pair(merged_by_dst[act.dst_path], act)
+        else:
+            merged_by_dst[act.dst_path] = act
     return [*passthru_actions, *merged_by_dst.values()]
 
 
@@ -545,20 +541,42 @@ def render_package(
         resolved_hook_flags=hook_flags,
     )
 
+    from .render_digester import prune_obsolete_render_inputs
+    pruned_inputs = prune_obsolete_render_inputs(
+        real_render_pkg_dir,
+        active_paths=chain(
+            phase1_final_res.active_paths,
+            phase2_final_res.active_paths,
+            phase3_res.active_paths,
+        ),
+        dry_run=opts.dry_run,
+        log_action=lambda a: _log_render_control_action(a, drift_root=workspace_config.drift_root, silent=opts.silent),
+    )
+    phase3_res.pruned_paths.extend(pruned_inputs)
+    phase3_res.actions.extend(
+        NormalFileAction(action_type=FileActionType.DELETE_ITEM, dst_path=p)
+        for p in pruned_inputs
+    )
+
     final_lockfile = RenderLockfile(
         config_hashes=set(phase1_final_res.updated_lockfile.config_hashes),
         hook_hashes=set(phase2_final_res.updated_lockfile.hook_hashes),
         payload_hashes=set(phase3_res.updated_lockfile.payload_hashes),
     )
-    has_unmaterialized_dry_run_nodes = opts.dry_run and any(
-        not p.exists()
-        for p in (*phase1_final_res.rendered_paths, *phase2_final_res.rendered_paths, *phase3_res.rendered_paths)
+    has_unmaterialized_dry_run_nodes = opts.dry_run and bool(
+        phase1_final_res.rendered_paths
+        or phase1_final_res.pruned_paths
+        or phase2_final_res.rendered_paths
+        or phase2_final_res.pruned_paths
+        or phase3_res.rendered_paths
+        or phase3_res.pruned_paths
     )
     lock_unchanged = (
         initial_lock_text is not None
         and not has_unmaterialized_dry_run_nodes
         and final_lockfile.to_json_text() == initial_lock_text
     )
+
     lock_action = NormalFileAction(
         action_type=choose(lock_unchanged, FileActionType.SKIP_IDENTICAL, FileActionType.WRITE_CACHE),
         src_path=lock_path,

@@ -873,7 +873,7 @@ class TestRenderActionLogging(unittest.TestCase):
                     indep = node.depends_on[0]
                     compute_merkle_node_hash(indep)
 
-                    with self.assertLogs("drift.render.render_dag", level="INFO") as cm:
+                    with self.assertLogs("drift.render.render_digester", level="INFO") as cm:
                         node.digest(ctx)
                     self.assertTrue(any("➕ [CREATE_COPY]" in log and "static.txt" in log for log in cm.output))
                     self.assertTrue(any(a.action_type == FileActionType.CREATE_COPY for a in ctx.result.actions))
@@ -919,7 +919,7 @@ class TestRenderActionLogging(unittest.TestCase):
                     dir_node = DirectoryNode(dst_path=target_dir)
 
                     # 1. Directory does not exist -> created -> logs at INFO
-                    with self.assertLogs("drift.render.render_dag", level="INFO") as cm:
+                    with self.assertLogs("drift.render.render_digester", level="INFO") as cm:
                         dir_node.digest(ctx)
                     self.assertTrue(any("📁 [ENSURE_DIR]" in log for log in cm.output))
                     self.assertTrue(target_dir.is_dir())
@@ -936,7 +936,7 @@ class TestRenderActionLogging(unittest.TestCase):
                         cache=RenderCache(),
                         force=True,
                     )
-                    with self.assertLogs("drift.render.render_dag", level="DEBUG") as cm_debug:
+                    with self.assertLogs("drift.render.render_digester", level="DEBUG") as cm_debug:
                         dir_node.digest(ctx_force)
                     self.assertTrue(any("📁 [ENSURE_DIR]" in log for log in cm_debug.output))
         finally:

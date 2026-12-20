@@ -2638,7 +2638,7 @@ command = "drift_hooks/inspect_stage.sh"
         #    and removed custom hook in src/ still runs from install/ while failing under --from source
         (pkg_dir / PACKAGE_CONFIG_FILE_NAME).write_text(
             f'[package]\nname = "pkg_custom_tiers"\ntarget_directory = "{self.target_dir.as_posix()}"\n'
-            '[hooks.custom.src_only_new]\ntier = "source"\ncommand = "drift_hooks/inspect_stage.sh"\n',
+            '[env.override]\nCUSTOM_MSG = "hello_custom"\n\n[hooks.custom.src_only_new]\ntier = "source"\ncommand = "drift_hooks/inspect_stage.sh"\n',
             encoding="utf-8",
         )
         with self.assertRaises(ConfigError) as cm_unrendered:

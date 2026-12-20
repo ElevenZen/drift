@@ -379,7 +379,7 @@ def _execute_load_package_config_dag(
     from ..render.render_digester import DigestionContext, digest_render_dag
     from ..render.render_lock import RenderLockfile, RenderBucket
 
-    src_prefix = workspace_config.source_path / pkg_name
+    src_prefix = package_dir
     dst_prefix = (
         pkg_render_dir
         / DRIFT_INTERNAL_DIR_NAME

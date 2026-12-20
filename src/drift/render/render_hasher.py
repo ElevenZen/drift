@@ -16,9 +16,12 @@ Pipeline Architecture:
     2. Node & Merkle Hash Assembly
        - compute_node_own_hash dispatches by Node subtype to existing own_hash,
          hash_directory_disk, hash_file_disk, or hash_text.
-       - compute_merkle_node_hash combines a node's class name, own_hash, and
-         resolved prerequisite merkle_hashes into NodeHashes (returning None if
-         own_hash or any dependency hash is unresolved).
+       - combine_merkle_hash joins a node's class name, own_hash, and resolved
+         prerequisite merkle_hashes (shared with RenderLockfile.check_lockfile_matches
+         so cache probes and post-digest hashing use one formula), reporting
+         unresolved prerequisites via describe_unresolved_dependencies.
+       - compute_merkle_node_hash populates NodeHashes via combine_merkle_hash
+         (returning None if own_hash or any dependency hash is unresolved).
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -31,6 +34,8 @@ Layers (ordered bottom-up by dependency):
 
     Layer 2: Node Hashing & Merkle Invariants
         compute_node_own_hash(node, package_render_dir) -> Optional[str]
+        describe_unresolved_dependencies(node) -> Tuple[str, ...]
+        combine_merkle_hash(node, own_hash) -> Optional[str]
         compute_merkle_node_hash(node, package_render_dir) -> Optional[str]
 ===============================================================================
 """
@@ -40,10 +45,11 @@ from __future__ import annotations
 import hashlib
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
+from ..utils.func_utils import when_none, when_not_none
 from ..utils.path_utils import to_relative_posix
 from .render_dag import (
     Node,
@@ -152,6 +158,28 @@ def compute_node_own_hash(node: Node, package_render_dir: Optional[Path] = None)
         return hash_text(node.value)
 
 
+def describe_unresolved_dependencies(node: Node) -> Tuple[str, ...]:
+    """Returns display labels (POSIX dst/src path or node value) of prerequisites whose merkle_hash is unresolved."""
+    def _label(dep: Node) -> str:
+        path = when_none(getattr(dep, "dst_path", None), lambda: getattr(dep, "src_path", None))
+        return when_none(when_not_none(path, lambda p: p.as_posix()), dep.value)
+
+    return tuple(map(_label, filter(lambda dep: dep.merkle_hash is None, node.depends_on)))
+
+
+def combine_merkle_hash(node: Node, own_hash: str) -> Optional[str]:
+    """Combines node class name, own_hash, and resolved prerequisite merkle_hashes into a Merkle hash.
+
+    Shared by `compute_merkle_node_hash` (post-digest) and `RenderLockfile.check_lockfile_matches`
+    (pre-digest cache probe) so both evaluate the identical formula. Returns None when any
+    prerequisite merkle_hash is unresolved.
+    """
+    if describe_unresolved_dependencies(node):
+        return None
+    dep_hashes: Tuple[str, ...] = tuple(filter(None, map(lambda dep: dep.merkle_hash, node.depends_on)))
+    return hash_text(":".join((node.__class__.__name__, own_hash, *dep_hashes)))
+
+
 def compute_merkle_node_hash(node: Node, package_render_dir: Optional[Path] = None) -> Optional[str]:
     """Computes and populates NodeHashes for a given Node using its dependencies.
 
@@ -161,7 +189,6 @@ def compute_merkle_node_hash(node: Node, package_render_dir: Optional[Path] = No
     if node.merkle_hash is not None:
         return node.merkle_hash
 
-    from ..utils.func_utils import branch, when_none
     from .render_cache import NodeHashes
 
     own_h = when_none(node.own_hash, lambda: compute_node_own_hash(node, package_render_dir=package_render_dir))
@@ -169,29 +196,15 @@ def compute_merkle_node_hash(node: Node, package_render_dir: Optional[Path] = No
         node.hashes = NodeHashes(own_hash=None, merkle_hash=None)
         logger.debug(
             f"[Merkle Hash] Failed to resolve own_hash for {node.__class__.__name__} "
-            f"(value='{getattr(node, 'dst_path', getattr(node, 'src_path', node.value))}')."
+            f"(value='{node.value}')."
         )
         return None
 
-    unresolved = [
-        getattr(d, "dst_path", getattr(d, "src_path", getattr(d, "value", str(d))))
-        for d in node.depends_on
-        if d.merkle_hash is None
-    ]
-    if unresolved:
-        node.hashes = NodeHashes(own_hash=own_h, merkle_hash=None)
+    m_hash = combine_merkle_hash(node, own_h)
+    node.hashes = NodeHashes(own_hash=own_h, merkle_hash=m_hash)
+    if m_hash is None:
         logger.debug(
             f"[Merkle Hash] Failed for {node.__class__.__name__} "
-            f"('{getattr(node, 'dst_path', node.value)}'): unresolved deps {unresolved}."
+            f"('{node.value}'): unresolved deps {list(describe_unresolved_dependencies(node))}."
         )
-        return None
-
-    dep_hashes = [dep.merkle_hash for dep in node.depends_on if dep.merkle_hash is not None]
-    m_hash = branch(
-        not dep_hashes,
-        lambda: hash_text(f"{node.__class__.__name__}:{own_h}"),
-        lambda: hash_text(f"{node.__class__.__name__}:{own_h}:{':'.join(dep_hashes)}"),
-    )
-
-    node.hashes = NodeHashes(own_hash=own_h, merkle_hash=m_hash)
     return m_hash

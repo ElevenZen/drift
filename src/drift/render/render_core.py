@@ -44,6 +44,7 @@ import shutil
 import logging
 import subprocess
 from pathlib import Path
+import re
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Type
 
 from ..config.render_engine_config import RenderEngineConfig
@@ -206,7 +207,11 @@ def render_template(
             input_file_path_override=input_file_path,
         ).as_posix()
         cmd = list(map(
-                lambda token: token.replace("%i", resolved_input_posix).replace("%s", template_posix),
+                lambda token: re.sub(
+                    r"%[is]",
+                    lambda m: resolved_input_posix if m.group(0) == "%i" else template_posix,
+                    token,
+                ),
                 engine_config.render_command,
             ))
     else:
@@ -281,9 +286,13 @@ def render_template_to_file(
         mask_env_keys=mask_env_keys,
     )
 
-    output_file_path.parent.mkdir(parents=True, exist_ok=True)
-    output_file_path.write_text(rendered_content, encoding="utf-8")
+    from ..utils.file_ops import write_file
     try:
-        shutil.copymode(template_file_path, output_file_path)
+        mode = template_file_path.stat().st_mode & 0o777
     except OSError as exc:
-        logger.debug(f"Failed to copy permissions from '{template_file_path}' to '{output_file_path}': {exc}")
+        mode = None
+        logger.debug(
+            f"Failed to read permissions from '{template_file_path.as_posix()}' "
+            f"for '{output_file_path.as_posix()}': {exc}"
+        )
+    write_file(output_file_path, rendered_content, permission=mode)
