@@ -220,7 +220,7 @@ class PackageInstallContext:
         )
         backup_pkg_dir = workspace_config.backup_path / pkg
         pkg_state = state_registry.packages.get(pkg)
-        is_first_time = pkg_state is None or (pkg_state.last_deployed is None and pkg_state.state != "installed")
+        is_first_time = not state_registry.check_has_been_deployed(pkg)
         has_pending_state = pkg_state is not None and pkg_state.state != "installed"
         ignore_handler = DriftIgnore.load_from_dir(install_pkg_dir, is_source=False)
         install_method = metadata.get_install_method()

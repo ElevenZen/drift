@@ -11,7 +11,7 @@ Pipeline Architecture:
               and resolves hook flags via opts.get_hook_flags
             - Package Discovery & Selection (filter_install_packages_by_target)
             - Metadata Resolution (PackageConfig.from_install_dir) & enable_install filter
-            - Pre-flight Readiness (assert_packages_install_ready [Layer 3], full_universe_deps=None):
+            - Pre-flight Readiness (assert_packages_install_ready [Layer 3], full_universe_deps=None, check_conflicts=True):
                 * assert_packages_install_dirs_exist
                 * assert_packages_not_in_midway_state (if not force)
                 * assert_packages_target_dirs_valid (absolute & outside drift_root)
@@ -35,9 +35,9 @@ Pipeline Architecture:
                 execute_package_install [Layer 2] (standalone single-pkg entry: install_one_package [Layer 2])
                     * Skips cleanly when plan.can_skip is True
                     * execute_package_install_impl [Layer 2]:
-                        - clear_package_wal & state_registry.set_package_state("installing") & save
-                        - trigger_pre_install / trigger_pre_update (non-fatal HookExecutionError reverts
-                          state_registry to removed/installed without rollback and re-raises)
+                        - clear_package_wal, capture previous_state, state_registry.set_package_state("installing") & save
+                        - trigger_pre_install / trigger_pre_update (non-fatal HookExecutionError restores the
+                          captured previous_state via state_registry.restore_package_state without rollback and re-raises)
                         - state_registry.sync_deployed_files & save (pre-delivery crash manifest)
                         - execute_package_actions [Layer 1] (clear_package_wal -> execute_delivery_actions)
                         - trigger_post_install / trigger_post_update (non-fatal HookExecutionError still
@@ -181,7 +181,7 @@ def plan_package_install(
                 action_type=FileActionType.INFO_MESSAGE,
                 reason=(
                     f"🔄 [MIGRATE] Target directory for package '{context.pkg_name}' changed: "
-                    f"'{target_migrated_from}' -> '{context.target_dir}'. Undeploying from previous location."
+                    f"'{target_migrated_from.as_posix()}' -> '{context.target_dir.as_posix()}'. Undeploying from previous location."
                 ),
             )
         )
@@ -281,6 +281,9 @@ def execute_package_install_impl(
     action_verb = choose(context.is_first_time, "Installing", "Updating")
     logger.info(f"🚀 {action_verb} package '{context.pkg_name}'...")
     clear_package_wal(context.backup_pkg_dir, sudo=context.sudo)
+    # Capture the pre-transaction state so a non-fatal pre-hook failure can restore it verbatim
+    # (e.g. 'staged' packages must stay 'staged' rather than being marked 'installed' or dropped).
+    previous_state = state_registry.get_package_state(context.pkg_name)
     state_registry.set_package_state(context.pkg_name, "installing")
     state_registry.save()
 
@@ -292,10 +295,7 @@ def execute_package_install_impl(
             context.hooks.trigger_pre_update(flags=hook_flags)
     except HookExecutionError as e:
         if not e.is_fatal:
-            if context.is_first_time:
-                state_registry.packages.pop(context.pkg_name, None)
-            else:
-                state_registry.set_package_state(context.pkg_name, "installed")
+            state_registry.restore_package_state(context.pkg_name, previous_state)
             state_registry.save()
             logger.error(f"❌ Pre-install hook '{e.hook_name}' failed for package '{context.pkg_name}'. Installation stopped (no rollback needed).")
         raise
@@ -466,6 +466,7 @@ def assert_packages_install_ready(
     state_registry: StateRegistry,
     force: bool = False,
     full_universe_deps: Optional[Mapping[str, PackageDependencies]] = None,
+    check_conflicts: bool = True,
 ) -> None:
     """Pre-flight checks for permissions, lifecycle hook scripts, and cross-package file conflicts before deployment.
 
@@ -503,12 +504,13 @@ def assert_packages_install_ready(
         assert_packages_hooks_exist(active_packages, will_install_payload=True)
 
     # 6. Audit cross-package destination collisions
-    assert_no_cross_package_conflicts(
-        workspace_config=workspace_config,
-        discovered_packages=discovered_list,
-        pkg_metadata_map=pkg_metadata_map,
-        state_registry=state_registry,
-    )
+    if check_conflicts:
+        assert_no_cross_package_conflicts(
+            workspace_config=workspace_config,
+            discovered_packages=discovered_list,
+            pkg_metadata_map=pkg_metadata_map,
+            state_registry=state_registry,
+        )
 
     # 7. Package dependency DAG validation (skipped if None)
     if full_universe_deps is not None:

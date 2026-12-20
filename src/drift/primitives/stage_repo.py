@@ -220,13 +220,6 @@ def stage_modified_packages(
     if not packages_to_stage:
         return
 
-    # 1. Check sudo privilege ONLY if any package with actual changes requires sudo
-    sudo_pkgs: Tuple[str, ...] = tuple(
-        map(lambda p: p.package, filter(lambda p: pkg_metadata[p.package].package.sudo, packages_to_stage))
-    )
-    if sudo_pkgs:
-        assert_can_escalate(sudo_pkgs, operation="staging")
-
     # 2. Set state of packages with changes to "staging" before staging to prevent partial staging issues
     for p in packages_to_stage:
         state_registry.set_package_state(p.package, "staging")

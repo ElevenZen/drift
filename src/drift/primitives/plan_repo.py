@@ -121,6 +121,7 @@ logger = logging.getLogger(__name__)
 # =====================================================================
 
 def check_midway_states(
+    workspace_config: WorkspaceConfig,
     discovered_pkgs: Sequence[str],
     state_registry: StateRegistry,
     force: bool,
@@ -128,19 +129,17 @@ def check_midway_states(
     """Inspects state registry and returns mapping of package name to error message for midway states."""
     if force:
         return {}
+        
+    errors = {}
+    
     midway_pkgs = state_registry.get_midway_packages(target_packages=discovered_pkgs)
-    return dict(
-        starmap(
-            lambda pkg, state: (
-                pkg,
-                (
-                    f"Package '{pkg}' is in midway transaction state '{state}'. "
-                    f"Run 'drift rollback {pkg}' or pass '--force'."
-                ),
-            ),
-            midway_pkgs,
+    for pkg, state in midway_pkgs:
+        errors[pkg] = (
+            f"Package '{pkg}' is in midway transaction state '{state}'. "
+            f"Run 'drift rollback {pkg}' or pass '--force'."
         )
-    )
+        
+    return errors
 
 
 def load_source_package_metadata(
@@ -276,6 +275,7 @@ def execute_plan_stage_phase(
     packages_order: Sequence[str],
     pkg_metadata: Dict[str, PackageConfig],
     render_errors: Mapping[str, str],
+    state_registry: StateRegistry,
     skipped_pkgs: FrozenSet[str] = frozenset(),
 ) -> Tuple[Dict[str, PackageStagePlan], Dict[str, str]]:
     """Diffs rendered packages in canonical `render/` against canonical `install/`."""
@@ -289,6 +289,8 @@ def execute_plan_stage_phase(
             packages_order,
         )
     )
+    
+
 
     def _plan_single_stage(pkg: str) -> Tuple[str, PackageStagePlan, Optional[str]]:
         try:
@@ -348,16 +350,6 @@ def execute_plan_install_phase(
     if not eligible_pkgs:
         return {}, {}, global_errors
 
-    # Gate hook existence validation strictly on --no-hooks (not --with-hooks) so default
-    # `drift plan` catches missing hook scripts and binaries just like live `drift deploy`.
-    hook_flags = resolve_options_hook_flags(
-        options.flags,
-        settings=workspace_config.settings,
-        dry_run=True,
-        no_cache=options.no_cache,
-        fallback_no_hooks=options.no_hooks,
-    )
-
     # Point install_directory at canonical render/ while preserving install_path_mask
     # so host delivery planning inspects freshly rendered payloads without touching install/.
     install_workspace_config = workspace_config.with_install_sandbox(
@@ -380,7 +372,7 @@ def execute_plan_install_phase(
     install_metadata_map: Dict[str, PackageConfig] = dict(
         starmap(
             lambda pkg, resolved, _err: (pkg, resolved),  # type: ignore[misc]
-            star_filter(lambda _pkg, resolved, _err: resolved is not None, meta_results),
+            star_filter(lambda _pkg, resolved, _err: resolved is not None and resolved.package.enable_install, meta_results),
         )
     )
     meta_errors: Dict[str, str] = dict(
@@ -392,6 +384,16 @@ def execute_plan_install_phase(
     ready_pkgs = list(filter(install_metadata_map.__contains__, eligible_pkgs))
     if not ready_pkgs:
         return {}, meta_errors, global_errors
+
+    # Gate hook existence validation strictly on --no-hooks (not --with-hooks) so default
+    # `drift plan` catches missing hook scripts and binaries just like live `drift deploy`.
+    hook_flags = resolve_options_hook_flags(
+        options.flags,
+        settings=workspace_config.settings,
+        dry_run=True,
+        no_cache=options.no_cache,
+        fallback_no_hooks=options.no_hooks,
+    )
 
     # 0. Post-skip required dependency verification (catches required dependencies skipped at Phase 1)
     if skipped_pkgs and not (options.force or options.no_deps):
@@ -430,6 +432,7 @@ def execute_plan_install_phase(
                 state_registry=state_registry,
                 force=options.force,
                 full_universe_deps=None,
+                check_conflicts=False,
             )
             context = PackageInstallContext.from_package(
                 workspace_config=install_workspace_config,
@@ -486,6 +489,9 @@ def assemble_package_deploy_preview(
 ) -> PackageDeployPreview:
     """Assembles a PackageDeployPreview for a single package from Phase 0 audit and Phase 1-3 results."""
     error_msg = midway_error or render_error or stage_error or install_error
+    if not error_msg and reverse_sync_plan is not None and reverse_sync_plan.status == "FAILED":
+        error_msg = reverse_sync_plan.error_message or "Reverse sync inspection failed."
+
     error_obj: Optional[Exception] = RuntimeError(error_msg) if error_msg else None
 
     drift_warning: Optional[str] = None
@@ -574,7 +580,7 @@ def preview_deploy(
     state_registry: StateRegistry = load_state_registry(install_base / STATE_REGISTRY_FILE_NAME)
 
     # 2. Check for midway transaction states if not force
-    midway_errors = check_midway_states(discovered_pkgs, state_registry, force=opts.force)
+    midway_errors = check_midway_states(workspace_config, discovered_pkgs, state_registry, force=opts.force)
 
     # 3. Load package configurations from source (dry_run=True isolates compilation from render/)
     pkg_metadata = load_source_package_metadata(workspace_config, discovered_pkgs)
@@ -619,13 +625,23 @@ def preview_deploy(
     )
 
     # Phase 2: Staging Planning (canonical render/ -> canonical install/)
-    stage_plans, stage_errors = execute_plan_stage_phase(
-        workspace_config=workspace_config,
-        packages_order=packages_install_order,
-        pkg_metadata=pkg_metadata,
-        render_errors=render_errors,
-        skipped_pkgs=skipped_render_pkgs,
-    )
+    try:
+        stage_plans, stage_errors = execute_plan_stage_phase(
+            workspace_config=workspace_config,
+            packages_order=packages_install_order,
+            pkg_metadata=pkg_metadata,
+            render_errors=render_errors,
+            state_registry=state_registry,
+            skipped_pkgs=skipped_render_pkgs,
+        )
+    except Exception as e:
+        return WorkspaceDeployPreview(
+            command=command_name,
+            status="FAILED",
+            packages_install_order=packages_install_order,
+            package_previews={},
+            global_errors=[e],
+        )
 
     # Phase 3: Physical Install Planning (via install_path_mask pointing at canonical render/)
     install_plans, install_errors, install_global_errors = execute_plan_install_phase(

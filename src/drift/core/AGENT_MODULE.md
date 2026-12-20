@@ -81,6 +81,7 @@
   * `load_state_registry(filepath: Path) -> StateRegistry`, `save_state_registry(registry: StateRegistry) -> None` (writes `syntax_version = 1` + sorted escaped TOML), `load_head_state_registry(install_base: Path) -> StateRegistry` (parses `git show HEAD:state.toml`).
   * `.set_package_state(pkg, state, last_deployed=None)`, `.sync_deployed_files(pkg, target_directory, install_method, deployable_files=(), sudo=False)`, `.remove_package(pkg)`, `.check_has_been_deployed(pkg) -> bool`, `.check_is_never_installed_staged(pkg) -> bool`.
   * `.get_target_migrated_from(pkg, current_target) -> Optional[Path]`, `.build_destination_ownership_map(exclude_packages=None) -> Dict[Path, str]`.
+  * `.restore_package_state(pkg, previous_state) -> None`
   * `.get_rollback_eligible_packages(target_packages=None, install_base=None) -> List[Tuple[str, str]]`.
 * `check_is_package_uncommitted_in_install(pkg: str, state_registry: StateRegistry, install_base: Path, head_registry: Optional[StateRegistry] = None) -> bool`: Returns `True` iff `pkg` is `"installed"`, `install/<pkg>` exists on disk, and `install/<pkg>` has uncommitted Git changes or `pkg` is absent from `HEAD:state.toml`.
 * `check_is_package_rollback_eligible(pkg: str, state_registry: StateRegistry, install_base: Optional[Path] = None, head_registry: Optional[StateRegistry] = None) -> bool`: Returns `True` iff `install/<pkg>` exists and `pkg` is in `ROLLBACK_ELIGIBLE_STATES` or `check_is_package_uncommitted_in_install` is `True`.

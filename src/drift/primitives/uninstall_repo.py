@@ -234,7 +234,7 @@ def clean_up_package_directories(context: PackageUninstallContext) -> None:
             logger.warning(f"   Failed to clean up install directory {context.install_pkg_dir}: {e}")
 
     clear_package_wal(context.backup_pkg_dir, sudo=context.sudo)
-    prune_empty_parents(context.backup_pkg_dir, context.backup_pkg_dir.parent)
+    prune_empty_parents(context.backup_pkg_dir, context.backup_pkg_dir.parent, sudo=context.sudo)
 
 
 # =====================================================================
@@ -556,7 +556,7 @@ def uninstall_one_package(
                 if a.src_path and a.src_path.exists():
                     # Preserve sudo: backups from sudo packages can be root-owned in backup/<pkg>/overwritten/.
                     remove_tree(a.src_path, context.sudo)
-            prune_empty_parents(backup_overwritten, context.backup_pkg_dir)
+            prune_empty_parents(backup_overwritten, context.backup_pkg_dir, sudo=context.sudo)
 
         # 4. Post-uninstall hook (load_envs-gated via PackageHooks.trigger)
         if context.hooks.post_uninstall is not None:

@@ -207,17 +207,8 @@ def check_and_prevent_system_drifts(
     # reverse-sync skips them so staged updates are not clobbered, and without --force we must not
     # overwrite host files before the user either applies, rolls back, or forces deployment.
     if not force and state_registry is not None:
-        dirty_staged_pkgs: Tuple[str, ...] = tuple(
-            filter(
-                lambda pkg: (
-                    (pkg_state := state_registry.packages.get(pkg)) is not None
-                    and pkg_state.state == "staged"
-                    and pkg_state.has_been_deployed
-                    and bool(get_git_status_porcelain(workspace_config.install_path, f"{pkg}/"))
-                ),
-                target_pkgs,
-            )
-        )
+        from .package_assertions import check_dirty_staged_pkgs
+        dirty_staged_pkgs: Tuple[str, ...] = check_dirty_staged_pkgs(workspace_config, target_pkgs, state_registry)
         if dirty_staged_pkgs:
             pkg_cmd_str = shlex.join(dirty_staged_pkgs)
             details = ", ".join(f"'{p}'" for p in dirty_staged_pkgs)
@@ -235,6 +226,15 @@ def check_and_prevent_system_drifts(
     sync_res = run_primitive_1_reverse_sync(
         workspace_config, package_names=target_pkgs, missing_ok=True
     )
+    
+    if any(p.status == "FAILED" for p in (sync_res.packages or ())):
+        failed_pkgs = [p.package for p in (sync_res.packages or ()) if p.status == "FAILED"]
+        raise DriftDetectedError(
+            f"❌ [DEPLOY ABORTED] Reverse sync failed for packages: {', '.join(failed_pkgs)}.\n"
+            f"Please check the log for underlying reverse-sync errors (e.g., corrupt configuration files) before retrying.",
+            packages=failed_pkgs
+        )
+
     syncable_pkgs: List[str] = [
         p.package for p in (sync_res.packages or ()) if p.status != "SKIPPED"
     ]
@@ -421,8 +421,8 @@ def execute_staging_step(
         )
         return stage_result, CompletedStep(3, "sandbox_staging")
     except Exception as e:
-        print_emergency_recovery_card(failed_step, str(e), list(target_pkgs))
-        raise mark_logged(MidwayCrashError(f"Midway crash: {failed_step} failed.", packages=list(target_pkgs))) from e
+        print_emergency_recovery_card(failed_step, str(e), list(stage_plan.packages_stage_order))
+        raise mark_logged(MidwayCrashError(f"Midway crash: {failed_step} failed.", packages=list(stage_plan.packages_stage_order))) from e
 
 
 def resolve_packages_to_install(
@@ -513,13 +513,19 @@ def execute_physical_install_step(
         return install_res.packages, CompletedStep(4, "physical_install")
     except Exception as e:
         if isinstance(e, HookExecutionError) and not e.is_fatal:
-            # No rollback needed, so commit the changes here.
+            # No rollback needed: commit packages that finished delivery, but leave packages still
+            # 'staged' (non-fatal pre-hook failure restored their state, or never attempted)
+            # uncommitted so 'drift apply' / 'drift rollback' keep operating on the pending payload.
+            committable_pkgs: List[str] = list(
+                filter(lambda p: install_plan.state_registry.get_package_state(p) != "staged", pkgs_to_install)
+            )
             try:
-                run_primitive_6_commit_install_repo(
-                    workspace_config,
-                    commit_message=f"Deploy Install: Automatically commit deployed changes for {pkgs_install_label}",
-                    target_pkgs=list(pkgs_to_install),
-                )
+                if committable_pkgs:
+                    run_primitive_6_commit_install_repo(
+                        workspace_config,
+                        commit_message=f"Deploy Install: Automatically commit deployed changes for {', '.join(committable_pkgs)}",
+                        target_pkgs=committable_pkgs,
+                    )
             except Exception as commit_err:
                 logger.error(f"Failed to commit install/ repository changes following non-rollback hook failure: {commit_err}")
             logger.error(f"❌ [DEPLOY ABORTED] {failed_step} stopped due to hook failure in '{e.package}'.")
@@ -536,8 +542,8 @@ def execute_physical_install_step(
                 RuntimeError(f"Auto-rollback completed after {failed_step} failed{pkg_suffix}: {detail}")
             ) from e
 
-        print_emergency_recovery_card(failed_step, str(e), list(target_pkgs))
-        raise mark_logged(MidwayCrashError(f"Midway crash: {failed_step} failed.", packages=list(target_pkgs))) from e
+        print_emergency_recovery_card(failed_step, str(e), list(pkgs_to_install))
+        raise mark_logged(MidwayCrashError(f"Midway crash: {failed_step} failed.", packages=list(pkgs_to_install))) from e
 
 
 def execute_install_commit_step(

@@ -31,7 +31,8 @@ Pipeline Architecture:
     Bulk Tree Copy / Move:
         copy_tree / move_tree(src, dst, sudo, chown, resolve_symlinks)
           -> Windows: _tree_op_windows() [Python stdlib shutil + copy_file / remove_tree]
-          -> POSIX:   _tree_op_posix()   [external commands `cp`/`mv`/`chown`/`rm` via run_command]
+          -> POSIX:   _tree_op_posix()   [external commands `cp`/`mv`/`chown`/`rm` via run_command;
+                                          symlink-resolving moves use `cp -p` to keep mode/ownership like `mv`]
 
 Layers (ordered bottom-up by dependency):
     Layer 1: Read-Only Guard, Platform Helpers & Atomic Low-Level Helpers
@@ -42,7 +43,7 @@ Layers (ordered bottom-up by dependency):
         - Platform, Directory & Permission Primitives:
             * clear_readonly(path) -> None: Windows read-only attribute clearing (no-op on POSIX)
             * ensure_dir(path, sudo) -> None: `mkdir -p` with optional POSIX elevation
-            * prune_empty_parents(dir_path, limit_dir) -> None: Removes empty ancestors up to limit_dir
+            * prune_empty_parents(dir_path, limit_dir, sudo) -> None: Removes empty ancestors up to limit_dir
             * copy_permissions(src, dst, sudo) -> None: POSIX chmod mode synchronization
         - Atomic Copy Private Helpers:
             * _atomic_copy_local(src, dst, line_ending, follow_symlinks) -> None
@@ -174,18 +175,27 @@ def assert_writable(path: Path, sudo: bool = False) -> None:
     raise PermissionError(f"Target directory path '{path}' is invalid or inaccessible.")
 
 
-def prune_empty_parents(dir_path: Path, limit_dir: Path) -> None:
-    """Recursively removes empty directories from dir_path up to limit_dir."""
+def prune_empty_parents(dir_path: Path, limit_dir: Path, sudo: bool = False) -> None:
+    """Recursively removes empty directories from dir_path up to limit_dir.
+
+    With `sudo=True` on POSIX, empty directories are removed via elevated `rmdir` so root-owned
+    ancestors (e.g. `sudo = true` backup trees) are pruned too.
+    """
     curr = dir_path.resolve()
     limit = limit_dir.resolve()
+    use_sudo = sudo and sys.platform != "win32"
     while curr and curr != limit and is_relative_to(curr, limit):
         if not (curr.exists() and curr.is_dir()):
             break
         try:
             if any(curr.iterdir()):
                 break
-            curr.rmdir()
-        except OSError:
+            branch(
+                use_sudo,
+                lambda: run_command(["rmdir", curr.as_posix()], sudo=True),
+                curr.rmdir,
+            )
+        except (OSError, subprocess.CalledProcessError):
             break
         curr = curr.parent
 
@@ -574,16 +584,20 @@ def _tree_op_windows(src: Path, dst: Path, move: bool, resolve_symlinks: bool) -
 
 
 def _tree_op_posix(src: Path, dst: Path, sudo: bool, chown: bool, move: bool, resolve_symlinks: bool) -> None:
-    """POSIX tree copy/move using external commands with optional sudo."""
+    """POSIX tree copy/move using external commands with optional sudo.
+
+    A symlink-resolving move is emulated as `cp` + `rm`; it passes `-p` so the copy keeps the
+    original mode, ownership (when elevated), and timestamps exactly like a plain `mv` would.
+    """
     if move and not resolve_symlinks:
         if dst.exists() or dst.is_symlink():
             remove_tree(dst, sudo=sudo)
         cmd = ["mv", src.as_posix(), dst.as_posix()]
     else:
-        if src.is_dir():
-            cmd = ["cp", "-RP" if not resolve_symlinks else "-RL", src.as_posix(), dst.as_posix()]
-        else:
-            cmd = ["cp", "-P" if not resolve_symlinks else "-L", src.as_posix(), dst.as_posix()]
+        recursive_flag = choose(src.is_dir(), "R", "")
+        symlink_flag = choose(resolve_symlinks, "L", "P")
+        preserve_flag = choose(move, "p", "")
+        cmd = ["cp", f"-{recursive_flag}{symlink_flag}{preserve_flag}", src.as_posix(), dst.as_posix()]
 
     run_command(cmd, sudo=sudo)
 
@@ -595,7 +609,7 @@ def _tree_op_posix(src: Path, dst: Path, sudo: bool, chown: bool, move: bool, re
                 chown_cmd = ["chown", "-R", f"{uid}:{gid}", dst.as_posix()]
                 run_command(chown_cmd, sudo=True)
         except Exception as e:
-            logger.warning(f"Failed to chown backup to process owner: {e}")
+            logger.warning(f"Failed to chown '{dst.as_posix()}' to process owner: {e}")
 
     if move and resolve_symlinks:
         del_cmd = ["rm", "-rf", src.as_posix()]

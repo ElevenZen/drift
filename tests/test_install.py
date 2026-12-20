@@ -3134,7 +3134,7 @@ class TestInstallRepo(unittest.TestCase):
         self.assertEqual(ownership[target_a / ".config" / "app.conf"], "pkg_a")
         self.assertEqual(ownership[target_a / "readme.txt"], "pkg_a")
         self.assertEqual(ownership[target_b / "main.py"], "pkg_b")
-        self.assertNotIn(target_a / "ignored.txt", ownership)
+        self.assertEqual(ownership[target_a / "ignored.txt"], "pkg_staging")
 
         # Ownership map excluding pkg_a
         ownership_ex_a = registry.build_destination_ownership_map(exclude_packages=["pkg_a"])

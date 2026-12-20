@@ -921,35 +921,7 @@ class TestStageRepo(unittest.TestCase):
         # Verify file was NOT copied to install/ yet
         self.assertFalse((self.install_dir / "pkg_a" / "new_diff_file.txt").exists())
 
-    def test_stage_defers_sudo_check_when_no_changes(self) -> None:
-        """Verifies that assert_can_escalate is deferred and NOT called if a sudo package has no changes."""
-        from unittest.mock import patch
 
-        # 1. Setup pkg_sudo with sudo = true
-        pkg_sudo_src = self.source_dir / "pkg_sudo"
-        pkg_sudo_src.mkdir(parents=True, exist_ok=True)
-        (pkg_sudo_src / PACKAGE_CONFIG_FILE_NAME).write_text("""
-        [package]
-        name = "pkg_sudo"
-        enable_install = true
-        sudo = true
-        """, encoding="utf-8")
-        (pkg_sudo_src / "sudo_file.txt").write_text("initial sudo content", encoding="utf-8")
-
-        self.workspace_config.packages_enable["pkg_sudo"] = True
-        render_package(self.workspace_config, pkg_sudo_src)
-
-        # Initial staging: changes exist, so assert_can_escalate MUST be called with the sudo package(s)
-        with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo:
-            changes1 = run_primitive_4_stage_render_to_install(self.workspace_config, ["pkg_sudo"])
-            self.assertEqual(len(changes1), 1)
-            mock_sudo.assert_called_once_with(("pkg_sudo",), operation="staging")
-
-        # Second staging with ZERO changes: assert_can_escalate must NOT be called
-        with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo:
-            changes2 = run_primitive_4_stage_render_to_install(self.workspace_config, ["pkg_sudo"])
-            self.assertEqual(len(changes2), 0)
-            mock_sudo.assert_not_called()
 
     def test_package_stage_plan_properties(self) -> None:
         """Verifies PackageStagePlan properties and helper methods."""
@@ -1874,11 +1846,9 @@ pre_install = "{ext_hook_on_host.as_posix()}"
         render_package(self.workspace_config, pkg_sudo_src)
         render_package(self.workspace_config, pkg_other_src)
 
-        # 1. Cold stage (mock assert_can_escalate for sudo package)
-        with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo:
-            res_cold = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo, pkg_other])
-            self.assertEqual(set(res_cold.packages_changed), {pkg_sudo, pkg_other})
-            mock_sudo.assert_called_once()
+        # 1. Cold stage
+        res_cold = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo, pkg_other])
+        self.assertEqual(set(res_cold.packages_changed), {pkg_sudo, pkg_other})
 
         # Verify install/<pkg>/.drift/ excludes render_lock.json and .drift/render/
         for pkg in (pkg_sudo, pkg_other):
@@ -1908,10 +1878,8 @@ pre_install = "{ext_hook_on_host.as_posix()}"
             encoding="utf-8",
         )
 
-        with patch("drift.primitives.stage_repo.assert_can_escalate") as mock_sudo_noop:
-            res_noop = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo])
-            self.assertEqual(res_noop.packages_changed, [])
-            mock_sudo_noop.assert_not_called()
+        res_noop = run_primitive_4_stage_render_to_install(self.workspace_config, [pkg_sudo])
+        self.assertEqual(res_noop.packages_changed, [])
 
         self.assertEqual(load_state_registry(state_file).get_package_state(pkg_sudo), "installed")
 

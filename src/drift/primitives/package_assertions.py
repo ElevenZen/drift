@@ -72,6 +72,7 @@ Pre-flight Assertion Guards:
 Layers:
     Layer 1: Package-level Pre-flight Assertion Primitives
         assert_packages_hooks_exist
+        check_dirty_staged_pkgs
         assert_install_pkg_dirs_clean
         assert_packages_not_in_midway_state
         assert_packages_install_dirs_exist
@@ -177,6 +178,20 @@ def assert_packages_hooks_exist(
             packages=sorted(hook_failures.keys()),
         )
 
+
+def check_dirty_staged_pkgs(workspace_config: WorkspaceConfig, target_pkgs: Iterable[str], state_registry: StateRegistry) -> Tuple[str, ...]:
+    from ..utils.git_utils import get_git_status_porcelain
+    return tuple(
+        filter(
+            lambda pkg: (
+                (pkg_state := state_registry.packages.get(pkg)) is not None
+                and pkg_state.state == "staged"
+                and pkg_state.has_been_deployed
+                and bool(get_git_status_porcelain(workspace_config.install_path, f"{pkg}/"))
+            ),
+            target_pkgs,
+        )
+    )
 
 def assert_install_pkg_dirs_clean(
     install_base: Path,
@@ -393,10 +408,13 @@ def _gather_package_destination_targets(
     target_dir = metadata.get_target_directory()
 
     return [
-        (rel_file, target_dir / encode_dot_prefix(rel_file))
+        (rel_file, _to_host_path(rel_file, target_dir))
         for rel_file in deployable_files
     ]
 
+
+def _to_host_path(rel_file: Path, target_dir: Path) -> Path:
+    return target_dir / encode_dot_prefix(rel_file)
 
 def assert_no_cross_package_conflicts(
     workspace_config: WorkspaceConfig,

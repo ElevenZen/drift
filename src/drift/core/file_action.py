@@ -391,7 +391,7 @@ def _stash_existing_backup(
         return
 
     ensure_dir(stash_dest.parent, sudo)
-    move_tree(backup_dest, stash_dest, sudo, resolve_symlinks=False)
+    move_tree(backup_dest, stash_dest, sudo, chown=False, resolve_symlinks=False)
 
 
 def _backup_resolved_item(
@@ -407,11 +407,11 @@ def _backup_resolved_item(
     _, is_broken = resolve_symlink_target(src)
 
     if is_broken:
-        move_tree(src, backup_dest, sudo, resolve_symlinks=False)
+        move_tree(src, backup_dest, sudo, chown=False, resolve_symlinks=False)
         return
 
     if not is_concrete_dir(src):
-        move_tree(src, backup_dest, sudo, resolve_symlinks=True)
+        move_tree(src, backup_dest, sudo, chown=False, resolve_symlinks=True)
         return
 
     ensure_dir(backup_dest, sudo=sudo)
@@ -438,7 +438,7 @@ def backup_item(
     _stash_existing_backup(backup_dest, backup_package_dir, sudo)
 
     if not resolve_symlinks:
-        move_tree(src, backup_dest, sudo, resolve_symlinks=False)
+        move_tree(src, backup_dest, sudo, chown=False, resolve_symlinks=False)
         return
 
     _backup_resolved_item(src, backup_dest, sudo)
@@ -526,7 +526,7 @@ def _undo_single_wal_action(
                 remove_tree(action.src_path, sudo)
             move_tree(action.dst_path, action.src_path, sudo, chown=False, resolve_symlinks=False)
             if pkg_backup_root.is_dir():
-                prune_empty_parents(action.dst_path.parent, pkg_backup_root)
+                prune_empty_parents(action.dst_path.parent, pkg_backup_root, sudo=sudo)
 
 
 def _restore_single_stash_path(
@@ -545,7 +545,7 @@ def _restore_single_stash_path(
     ensure_dir(dest_item.parent, sudo)
     if dest_item.exists() or dest_item.is_symlink():
         remove_tree(dest_item, sudo)
-    move_tree(stash_item, dest_item, sudo, resolve_symlinks=False)
+    move_tree(stash_item, dest_item, sudo, chown=False, resolve_symlinks=False)
 
 
 def restore_wal_stash(pkg_backup_root: Path, sudo: bool = False) -> None:

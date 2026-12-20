@@ -49,7 +49,7 @@ Layers (ordered bottom-up by dependency):
         gather_single_fcd_reverse_sync_files(fcd, install_pkg_dir, target_dir_path, ignore_handler) -> Tuple[List[Path], List[Path]]
         gather_fcd_reverse_sync_files(install_pkg_dir, target_dir_path, fully_controlled_dirs, ignore_handler) -> Tuple[List[Path], List[Path]]
     Layer 2: Single-Package Planning & Execution Pipelines
-        plan_package_reverse_sync(pkg, install_base, workspace_config) -> PackageReverseSyncPlan
+        plan_package_reverse_sync(pkg, install_base, workspace_config, state_registry) -> PackageReverseSyncPlan
         execute_package_reverse_sync(plan, install_base) -> PackageReverseSyncResult
         reverse_sync_package(pkg, install_base, workspace_config) -> PackageReverseSyncResult
     Layer 3: Multi-Package Workspace Orchestration
@@ -287,6 +287,7 @@ def plan_package_reverse_sync(
     pkg: str,
     install_base: Path,
     workspace_config: WorkspaceConfig,
+    state_registry: Optional[StateRegistry] = None,
 ) -> PackageReverseSyncPlan:
     """Pure planning function that inspects tracked package files and FCDs to compile a PackageReverseSyncPlan.
 
@@ -323,8 +324,8 @@ def plan_package_reverse_sync(
 
     # Load state registry first so packages that were never installed (e.g. fresh `drift stage`)
     # or are in non-installed pending/midway states are never reverse-synced against the host.
-    state_file = workspace_config.install_path / STATE_REGISTRY_FILE_NAME
-    state_registry = load_state_registry(state_file)
+    if state_registry is None:
+        state_registry = load_state_registry(install_base / STATE_REGISTRY_FILE_NAME)
     pkg_state = state_registry.packages.get(pkg)
     if pkg_state is not None and pkg_state.state != "installed":
         if not pkg_state.has_been_deployed:
@@ -467,7 +468,7 @@ def prepare_reverse_sync(
     """Discovers and compiles reverse-sync plans for specific packages (or all installed packages when package_names is empty) without executing changes."""
     install_base = workspace_config.install_path
     if not install_base.exists():
-        logger.warning(f"Install state database directory '{install_base}' does not exist.")
+        logger.warning(f"Install state database directory '{install_base.as_posix()}' does not exist.")
         return ReverseSyncPlan(plans=[])
 
     discovered_packages = workspace_config.filter_install_packages_by_target(
@@ -475,8 +476,9 @@ def prepare_reverse_sync(
         missing_ok=missing_ok,
     )
 
+    state_registry = load_state_registry(install_base / STATE_REGISTRY_FILE_NAME)
     plans = [
-        plan_package_reverse_sync(pkg, install_base, workspace_config)
+        plan_package_reverse_sync(pkg, install_base, workspace_config, state_registry)
         for pkg in discovered_packages
     ]
     return ReverseSyncPlan(plans=plans)
@@ -509,10 +511,10 @@ def run_primitive_1_reverse_sync(
     """Unconditionally pulls configuration state from host system back to install/ for specific packages, or all installed packages when package_names is empty (Primitive 1)."""
     install_base = workspace_config.install_path
     if not install_base.exists():
-        logger.warning(f"Install state database directory '{install_base}' does not exist. Skipping reverse sync.")
+        logger.warning(f"Install state database directory '{install_base.as_posix()}' does not exist. Skipping reverse sync.")
         return ReverseSyncResult(
             status="FAILED",
-            error_message=f"Install state database directory '{install_base}' does not exist.",
+            error_message=f"Install state database directory '{install_base.as_posix()}' does not exist.",
         )
 
     plan = prepare_reverse_sync(workspace_config, package_names, missing_ok=missing_ok)

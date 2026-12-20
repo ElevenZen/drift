@@ -21,9 +21,9 @@ Pipeline Architecture:
          check_is_never_installed_staged, sync_deployed_files, remove_package,
          get_target_migrated_from, build_destination_ownership_map, get_file_owner,
          filter_by_states, get_midway_packages).
-       - StateRegistry.save() delegates to save_state_registry(registry) to write
-         deterministically sorted TOML starting with `syntax_version = 1` and using
-         escaped POSIX paths.
+       - StateRegistry.save() delegates to save_state_registry(registry) to atomically
+         write (file_ops.write_file) deterministically sorted TOML starting with
+         `syntax_version = 1` and using escaped POSIX paths.
 
     3. Transaction & Rollback Eligibility Inspection
        - StateRegistry.get_rollback_eligible_packages loads HEAD once via
@@ -38,13 +38,14 @@ Layers (ordered bottom-up by dependency):
     Layer 1: Package State Model & In-Memory Registry Container
         STATE_REGISTRY_TOP_KEYS, PACKAGE_STATE_KNOWN_KEYS
         PackageState (state, target_directory, last_deployed, install_method, deployed_files, sudo)
-        StateRegistry (query, ownership, manifest sync, state filtering, save)
+        StateRegistry (query, ownership, manifest sync, state filtering, restore_package_state, save)
 
     Layer 2: TOML Parsing, Disk Persistence & Git HEAD Loading
         _parse_package_state_entry(pkg, raw_entry) -> PackageState
         parse_state_registry_content(content, state_file) -> StateRegistry
         load_state_registry(filepath) -> StateRegistry
-        save_state_registry(registry) -> None
+        _format_state_registry_content(registry) -> str
+        save_state_registry(registry) -> None (atomic write_file)
         load_head_state_registry(install_base) -> StateRegistry
 
     Layer 3: Uncommitted Change & Rollback Eligibility Inspection
@@ -68,6 +69,7 @@ from ..utils.config_utils import (
 from ..utils.func_utils import when_not_none
 from ..utils.toml_utils import escape_toml_string, format_toml_key_segment
 from ..utils.path_utils import encode_dot_prefix
+from ..utils.file_ops import write_file
 from ..utils.git_utils import has_uncommitted_modifications
 from ..utils.process_utils import run_command
 from .exceptions import ConfigError
@@ -214,7 +216,7 @@ class StateRegistry:
         for pkg, pkg_state in self.packages.items():
             if pkg in exclude_set:
                 continue
-            if pkg_state.state == "installed" and pkg_state.target_directory is not None:
+            if bool(pkg_state.deployed_files) and pkg_state.target_directory is not None:
                 for rel_file in pkg_state.deployed_files:
                     dst = pkg_state.target_directory / encode_dot_prefix(rel_file)
                     ownership_map[dst] = pkg
@@ -262,6 +264,13 @@ class StateRegistry:
     def remove_package(self, pkg: str) -> None:
         if pkg in self.packages:
             del self.packages[pkg]
+
+    def restore_package_state(self, pkg: str, previous_state: Optional[str]) -> None:
+        """Reverts `pkg` to `previous_state` captured before a transaction (removing the entry when it was unregistered)."""
+        if previous_state is None:
+            self.remove_package(pkg)
+        else:
+            self.set_package_state(pkg, previous_state)
 
     def has_installing_package(self) -> bool:
         """Returns True if any package in the registry is in midway 'installing' state."""
@@ -503,15 +512,10 @@ def load_state_registry(filepath: Path) -> StateRegistry:
     return parse_state_registry_content(content, state_file=filepath)
 
 
-def save_state_registry(registry: StateRegistry) -> None:
-    """Saves the state registry to its associated state_file in canonical versioned TOML format."""
-    if registry.state_file is None:
-        raise ValueError("No state_file path associated with StateRegistry to save.")
-    filepath = registry.state_file
-    filepath.parent.mkdir(parents=True, exist_ok=True)
+def _format_state_registry_content(registry: StateRegistry) -> str:
+    """Renders the registry as deterministically sorted, versioned TOML text (pure, no I/O)."""
     if not registry.packages:
-        filepath.write_text(get_default_state_registry_content(), encoding="utf-8")
-        return
+        return get_default_state_registry_content()
 
     lines: List[str] = [f"{SYNTAX_VERSION_KEY} = {registry.syntax_version}", ""]
     for pkg, pkg_state in sorted(registry.packages.items()):
@@ -529,7 +533,18 @@ def save_state_registry(registry: StateRegistry) -> None:
         if pkg_state.sudo:
             lines.append("sudo = true")
         lines.append("")  # Empty line separator
-    filepath.write_text("\n".join(lines), encoding="utf-8")
+    return "\n".join(lines)
+
+
+def save_state_registry(registry: StateRegistry) -> None:
+    """Atomically saves the state registry to its associated state_file in canonical versioned TOML format.
+
+    Writes through `file_ops.write_file` (temp file + `os.replace`) so a crash, interrupt, or
+    disk-full error mid-write never leaves a truncated `install/state.toml` behind.
+    """
+    if registry.state_file is None:
+        raise ValueError("No state_file path associated with StateRegistry to save.")
+    write_file(registry.state_file, _format_state_registry_content(registry))
 
 
 def load_head_state_registry(install_base: Path) -> StateRegistry:

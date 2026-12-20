@@ -56,7 +56,7 @@
 * `run_primitive_4_stage_render_to_install(workspace_config, target_pkgs=(), options=None) -> StageResult`.
 
 ### [`install_repo.py`](install_repo.py) — Primitive 5 (`drift apply`) & Primitive 6 (`drift install-commit`)
-* `prepare_install(workspace_config, target_pkgs=(), options=None) -> InstallPlan`: Read-only readiness audit (`assert_packages_install_ready`), cross-package conflict check, topological sort, context construction (`PackageInstallContext`), and per-path delivery planning (`plan_package_install`).
+* `prepare_install(workspace_config, target_pkgs=(), options=None) -> InstallPlan`: Read-only readiness audit (`assert_packages_install_ready(..., check_conflicts=...)`), cross-package conflict check, topological sort, context construction (`PackageInstallContext`), and per-path delivery planning (`plan_package_install`).
 * `execute_install(workspace_config, plan: InstallPlan) -> InstallResult`: Deploys packages in topological order (`execute_package_install_impl`), clearing stale WAL, setting `"installing"`, running `pre_install`/`pre_update`, syncing `deployed_files`, applying `FileAction`s with WAL recording (`backup/<pkg>/wal/actions.json`), running `post_install`/`post_update` (respecting `failure_is_fatal`), setting `"installed"`, and triggering whole-batch auto-rollback (`_trigger_batch_auto_rollback`) if a fatal failure occurs under `RollbackPolicy`.
 * `run_primitive_5_install(workspace_config, target_pkgs=(), options=None) -> InstallResult` & `run_primitive_6_commit_install_repo(workspace_config, commit_message, target_pkgs=()) -> bool`.
 

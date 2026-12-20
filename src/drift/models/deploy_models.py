@@ -60,6 +60,10 @@ class DeployOptions(AlwaysTruthy):
     rollback: Optional[RollbackPolicy] = None
     flags: Optional[HookExecFlags] = None
 
+    def __post_init__(self) -> None:
+        if self.no_hooks and self.with_hooks:
+            raise ValueError("Cannot specify both no_hooks and with_hooks.")
+
     def get_hook_flags(self, settings: Optional[SettingsConfig] = None) -> HookExecFlags:
         """Derives HookExecFlags, merging DeployOptions flags with workspace settings."""
         from ..hooks.lifecycle_hooks import resolve_options_hook_flags

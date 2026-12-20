@@ -20,6 +20,8 @@ from tests.test_utils import TestCaseUtilityMixin
 
 
 class TestPlan(TestCaseUtilityMixin, unittest.TestCase):
+
+
     """Test suite verifying full-cycle deployment planning, host drift auditing, and CLI IO."""
 
     def setUp(self) -> None:
@@ -1492,7 +1494,7 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
 
         ws2 = load_workspace_config(self.drift_root)
         prev2 = preview_deploy(ws2, [pkg_name])
-        self.assertEqual(prev2.status, "SUCCESS")
+        self.assertEqual(prev2.status, "SUCCESS", msg=str(prev2.global_errors))
         p2 = prev2.package_previews[pkg_name]
         self.assertIsNone(p2.error)
         assert p2.install_plan is not None

@@ -14,6 +14,8 @@ from tests.test_utils import TestCaseUtilityMixin
 
 
 class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
+
+
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
         self.drift_root = os.path.join(self.temp_dir.name, "drift_workspace")
