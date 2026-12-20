@@ -153,7 +153,7 @@ backup_directory = "backup"
 # ---------------------------------------------------------------------
 # Workspace Behavioral Settings
 # ---------------------------------------------------------------------
-# [settings]
+[settings]
 # Automatically inject non-interactive environment variables during lifecycle hooks (default: true)
 # hook_inject_non_interactive_envs = true
 
