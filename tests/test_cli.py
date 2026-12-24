@@ -1564,6 +1564,86 @@ class TestCLI(TestCaseUtilityMixin, unittest.TestCase):
             ws_cfg.write_text(orig_ws, encoding="utf-8")
             shutil.rmtree(skip_pkg_dir, ignore_errors=True)
 
+    def test_cli_gc_modified_flags_and_plan_gc_dual_backends(self) -> None:
+        """BUG-086 & BUG-087: Verifies `drift gc` modified flags and `drift plan --gc` / `deploy --dry-run --gc` across Typer and Argparse."""
+        from drift.cli.argparse_backend import run_argparse_cli
+        from drift.utils.git_utils import configure_repo_git_user
+
+        ws_cfg = Path(self.drift_root) / "config" / "drift_workspace.toml"
+        orig_ws = ws_cfg.read_text(encoding="utf-8")
+        pkg_a_toml = Path(self.src_dir) / "pkg_a" / "drift_package.toml"
+        orig_pkg_a = pkg_a_toml.read_text(encoding="utf-8")
+        target_dir = Path(self.temp_dir.name).resolve() / "gc_cli_target"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for repo_name in ("render", "install"):
+            configure_repo_git_user(
+                Path(self.drift_root) / repo_name,
+                user_name="test_user",
+                user_email="test@example.com",
+            )
+        try:
+            ws_cfg.write_text(
+                "[workspace]\nsource_directory = 'src'\n[packages.enable]\npkg_a = true\npkg_b = false\n",
+                encoding="utf-8",
+            )
+            pkg_a_toml.write_text(
+                f'[package]\nname = "pkg_a"\ninstall_method = "copy"\ntarget_directory = "{target_dir.as_posix()}"\n',
+                encoding="utf-8",
+            )
+            (Path(self.src_dir) / "pkg_a" / "item.txt").write_text("v1\n", encoding="utf-8")
+
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                main(["-C", self.drift_root, "deploy", "pkg_a"])
+
+            # Disable pkg_a and modify its host file
+            ws_cfg.write_text(
+                "[workspace]\nsource_directory = 'src'\n[packages.enable]\npkg_a = false\npkg_b = false\n",
+                encoding="utf-8",
+            )
+            host_item = target_dir / "item.txt"
+            host_item.write_text("user_edit\n", encoding="utf-8")
+
+            # Both backends: `drift gc --dry-run`, `drift plan --gc`, and `drift deploy --dry-run --gc` exit 3 on modified orphan
+            for runner in (main, run_argparse_cli):
+                for argv in (
+                    ["-C", self.drift_root, "gc", "--dry-run"],
+                    ["-C", self.drift_root, "plan", "--gc"],
+                    ["-C", self.drift_root, "deploy", "--dry-run", "--gc"],
+                ):
+                    with self.subTest(runner=runner.__name__, argv=argv):
+                        with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                            with self.assertRaises(SystemExit) as cm:
+                                runner(argv)
+                            self.assertEqual(cm.exception.code, 3)
+
+                # `drift plan --gc --force` succeeds (exit 0) and renders Garbage Collection Preview
+                buf_plan = StringIO()
+                with patch("sys.stdout", buf_plan), patch("sys.stderr", StringIO()):
+                    runner(["-C", self.drift_root, "plan", "--gc", "--force"])
+                self.assertIn_stripped("Garbage Collection Preview (--gc):", buf_plan.getvalue())
+                self.assertIn_stripped("Orphan package to uninstall (1): pkg_a", buf_plan.getvalue())
+
+                # `drift gc --dry-run --keep-modified` succeeds (exit 0) and prints dry-run summary
+                buf_gc = StringIO()
+                with patch("sys.stdout", buf_gc), patch("sys.stderr", StringIO()):
+                    runner(["-C", self.drift_root, "gc", "--dry-run", "--keep-modified"])
+                self.assertIn_stripped("Orphan package to uninstall (1): pkg_a", buf_gc.getvalue())
+
+                # Mutual exclusion: --keep-modified + --remove-modified fails with exit code 2
+                with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                    with self.assertRaises(SystemExit) as cm_mutex:
+                        runner(["-C", self.drift_root, "gc", "--keep-modified", "--remove-modified"])
+                    self.assertEqual(cm_mutex.exception.code, 2)
+
+            # Live `drift gc --keep-modified` succeeds and preserves user's modified file
+            with patch("sys.stdout", StringIO()), patch("sys.stderr", StringIO()):
+                run_argparse_cli(["-C", self.drift_root, "gc", "--keep-modified"])
+            self.assertEqual(host_item.read_text(encoding="utf-8"), "user_edit\n")
+        finally:
+            ws_cfg.write_text(orig_ws, encoding="utf-8")
+            pkg_a_toml.write_text(orig_pkg_a, encoding="utf-8")
+            (Path(self.src_dir) / "pkg_a" / "item.txt").unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

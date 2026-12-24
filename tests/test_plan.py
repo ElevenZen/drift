@@ -1551,6 +1551,108 @@ RECORDED_INSTALL_DIR = "${{drift_package_install_dir}}"
         finally:
             set_test_mode(True, enable_logging=False)
 
+    def test_plan_gc_previews_orphans_hints_and_handles_modified_drift_and_dep_updates(self) -> None:
+        """BUG-087: drift plan --gc previews orphan uninstalls/purges, detects modified orphan drift, and uses Phase 1 deps."""
+        # 1. Deploy pkg_lib and pkg_app (pkg_app requires pkg_lib)
+        self._setup_package("pkg_lib", {"lib.conf": "lib=1\n"}, install_method="copy")
+        pkg_app_dir = self._setup_package("pkg_app", {"app.conf": "app=1\n"}, deps=["pkg_lib"], install_method="copy")
+        ws = load_workspace_config(self.drift_root)
+        from drift.primitives.deploy_repo import run_primitive_deploy_pipeline
+
+        res_deploy = run_primitive_deploy_pipeline(ws)
+        self.assertEqual(res_deploy.status, "SUCCESS", msg=str(res_deploy.failure))
+
+        # 2. Disable pkg_lib AND edit src/pkg_app/drift_package.toml to drop its dependency on pkg_lib
+        ws_toml = self.drift_root / "config" / "drift_workspace.toml"
+        ws_toml.write_text(
+            ws_toml.read_text(encoding="utf-8").replace("pkg_lib = true", "pkg_lib = false"),
+            encoding="utf-8",
+        )
+        pkg_app_toml = pkg_app_dir / "drift_package.toml"
+        pkg_app_toml.write_text(
+            pkg_app_toml.read_text(encoding="utf-8").replace('dependencies = ["pkg_lib"]', "dependencies = []"),
+            encoding="utf-8",
+        )
+
+        ws2 = load_workspace_config(self.drift_root)
+        # 2a. Without --gc: shows disabled_installed_packages hint, gc_preview is None
+        prev_no_gc = preview_deploy(ws2)
+        self.assertEqual(prev_no_gc.status, "SUCCESS")
+        self.assertIsNone(prev_no_gc.gc_preview)
+        self.assertEqual(prev_no_gc.disabled_installed_packages, ["pkg_lib"])
+        self.assertIn("drift deploy --gc", prev_no_gc.format_text())
+
+        # 2b. With --gc: uses Phase 1 updated pkg_app metadata (no false MissingDependencyError) and previews pkg_lib uninstall
+        prev_gc = preview_deploy(ws2, options=DeployOptions(gc=True))
+        self.assertEqual(prev_gc.status, "SUCCESS", msg=str(prev_gc.global_errors))
+        self.assertIsNotNone(prev_gc.gc_preview)
+        assert prev_gc.gc_preview is not None
+        self.assertEqual(prev_gc.gc_preview.uninstalled_orphans, ["pkg_lib"])
+        self.assertTrue(prev_gc.has_changes)
+        gc_text = prev_gc.format_text(verbose=True)
+        self.assertIn("Garbage Collection Preview (--gc):", gc_text)
+        self.assertIn("Orphan package to uninstall (1): pkg_lib", gc_text)
+        # Host file and install/state.toml remain untouched by plan --gc
+        lib_host_file = self.host_target / "pkg_lib" / "lib.conf"
+        self.assertTrue(lib_host_file.is_file())
+
+        # 3. Locally modify pkg_lib's host file -> plan --gc surfaces DRIFT_DETECTED (with consistent count and no adopt hint)
+        lib_host_file.write_text("local_orphan_edit\n", encoding="utf-8")
+        prev_drift = preview_deploy(ws2, options=DeployOptions(gc=True))
+        self.assertEqual(prev_drift.status, "DRIFT_DETECTED")
+        self.assertEqual(prev_drift.packages_with_drift, ["pkg_lib"])
+        self.assertIn("pkg_lib", prev_drift.drift_warnings)
+        self.assertIn("drift gc --keep-modified", prev_drift.drift_warnings["pkg_lib"])
+        drift_text = prev_drift.format_text()
+        self.assertIn("1 drifted", drift_text)
+        self.assertNotIn("Run 'drift adopt'", drift_text)
+
+        prev_force = preview_deploy(ws2, options=DeployOptions(gc=True, force=True))
+        self.assertEqual(prev_force.status, "SUCCESS", msg=str(prev_force.global_errors))
+        assert prev_force.gc_preview is not None
+        self.assertEqual(prev_force.gc_preview.uninstalled_orphans, ["pkg_lib"])
+
+        # 4. New enabled package requiring disabled orphan pkg_lib is caught by plan --gc as FAILED
+        self._setup_package("pkg_new_dep", {"new.conf": "n=1\n"}, deps=["pkg_lib"], install_method="copy")
+        ws_new_dep = load_workspace_config(self.drift_root)
+        prev_new_dep = preview_deploy(ws_new_dep, options=DeployOptions(gc=True))
+        self.assertEqual(prev_new_dep.status, "FAILED")
+        self.assertTrue(any("pkg_new_dep" in str(e) for e in prev_new_dep.global_errors))
+        # Disable pkg_new_dep so step 5 tests clean all-disabled state
+        ws_toml.write_text(
+            ws_toml.read_text(encoding="utf-8").replace("pkg_new_dep = true", "pkg_new_dep = false"),
+            encoding="utf-8",
+        )
+
+        # 5. Missing orphan pre_uninstall hook is caught by plan --gc unless --no-hooks is passed
+        lib_install_cfg = self.drift_root / "install" / "pkg_lib" / ".drift" / "drift_package.toml"
+        orig_lib_install_cfg = lib_install_cfg.read_text(encoding="utf-8")
+        lib_install_cfg.write_text(
+            orig_lib_install_cfg + '\n[hooks]\npre_uninstall = "drift_hooks/missing_uninst.sh"\n',
+            encoding="utf-8",
+        )
+        try:
+            prev_missing_hook = preview_deploy(ws2, options=DeployOptions(gc=True, force=True))
+            self.assertEqual(prev_missing_hook.status, "FAILED")
+            self.assertTrue(any("missing_uninst.sh" in str(e) for e in prev_missing_hook.global_errors))
+
+            prev_no_hooks = preview_deploy(ws2, options=DeployOptions(gc=True, force=True, no_hooks=True))
+            self.assertEqual(prev_no_hooks.status, "SUCCESS", msg=str(prev_no_hooks.global_errors))
+        finally:
+            lib_install_cfg.write_text(orig_lib_install_cfg, encoding="utf-8")
+
+        # 6. When ALL packages are disabled (0 active packages), plan --gc still runs GC preview
+        ws_toml.write_text(
+            ws_toml.read_text(encoding="utf-8").replace("pkg_app = true", "pkg_app = false"),
+            encoding="utf-8",
+        )
+        ws3 = load_workspace_config(self.drift_root)
+        prev_empty_gc = preview_deploy(ws3, options=DeployOptions(gc=True, force=True))
+        self.assertEqual(prev_empty_gc.status, "SUCCESS", msg=str(prev_empty_gc.global_errors))
+        assert prev_empty_gc.gc_preview is not None
+        self.assertCountEqual(prev_empty_gc.gc_preview.uninstalled_orphans, ["pkg_app", "pkg_lib"])
+        self.assertTrue(prev_empty_gc.has_changes)
+
 
 if __name__ == "__main__":
     unittest.main()

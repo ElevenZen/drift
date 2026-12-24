@@ -79,6 +79,7 @@ from .workspace_models import (
     ComponentStatus,
     DiffResult,
     FileDiffDetail,
+    GcOptions,
     GcResult,
     HealthResult,
     HookResult,
@@ -160,6 +161,7 @@ __all__ = [
     "WorkspaceDeployPreview",
     "DeployPreview",
     # Workspace Primitives & Commands
+    "GcOptions",
     "GcResult",
     "NewPackageResult",
     "PackageEnableResult",

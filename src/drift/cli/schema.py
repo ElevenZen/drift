@@ -420,6 +420,11 @@ def build_completion_schema() -> CompletionSchema:
                         dest="adhoc",
                     ),
                     OptionSpec(
+                        flags=["--gc"],
+                        description="Preview garbage collection (uninstalling disabled/orphan packages and purging stale databases)",
+                        dest="gc",
+                    ),
+                    OptionSpec(
                         flags=["-r", "--reinstall"],
                         description="Simulate full reinstallation of packages",
                         dest="reinstall",
@@ -690,6 +695,28 @@ def build_completion_schema() -> CompletionSchema:
                 positionals=[],
                 options=[
                     OptionSpec(["-n", "--dry-run"], "Simulate the garbage collection without making changes"),
+                    OptionSpec(
+                        flags=["-f", "--force"],
+                        description="Force garbage collection bypassing orphan uninstallation safeguards (includes --no-deps and --remove-modified unless --keep-modified is set)",
+                        dest="force",
+                    ),
+                    OptionSpec(
+                        flags=["--keep-modified"],
+                        description="Keep locally modified files or foreign symlinks of orphan packages on the host instead of aborting or removing them",
+                        dest="keep_modified",
+                        mutex_group="modified_mode",
+                    ),
+                    OptionSpec(
+                        flags=["--remove-modified"],
+                        description="Back up locally modified files or foreign symlinks of orphan packages to backup/<pkg>/deleted/ and remove them",
+                        dest="remove_modified",
+                        mutex_group="modified_mode",
+                    ),
+                    OptionSpec(
+                        flags=["--no-deps"],
+                        description="Bypass dependency checks when uninstalling orphan packages",
+                        dest="no_deps",
+                    ),
                     OptionSpec(
                         flags=["--no-hooks", "--no-hook"],
                         description="Bypass and do not execute package lifecycle hooks",

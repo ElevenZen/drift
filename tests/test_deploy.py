@@ -226,29 +226,85 @@ target_directory = "{self.system_target_dir.as_posix()}"
 
     @patch("drift.primitives.deploy_repo.run_primitive_9_purge_workspace_garbage")
     def test_global_deploy_calls_gc(self, mock_gc) -> None:
-        """Verifies that global deploy skips GC by default and calls GC when DeployOptions(gc=True) is set."""
+        """Verifies that global deploy skips GC by default and calls GC with GcOptions when DeployOptions(gc=True) is set."""
+        from drift.models import GcOptions
+
         # 1. Default global deploy (gc=False) must NOT call GC
         run_primitive_deploy_pipeline(self.workspace_config, packages_to_deploy=())
         mock_gc.assert_not_called()
 
-        # 2. Global deploy with gc=True calls GC with resolved hook flags
+        # 2. Global deploy with gc=True calls GC with resolved GcOptions and command_name='deploy --gc'
         opts_gc = DeployOptions(gc=True)
         run_primitive_deploy_pipeline(self.workspace_config, packages_to_deploy=(), options=opts_gc)
         mock_gc.assert_called_once_with(
             self.workspace_config,
-            dry_run=False,
-            flags=opts_gc.get_hook_flags(settings=self.workspace_config.settings),
+            options=GcOptions(
+                dry_run=False,
+                force=False,
+                no_deps=False,
+                flags=opts_gc.get_hook_flags(settings=self.workspace_config.settings),
+            ),
+            command_name="deploy --gc",
         )
 
         mock_gc.reset_mock()
-        opts_no_hooks = DeployOptions(gc=True, no_hooks=True)
+        opts_no_hooks = DeployOptions(gc=True, no_hooks=True, force=True, no_deps=True)
         run_primitive_deploy_pipeline(self.workspace_config, packages_to_deploy=(), options=opts_no_hooks)
         mock_gc.assert_called_once_with(
             self.workspace_config,
-            dry_run=False,
-            flags=opts_no_hooks.get_hook_flags(settings=self.workspace_config.settings),
+            options=GcOptions(
+                dry_run=False,
+                force=True,
+                no_deps=True,
+                flags=opts_no_hooks.get_hook_flags(settings=self.workspace_config.settings),
+            ),
+            command_name="deploy --gc",
         )
-        self.assertTrue(mock_gc.call_args.kwargs["flags"].no_hooks)
+        self.assertTrue(mock_gc.call_args.kwargs["options"].flags.no_hooks)
+
+    def test_deploy_gc_aborts_on_modified_orphan_preserving_deployed_packages(self) -> None:
+        """Verifies Stage 3 (--gc) aborts with DriftDetectedError on modified orphan files while keeping Stage 2 deployed packages."""
+        from drift.core.constants import ExitCode
+
+        # 1. Deploy pkg_a and pkg_orphan initially
+        pkg_orphan = "pkg_orphan_drift"
+        (self.source_dir / pkg_orphan).mkdir(parents=True, exist_ok=True)
+        (self.source_dir / pkg_orphan / PACKAGE_CONFIG_FILE_NAME).write_text(
+            f'[package]\nname = "{pkg_orphan}"\ninstall_method = "copy"\ntarget_directory = "{self.system_target_dir.as_posix()}"\n',
+            encoding="utf-8",
+        )
+        (self.source_dir / pkg_orphan / "orphan.conf").write_text("v1\n", encoding="utf-8")
+        self.workspace_config.packages_enable[pkg_orphan] = True
+
+        res_init = run_primitive_deploy_pipeline(self.workspace_config)
+        self.assertEqual(res_init.status, "SUCCESS")
+
+        # 2. Edit pkg_a in src/, disable pkg_orphan, and modify pkg_orphan's host file
+        (self.source_dir / "pkg_a" / "test_a.txt").write_text("updated_a\n", encoding="utf-8")
+        self.workspace_config.packages_enable[pkg_orphan] = False
+        orphan_host = self.system_target_dir / "orphan.conf"
+        orphan_host.write_text("local_user_edit\n", encoding="utf-8")
+
+        # 3. deploy --gc deploys pkg_a cleanly in Stage 2, then halts Stage 3 GC on modified orphan
+        res_gc = run_primitive_deploy_pipeline(self.workspace_config, options=DeployOptions(gc=True))
+        self.assertEqual(res_gc.status, "ABORTED_DRIFT")
+        self.assertIsNotNone(res_gc.failure)
+        assert res_gc.failure is not None
+        self.assertEqual(res_gc.failure.step_name, "gc")
+        self.assertEqual(res_gc.failure.exit_code, ExitCode.DRIFT_DETECTED)
+        self.assertEqual(res_gc.failure.recommended_command, "drift gc --keep-modified")
+        self.assertEqual([p.package for p in res_gc.deployed_packages], ["pkg_a"])
+        # Active package update landed on host; modified orphan file was NOT deleted
+        self.assertEqual((self.system_target_dir / "test_a.txt").read_text(encoding="utf-8"), "updated_a\n")
+        self.assertEqual(orphan_host.read_text(encoding="utf-8"), "local_user_edit\n")
+
+        # 4. Passing --force overrides orphan drift protection (backups to deleted/ and removes)
+        res_force = run_primitive_deploy_pipeline(self.workspace_config, options=DeployOptions(gc=True, force=True))
+        self.assertEqual(res_force.status, "SUCCESS")
+        assert res_force.gc is not None
+        self.assertIn(pkg_orphan, res_force.gc.uninstalled_orphans)
+        self.assertFalse(orphan_host.exists())
+        self.assertTrue((self.backup_dir / pkg_orphan / "deleted" / "orphan.conf").is_file())
 
     def test_deploy_pipeline_checks_git_configs(self) -> None:
         """Verifies that deploy pipeline verifies git config user.name and user.email exists."""

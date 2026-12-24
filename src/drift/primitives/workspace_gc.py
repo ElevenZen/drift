@@ -5,13 +5,14 @@ Architecture & Call Chain Overview
 ===============================================================================
 
 Pipeline Architecture:
-    run_primitive_9_purge_workspace_garbage(workspace_config, dry_run=False, flags=None) -> GcResult [Layer 3]
+    run_primitive_9_purge_workspace_garbage(workspace_config, dry_run=False, flags=None, options=None, *, command_name="gc", remaining_metadata_overrides=None) -> GcResult [Layer 3]
         1. Stage 1: Orphan Package Uninstallation:
-            - run_primitive_7_uninstall_packages(workspace_config, package_names=(), options=UninstallOptions(force=True, dry_run=dry_run, flags=flags))
-              (Uninstalls orphaned installed packages: disabled in workspace config, deleted from src/, or configured with enable_install=false)
+            - run_primitive_7_uninstall_packages(workspace_config, package_names=(), options=UninstallOptions(force=opts.force, no_deps=opts.no_deps, keep_modified=opts.keep_modified, remove_modified=opts.remove_modified, dry_run=effective_dry_run, flags=effective_flags), command_name=command_name, remaining_metadata_overrides=remaining_metadata_overrides)
+              (Uninstalls orphaned installed packages: disabled in workspace config, deleted from src/, or configured with enable_install=false; enforces host-drift and remaining-dependency safeguards by default)
         2. Stage 1b: Ghost Package Cleanup in State Registry:
-            - Loads state_registry from install/state.toml and identifies ghost_packages (registered entries whose install/<pkg> directory is missing)
-            - Removes ghost_packages via state_registry.remove_package and persists via state_registry.save() when not dry_run
+            - _purge_ghost_packages(workspace_config, state_registry, excluded_pkgs, dry_run=False) -> List[str] [Layer 2]
+                * Identifies ghost_packages (registered entries absent from excluded_pkgs whose install/<pkg> directory is missing)
+                * Removes ghost_packages via state_registry.remove_package and persists via state_registry.save() when not dry_run
         3. Stage 2: Database Purge (render/, install/, and backup/ WAL):
             - purge_render_folders(workspace_config, dry_run=False) -> List[str] [Layer 2]
                 * filter_candidate_package_dirs [Layer 1]
@@ -38,6 +39,7 @@ Layers (ordered bottom-up by dependency):
         check_has_package_wal_dir
         remove_purged_folders
     Layer 2: Database Purge Handlers
+        _purge_ghost_packages
         purge_render_folders
         purge_install_folders
         purge_redundant_wal_folders
@@ -48,8 +50,9 @@ Layers (ordered bottom-up by dependency):
 
 import logging
 from pathlib import Path
-from typing import List, Optional, Sequence, Iterator, Iterable
+from typing import List, Mapping, Optional, Sequence, Iterator, Iterable
 
+from ..config.package_config import PackageConfig
 from ..config.workspace_config import WorkspaceConfig
 from ..core.state_registry import StateRegistry, load_state_registry
 from ..core.file_action import clear_package_wal
@@ -62,9 +65,10 @@ from ..core.constants import (
 )
 from ..utils.file_inspect import is_concrete_dir
 from ..utils.file_ops import remove_tree
+from ..utils.func_utils import branch, when_none
 from ..utils.git_utils import commit_repo_changes
 from ..hooks.lifecycle_hooks import HookExecFlags
-from ..models import GcResult
+from ..models import GcOptions, GcResult
 
 logger = logging.getLogger(__name__)
 
@@ -245,71 +249,121 @@ def purge_redundant_wal_folders(
     return purged_pkgs
 
 
-def run_primitive_9_purge_workspace_garbage(
+def _purge_ghost_packages(
     workspace_config: WorkspaceConfig,
+    state_registry: StateRegistry,
+    excluded_pkgs: Iterable[str] = (),
     dry_run: bool = False,
-    flags: Optional[HookExecFlags] = None,
-) -> GcResult:
-    """
-    Identifies and removes garbage from the drift workspace databases.
-    1. Uninstalls orphan packages (present in state but disabled in config).
-    2. Removes package folders in render/ and install/ that are disabled, missing from source, or lack config.
-    3. Removes redundant backup/<pkg>/wal/ folders for packages not in an uncommitted/rollback-eligible state.
-    """
-    # --- Part 1: Orphan Package Uninstallation ---
-    # We let run_primitive_7_uninstall_packages handle orphan identification if package_names is empty
-    uninstalled_orphans = run_primitive_7_uninstall_packages(
-        workspace_config, 
-        package_names=(), 
-        options=UninstallOptions(force=True, dry_run=dry_run, flags=flags),
+) -> List[str]:
+    """Identifies and purges ghost state.toml entries whose install/<pkg> directory is missing."""
+    excluded_set = set(excluded_pkgs)
+    ghost_packages: List[str] = list(
+        filter(
+            lambda pkg: pkg not in excluded_set and not (workspace_config.install_path / pkg).is_dir(),
+            state_registry.packages,
+        )
     )
-    if uninstalled_orphans.status != "SUCCESS":
-        raise RuntimeError(uninstalled_orphans.error_message or "Garbage collection orphan uninstallation failed.")
-
-    # --- Part 1b: Purge Ghost Packages from State Registry ---
-    # Registered packages whose directory in install/ is missing
-    state_file = workspace_config.install_path / "state.toml"
-    state_registry = load_state_registry(state_file)
-    ghost_packages = [
-        pkg for pkg in state_registry.packages
-        if not (workspace_config.install_path / pkg).is_dir()
-    ]
-    if ghost_packages:
+    if not ghost_packages:
+        return []
+    if dry_run:
+        for pkg in ghost_packages:
+            logger.info(
+                f"🔍 [DRY RUN] Would remove ghost entry '{pkg}' from state registry "
+                f"(install directory missing)."
+            )
+    else:
         for pkg in ghost_packages:
             logger.warning(
                 f"⚠️  [GC] Package directory missing in install repo for '{pkg}'. "
                 f"Removing ghost entry from state registry."
             )
             state_registry.remove_package(pkg)
-        if not dry_run:
-            state_registry.save()
+        state_registry.save()
+    return ghost_packages
+
+
+def run_primitive_9_purge_workspace_garbage(
+    workspace_config: WorkspaceConfig,
+    dry_run: bool = False,
+    flags: Optional[HookExecFlags] = None,
+    options: Optional[GcOptions] = None,
+    *,
+    command_name: str = "gc",
+    remaining_metadata_overrides: Optional[Mapping[str, PackageConfig]] = None,
+) -> GcResult:
+    """
+    Identifies and removes garbage from the drift workspace databases.
+    1. Uninstalls orphan packages (present in state but disabled in config, respecting host-drift and dependency safeguards unless overridden via GcOptions).
+    2. Removes package folders in render/ and install/ that are disabled, missing from source, or lack config.
+    3. Removes redundant backup/<pkg>/wal/ folders for packages not in an uncommitted/rollback-eligible state.
+    """
+    opts = when_none(options, lambda: GcOptions(dry_run=dry_run, flags=flags))
+    effective_dry_run = opts.dry_run or dry_run
+    effective_flags = when_none(opts.flags, flags)
+
+    # --- Part 1: Orphan Package Uninstallation ---
+    # We let run_primitive_7_uninstall_packages handle orphan identification if package_names is empty
+    uninstalled_orphans = run_primitive_7_uninstall_packages(
+        workspace_config,
+        package_names=(),
+        options=UninstallOptions(
+            force=opts.force,
+            no_deps=opts.no_deps,
+            keep_modified=opts.keep_modified,
+            remove_modified=opts.remove_modified,
+            dry_run=effective_dry_run,
+            flags=effective_flags,
+        ),
+        command_name=command_name,
+        remaining_metadata_overrides=remaining_metadata_overrides,
+    )
+    if uninstalled_orphans.status != "SUCCESS":
+        raise RuntimeError(uninstalled_orphans.error_message or "Garbage collection orphan uninstallation failed.")
+
+    # --- Part 1b: Purge Ghost Packages from State Registry ---
+    # Exclude orphans already handled in Part 1 so dry_run never double-counts a disabled ghost.
+    uninstalled_set = set(uninstalled_orphans)
+    state_file = workspace_config.install_path / "state.toml"
+    state_registry = load_state_registry(state_file)
+    ghost_packages = _purge_ghost_packages(
+        workspace_config,
+        state_registry=state_registry,
+        excluded_pkgs=uninstalled_set,
+        dry_run=effective_dry_run,
+    )
 
     # --- Part 2: Database Folder Purge (Disabled packages, zombie folders, redundant WALs) ---
     # Purge render/
     render_zombies = purge_render_folders(
-        workspace_config, 
-        dry_run=dry_run
+        workspace_config,
+        dry_run=effective_dry_run,
     )
-    
+
     # Purge install/
     install_zombies = purge_install_folders(
         workspace_config,
         state_registry=state_registry,
-        dry_run=dry_run,
+        dry_run=effective_dry_run,
     )
 
-    # Purge redundant backup/<pkg>/wal/ folders
-    purged_wal_pkgs = purge_redundant_wal_folders(
+    # Purge redundant backup/<pkg>/wal/ folders (in dry_run, exclude orphans whose WAL
+    # live Part 1's clean_up_package_directories would already clear)
+    raw_purged_wal_pkgs = purge_redundant_wal_folders(
         workspace_config,
         state_registry=state_registry,
-        dry_run=dry_run,
+        dry_run=effective_dry_run,
+    )
+    purged_wal_pkgs: List[str] = branch(
+        effective_dry_run,
+        lambda: list(filter(lambda pkg: pkg not in uninstalled_set, raw_purged_wal_pkgs)),
+        lambda: raw_purged_wal_pkgs,
     )
 
     render_commit_msg: Optional[str] = None
     install_commit_msg: Optional[str] = None
 
     # --- Part 3: Commit Database Changes ---
-    if not dry_run:
+    if not effective_dry_run:
         if render_zombies:
             fld_word = "folder" if len(render_zombies) == 1 else "folders"
             render_commit_msg = f"GC Purge: Removed {fld_word} {', '.join(render_zombies)}"
@@ -335,24 +389,20 @@ def run_primitive_9_purge_workspace_garbage(
                 target_pkgs=targets,
                 repo_name="install repo"
             )
-    
-    if (
-        not uninstalled_orphans
-        and not render_zombies
-        and not install_zombies
-        and not ghost_packages
-        and not purged_wal_pkgs
-    ):
-        logger.info("✨ Workspace is clean. No garbage detected.")
 
-    return GcResult(
+    result = GcResult(
         command="gc",
         status="SUCCESS",
-        dry_run=dry_run,
+        dry_run=effective_dry_run,
         uninstalled_orphans=list(uninstalled_orphans),
+        purged_ghost_packages=ghost_packages,
         purged_render_zombies=render_zombies,
         purged_install_zombies=install_zombies,
         purged_wal_packages=purged_wal_pkgs,
+        uninstall_result=uninstalled_orphans,
         render_commit_message=render_commit_msg,
-        install_commit_message=install_commit_msg
+        install_commit_message=install_commit_msg,
     )
+    if not result.has_changes:
+        logger.info("✨ Workspace is clean. No garbage detected.")
+    return result

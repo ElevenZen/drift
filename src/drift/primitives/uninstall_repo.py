@@ -600,6 +600,8 @@ def assert_packages_uninstall_ready(
     pkg_config_map: Mapping[str, PackageConfig],
     state_registry: StateRegistry,
     options: UninstallOptions,
+    *,
+    remaining_metadata_overrides: Optional[Mapping[str, PackageConfig]] = None,
 ) -> None:
     """Pre-flight checks for dependencies, sudo permissions, and uninstall hooks before uninstallation.
 
@@ -609,15 +611,26 @@ def assert_packages_uninstall_ready(
         HookMissingError: If any configured uninstall hook files are missing.
     """
     hook_flags = options.get_hook_flags(settings=workspace_config.settings)
+    overrides = remaining_metadata_overrides or {}
 
-    # 1. Dependency integrity check on remaining installed packages
+    # 1. Dependency integrity check on remaining installed (and planned-to-install) packages
     if not (options.force or options.no_deps):
-        all_installed = list(map(lambda pair: pair[0], state_registry.filter_by_states(["installed"])))
-        _, remaining_pkgs = partition(lambda pkg: pkg in packages_to_uninstall, all_installed)
-        remaining_metadata = dict(map(
-                lambda pkg: (pkg, load_package_config_for_uninstall(workspace_config, pkg)),
+        all_installed: Tuple[str, ...] = tuple(map(lambda pair: pair[0], state_registry.filter_by_states(["installed"])))
+        remaining_universe: Tuple[str, ...] = tuple(dict.fromkeys(chain(all_installed, overrides.keys())))
+        _, remaining_pkgs = partition(lambda pkg: pkg in packages_to_uninstall, remaining_universe)
+        remaining_metadata: Dict[str, PackageConfig] = dict(
+            map(
+                lambda pkg: (
+                    pkg,
+                    branch(
+                        pkg in overrides,
+                        lambda: overrides[pkg],
+                        lambda: load_package_config_for_uninstall(workspace_config, pkg),
+                    ),
+                ),
                 remaining_pkgs,
-            ))
+            )
+        )
         assert_no_broken_dependencies_on_uninstall(
             packages_to_uninstall=packages_to_uninstall.keys(),
             remaining_metadata=remaining_metadata,
@@ -673,6 +686,7 @@ def assert_no_uninstall_host_drift(
     contexts: Mapping[str, PackageUninstallContext],
     *,
     detach: bool,
+    command_name: str = "uninstall",
 ) -> None:
     """Read-only guard raising DriftDetectedError when unshared host target paths diverge from install/."""
     drifted_by_pkg: Dict[str, Tuple[Tuple[Path, HostFileDriftKind], ...]] = dict(
@@ -698,13 +712,21 @@ def assert_no_uninstall_host_drift(
     action_verb = choose(detach, "detachment", "uninstallation")
     detach_flag = choose(detach, " --detach", "")
     remove_effect = choose(detach, "replace them with copies", "remove them")
+    hint_example = branch(
+        command_name == "gc",
+        lambda: "e.g. 'drift gc --keep-modified' or 'drift gc --remove-modified'",
+        command_name == "deploy --gc",
+        lambda: "e.g. 'drift gc --keep-modified', 'drift gc --remove-modified', or 'drift deploy --gc --force'",
+        lambda: (
+            f"e.g. 'drift uninstall {pkgs_arg}{detach_flag} --keep-modified' or "
+            f"'drift uninstall {pkgs_arg}{detach_flag} --remove-modified'"
+        ),
+    )
     raise DriftDetectedError(
         f"Locally modified or foreign host files detected before {action_verb}:\n"
         f"{details}\n"
         f"Pass '--keep-modified' to keep these files on the host, or '--remove-modified' (included in '--force') "
-        f"to back them up to backup/<pkg>/deleted/ and {remove_effect} "
-        f"(e.g. 'drift uninstall {pkgs_arg}{detach_flag} --keep-modified' or "
-        f"'drift uninstall {pkgs_arg}{detach_flag} --remove-modified').",
+        f"to back them up to backup/<pkg>/deleted/ and {remove_effect} ({hint_example}).",
         packages=drifted_pkgs,
     )
 
@@ -765,6 +787,9 @@ def prepare_uninstall_packages(
     workspace_config: WorkspaceConfig,
     package_names: Sequence[str] = (),
     options: Optional[UninstallOptions] = None,
+    *,
+    command_name: str = "uninstall",
+    remaining_metadata_overrides: Optional[Mapping[str, PackageConfig]] = None,
 ) -> UninstallPlan:
     """Discovers, validates, and prepares packages for uninstallation or detachment.
 
@@ -820,6 +845,7 @@ def prepare_uninstall_packages(
         pkg_config_map=pkg_config_map,
         state_registry=state_registry,
         options=opts,
+        remaining_metadata_overrides=remaining_metadata_overrides,
     )
 
     # 5. Resolve reverse topological order for uninstallation
@@ -853,6 +879,7 @@ def prepare_uninstall_packages(
             drift_partitions=drift_partitions,
             contexts=contexts,
             detach=opts.detach,
+            command_name=command_name,
         )
 
     # 9. Compile declarative per-package uninstall plans from precomputed drift partitions
@@ -957,12 +984,17 @@ def run_primitive_7_uninstall_packages(
     workspace_config: WorkspaceConfig,
     package_names: Sequence[str] = (),
     options: Optional[UninstallOptions] = None,
+    *,
+    command_name: str = "uninstall",
+    remaining_metadata_overrides: Optional[Mapping[str, PackageConfig]] = None,
 ) -> UninstallResult:
     """Uninstalls or detaches specific packages (or all orphaned disabled packages when package_names is empty) from the system (Primitive 7)."""
     plan = prepare_uninstall_packages(
         workspace_config=workspace_config,
         package_names=package_names,
         options=options,
+        command_name=command_name,
+        remaining_metadata_overrides=remaining_metadata_overrides,
     )
     if not plan.packages_to_uninstall:
         if package_names:

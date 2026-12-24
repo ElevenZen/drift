@@ -5,9 +5,9 @@ from __future__ import annotations
 import shlex
 from dataclasses import dataclass, field
 from enum import Enum
-from itertools import chain
+from itertools import chain, starmap
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..core.constants import InstallMethod, PackageTier
 from ..core.exceptions import ConfigError
@@ -19,19 +19,56 @@ from ..core.file_action import (
     format_action_summary,
 )
 from ..core.folder_diff import FolderDiff
+from ..core.mixins import AlwaysTruthy
 from ..core.serialization import SerializableModel, assert_valid_drift_root
 from ..utils.config_utils import check_bool_fields
-from ..utils.func_utils import choose, branch, when_none, when_not_none
+from ..utils.func_utils import choose, branch, pluralize, when_none, when_not_none
 from ..utils.git_utils import GitStatusChanges
 from ..utils.path_utils import check_is_partially_anchored_path
+from .uninstall_models import UninstallResult
 
 if TYPE_CHECKING:
     from ..config.package_hooks import HookSpec
+    from ..hooks.lifecycle_hooks import HookExecFlags
 
 
 # =============================================================================
 # Primitive 9: Workspace Garbage Collection
 # =============================================================================
+
+@dataclass(frozen=True)
+class GcOptions(AlwaysTruthy):
+    """Configuration options controlling workspace garbage collection (Primitive 9)."""
+    dry_run: bool = False
+    force: bool = False
+    no_deps: bool = False
+    keep_modified: bool = False
+    remove_modified: bool = False
+    flags: Optional[HookExecFlags] = None
+
+    def __post_init__(self) -> None:
+        self.validate()
+
+    def validate(self) -> None:
+        """Validates GcOptions invariants:
+        - `dry_run`, `force`, `no_deps`, `keep_modified`, and `remove_modified` must be strict `bool` instances.
+        - `keep_modified` and `remove_modified` are mutually exclusive.
+        Collects all independent errors and raises ConfigError.
+        """
+        bool_errs = check_bool_fields(
+            self,
+            ("dry_run", "force", "no_deps", "keep_modified", "remove_modified"),
+            prefix="GcOptions.",
+        )
+        mutex_err = choose(
+            self.keep_modified is True and self.remove_modified is True,
+            "Cannot specify both '--keep-modified' and '--remove-modified'.",
+            None,
+        )
+        errors = tuple(filter(None, (*bool_errs, mutex_err)))
+        if errors:
+            raise ConfigError("\n".join(errors))
+
 
 @dataclass
 class GcResult(SerializableModel):
@@ -39,12 +76,82 @@ class GcResult(SerializableModel):
     status: str = "SUCCESS"  # "SUCCESS", "FAILED"
     dry_run: bool = False
     uninstalled_orphans: List[str] = field(default_factory=list)
+    purged_ghost_packages: List[str] = field(default_factory=list)
     purged_render_zombies: List[str] = field(default_factory=list)
     purged_install_zombies: List[str] = field(default_factory=list)
     purged_wal_packages: List[str] = field(default_factory=list)
+    uninstall_result: Optional[UninstallResult] = None
     render_commit_message: Optional[str] = None
     install_commit_message: Optional[str] = None
     error_message: Optional[str] = None
+
+    @property
+    def has_changes(self) -> bool:
+        """Returns True if garbage collection performed or planned any uninstall or purge operations."""
+        return bool(
+            self.uninstalled_orphans
+            or self.purged_ghost_packages
+            or self.purged_render_zombies
+            or self.purged_install_zombies
+            or self.purged_wal_packages
+        )
+
+    def format_text(self, verbose: bool = False) -> str:
+        """Formats garbage collection results or dry-run preview for human-readable terminal output."""
+        if not self.has_changes:
+            return "✨ Workspace is clean. No garbage detected."
+
+        def _format_section(
+            prefix: str,
+            items: Sequence[str],
+            dry_tmpl: str,
+            live_tmpl: str,
+            singular: str,
+            plural: Optional[str] = None,
+        ) -> Tuple[str, ...]:
+            if not items:
+                return ()
+            n = len(items)
+            noun = pluralize(n, singular, plural)
+            label = choose(self.dry_run, dry_tmpl, live_tmpl).format(noun=noun)
+            return (f"{prefix}{label} ({n}): {', '.join(items)}",)
+
+        orphan_header = _format_section(
+            "  🗑️  ",
+            self.uninstalled_orphans,
+            "Orphan {noun} to uninstall",
+            "Uninstalled orphan {noun}",
+            "package",
+        )
+        orphan_plans: Tuple[str, ...] = branch(
+            bool(self.uninstalled_orphans)
+            and self.uninstall_result is not None
+            and bool(self.uninstall_result.packages)
+            and (self.dry_run or verbose),
+            lambda: tuple(
+                map(
+                    lambda pkg_res: "\n".join(
+                        f"     {ln}" for ln in pkg_res.plan.format_text(verbose=verbose).splitlines()
+                    ),
+                    self.uninstall_result.packages,  # type: ignore[union-attr]
+                )
+            ),
+            lambda: (),
+        )
+        purge_specs = (
+            ("  👻 ", self.purged_ghost_packages, "Ghost state.toml {noun} to purge", "Purged ghost state.toml {noun}", "entry", "entries"),
+            ("  📁 ", self.purged_render_zombies, "Render {noun} to purge", "Purged render {noun}", "folder", None),
+            ("  📁 ", self.purged_install_zombies, "Install {noun} to purge", "Purged install {noun}", "folder", None),
+            ("  🧹 ", self.purged_wal_packages, "Redundant WAL {noun} to purge", "Purged redundant WAL {noun}", "folder", None),
+        )
+        lines: Tuple[str, ...] = tuple(
+            chain(
+                orphan_header,
+                orphan_plans,
+                chain.from_iterable(starmap(_format_section, purge_specs)),
+            )
+        )
+        return "\n".join(lines)
 
 
 # =============================================================================

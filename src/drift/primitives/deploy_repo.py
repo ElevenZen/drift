@@ -16,10 +16,10 @@ Pipeline Architecture:
                 * Purges redundant WAL backups (purge_redundant_wal_folders)
                 * Runs interleaved 5-step deployment (execute_sequential_compile_and_apply [Layer 3])
             - Optional Garbage Collection (when options.gc):
-                * run_primitive_9_purge_workspace_garbage
+                * execute_gc_step [Layer 2] -> run_primitive_9_purge_workspace_garbage
             - Otherwise inspects remaining disabled-but-installed packages
               (check_disabled_installed_packages [Layer 1]) and logs hint
-              (format_disabled_installed_packages_hint [Layer 1])
+              (deploy_models.format_disabled_installed_packages_hint)
             - Logs summary (format_deploy_summary [Layer 1])
             -> Returns DeployResult(status="SUCCESS", ...)
 
@@ -80,7 +80,6 @@ Layers (ordered bottom-up by dependency):
         resolve_packages_to_install
         check_disabled_installed_packages
         format_deploy_summary
-        format_disabled_installed_packages_hint
     Layer 2: Sentinel Audit & Atomic Pipeline Step Executors
         check_and_prevent_system_drifts
         execute_render_step
@@ -90,6 +89,7 @@ Layers (ordered bottom-up by dependency):
         prepare_physical_install_step
         execute_physical_install_step
         execute_install_commit_step
+        execute_gc_step
     Layer 3: Interleaved Compile-and-Apply & Pipeline Orchestration
         execute_sequential_compile_and_apply
         execute_deploy_pipeline
@@ -151,8 +151,10 @@ from ..models import (
     DeployFailure,
     DeployResult,
     PackageInstallResult,
+    GcOptions,
     GcResult,
 )
+from ..models.deploy_models import format_disabled_installed_packages_hint
 
 logger = logging.getLogger(__name__)
 
@@ -731,18 +733,37 @@ def format_deploy_summary(
     )
 
 
-def format_disabled_installed_packages_hint(
-    disabled_installed_pkgs: Sequence[str],
-) -> Optional[str]:
-    """Formats a non-destructive hint when disabled packages remain installed on the host."""
-    if not disabled_installed_pkgs:
-        return None
-    pkgs_csv = ", ".join(disabled_installed_pkgs)
-    pkgs_args = shlex.join(disabled_installed_pkgs)
-    return (
-        f"💡 Hint: Installed package(s) [{pkgs_csv}] are currently disabled in workspace config. "
-        f"Run 'drift deploy --gc', 'drift gc', or 'drift uninstall {pkgs_args}' to uninstall them."
+def execute_gc_step(
+    workspace_config: WorkspaceConfig,
+    options: DeployOptions,
+    deployed_packages: Sequence[PackageInstallResult],
+    completed_steps: Sequence[CompletedStep],
+) -> GcResult:
+    """Executes optional Stage 3 garbage collection, preserving Stage 2 outcomes if GC aborts."""
+    logger.info("🧹 Performing deployment garbage collection...")
+    gc_options = GcOptions(
+        dry_run=False,
+        force=options.force,
+        no_deps=options.no_deps,
+        flags=options.get_hook_flags(settings=workspace_config.settings),
     )
+    try:
+        return run_primitive_9_purge_workspace_garbage(
+            workspace_config,
+            options=gc_options,
+            command_name="deploy --gc",
+        )
+    except Exception as gc_err:
+        if deployed_packages:
+            logger.info(format_deploy_summary(deployed_packages))
+            logger.error(
+                "⚠️  Stage 2 package deployment succeeded and was committed, "
+                "but Stage 3 (--gc) aborted."
+            )
+        setattr(gc_err, "_deploy_stage", "gc")
+        setattr(gc_err, "_deployed_packages", list(deployed_packages))
+        setattr(gc_err, "_completed_steps", list(completed_steps))
+        raise
 
 
 def execute_deploy_pipeline(
@@ -798,14 +819,7 @@ def execute_deploy_pipeline(
     # Optional Stage 3 Garbage Collection (only when --gc is explicitly requested)
     gc_res: Optional[GcResult] = branch(
         opts.gc,
-        lambda: (
-            logger.info("🧹 Performing deployment garbage collection..."),
-            run_primitive_9_purge_workspace_garbage(
-                workspace_config,
-                dry_run=False,
-                flags=opts.get_hook_flags(settings=workspace_config.settings),
-            ),
-        )[1],
+        lambda: execute_gc_step(workspace_config, opts, deployed_packages, completed_steps),
         lambda: None,
     )
 
@@ -864,46 +878,79 @@ def run_primitive_deploy_pipeline(
         is_disabled_pkg = isinstance(cause, PackageDisabledError)
         is_missing_dep = isinstance(cause, MissingDependencyError)
         is_safeguard = isinstance(cause, SafeguardError)
+        is_gc_stage = getattr(e, "_deploy_stage", None) == "gc"
+        prior_deployed: List[PackageInstallResult] = list(getattr(e, "_deployed_packages", ()))
+        prior_steps: List[CompletedStep] = list(getattr(e, "_completed_steps", ()))
         requires_rollback = is_midway_crash or is_midway
-        if is_drift:
-            next_action = NextActionType.ADOPT_OR_FORCE
-            rec_cmd = "drift adopt"
-        elif requires_rollback:
-            next_action = NextActionType.ROLLBACK
-            rollback_pkgs = list(getattr(cause, "packages", None) or packages_to_deploy or ())
-            rec_cmd = f"drift rollback {shlex.join(rollback_pkgs)}".strip()
-        elif is_disabled_pkg:
-            next_action = NextActionType.FIX_TEMPLATE
-            safeguard_pkgs = list(getattr(cause, "packages", None) or packages_to_deploy or ())
-            rec_cmd = f"drift deploy --adhoc {shlex.join(safeguard_pkgs)}".strip()
-        elif is_missing_dep:
-            next_action = NextActionType.FIX_TEMPLATE
-            dep_pkgs = list(getattr(cause, "packages", None) or packages_to_deploy or ())
-            rec_cmd = f"drift deploy --no-deps {shlex.join(dep_pkgs)}".strip()
-        elif is_safeguard:
-            next_action = NextActionType.FIX_TEMPLATE
-            safeguard_pkgs = list(getattr(cause, "packages", None) or packages_to_deploy or ())
-            rec_cmd = f"drift deploy --force {shlex.join(safeguard_pkgs)}".strip()
-        else:
-            next_action = NextActionType.FIX_TEMPLATE
-            rec_cmd = "drift deploy"
+        affected_pkgs_arg = shlex.join(list(getattr(cause, "packages", None) or packages_to_deploy or ()))
 
+        def _with_pkgs(prefix: str) -> str:
+            return f"{prefix} {affected_pkgs_arg}".strip()
+
+        next_action, rec_cmd, alt_cmd = branch(
+            is_drift,
+            lambda: (
+                NextActionType.ADOPT_OR_FORCE,
+                choose(is_gc_stage, "drift gc --keep-modified", "drift adopt"),
+                choose(is_gc_stage, "drift gc --remove-modified", None),
+            ),
+            requires_rollback,
+            lambda: (NextActionType.ROLLBACK, _with_pkgs("drift rollback"), None),
+            is_disabled_pkg,
+            lambda: (NextActionType.FIX_TEMPLATE, _with_pkgs("drift deploy --adhoc"), None),
+            is_missing_dep,
+            lambda: (
+                NextActionType.FIX_TEMPLATE,
+                branch(is_gc_stage, lambda: "drift gc --no-deps", lambda: _with_pkgs("drift deploy --no-deps")),
+                None,
+            ),
+            is_safeguard,
+            lambda: (
+                NextActionType.FIX_TEMPLATE,
+                branch(is_gc_stage, lambda: "drift gc --force", lambda: _with_pkgs("drift deploy --force")),
+                None,
+            ),
+            lambda: (
+                NextActionType.FIX_TEMPLATE,
+                choose(is_gc_stage, "drift gc", "drift deploy"),
+                None,
+            ),
+        )
+
+        step_index = choose(is_gc_stage, 6, (is_drift or is_midway or is_disabled_pkg), 0, 1)
+        step_name = choose(
+            is_gc_stage,
+            "gc",
+            (is_drift or is_midway),
+            "sentinel_drift_check",
+            is_disabled_pkg,
+            "disabled_package_check",
+            "pipeline_execution",
+        )
+        fail_pkg: Optional[str] = branch(
+            bool(packages_to_deploy) and len(packages_to_deploy) == 1 and not is_gc_stage,
+            lambda: packages_to_deploy[0],
+            lambda: None,
+        )
         fail = DeployFailure(
-            step_index=0 if (is_drift or is_midway or is_disabled_pkg) else 1,
-            step_name="sentinel_drift_check" if (is_drift or is_midway) else ("disabled_package_check" if is_disabled_pkg else "pipeline_execution"),
-            package=packages_to_deploy[0] if (packages_to_deploy and len(packages_to_deploy) == 1) else None,
+            step_index=step_index,
+            step_name=step_name,
+            package=fail_pkg,
             error_message=err_str,
             error_type=type(cause).__name__,
             requires_rollback=requires_rollback,
             next_action_type=next_action,
             recommended_command=rec_cmd,
+            alternative_command=alt_cmd,
             exit_code=getattr(cause, "exit_code", ExitCode.GENERAL_ERROR),
         )
         return DeployResult(
             command="deploy",
-            status="ABORTED_DRIFT" if is_drift else "FAILED",
+            status=choose(is_drift, "ABORTED_DRIFT", "FAILED"),
             is_global_deploy=(not packages_to_deploy),
             target_packages=list(packages_to_deploy or ()),
-            failure=fail
+            deployed_packages=prior_deployed,
+            completed_steps=prior_steps,
+            failure=fail,
         )
 

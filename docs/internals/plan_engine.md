@@ -105,9 +105,10 @@ preview_deploy(workspace_config, target_pkgs, options: DeployOptions)
 │       ├── PackageInstallContext.from_package(install_workspace_config, ...)
 │       └── plan_package_install(context, deployable_files, deployed_files, ...) -> (install_plans, install_errors)
 │
-└── Phase 4: Result Assembly & Presentation
+└── Phase 4: Optional GC Preview & Result Assembly
+    ├── execute_plan_gc_phase (when options.gc=True; dry-run GC with Phase 1 remaining_metadata_overrides)
     ├── assemble_package_deploy_preview -> Dict[str, PackageDeployPreview]
-    └── WorkspaceDeployPreview(status, format_text, to_dict, global_errors, drift_warnings)
+    └── WorkspaceDeployPreview(status, format_text, to_dict, global_errors, drift_warnings, gc_preview, disabled_installed_packages)
 ```
 
 ---

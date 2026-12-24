@@ -570,8 +570,19 @@ def execute_status(
         sys.exit(ExitCode.DRIFT_DETECTED)
 
 
-def execute_gc(drift_root: Path, dry_run: bool = False, json_mode: bool = False, no_hooks: bool = False) -> None:
+def execute_gc(
+    drift_root: Path,
+    dry_run: bool = False,
+    force: bool = False,
+    keep_modified: bool = False,
+    remove_modified: bool = False,
+    no_deps: bool = False,
+    json_mode: bool = False,
+    no_hooks: bool = False,
+    verbose: bool = False,
+) -> None:
     """Core function to garbage collect orphans and purge databases, shared by both CLI backends."""
+    from ..models import GcOptions
     from ..primitives.workspace_gc import run_primitive_9_purge_workspace_garbage
     from ..hooks.lifecycle_hooks import HookExecFlags
 
@@ -579,11 +590,25 @@ def execute_gc(drift_root: Path, dry_run: bool = False, json_mode: bool = False,
     assert_workspace_healthy(drift_root, command_name="gc")
     workspace_config = load_workspace_config_default(drift_root)
     flags = HookExecFlags(no_hooks=no_hooks, streaming=not json_mode)
+    options = GcOptions(
+        dry_run=dry_run,
+        force=force,
+        no_deps=no_deps,
+        keep_modified=keep_modified,
+        remove_modified=remove_modified,
+        flags=flags,
+    )
     res = run_primitive_9_purge_workspace_garbage(
-        workspace_config, dry_run=dry_run, flags=flags
+        workspace_config,
+        options=options,
+        command_name="gc",
     )
     if json_mode:
         print(res.to_json())
+    elif dry_run:
+        text = res.format_text(verbose=verbose)
+        if text:
+            print(text)
 
 
 def execute_adopt(

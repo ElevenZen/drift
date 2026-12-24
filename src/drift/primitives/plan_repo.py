@@ -44,13 +44,18 @@ Pipeline Architecture:
                   resolve_options_hook_flags), PackageInstallContext.from_package, and
                   plan_package_install (with target_migrated_from)
 
-    3. Preview Assembly & Status Aggregation:
+    3. Preview Assembly, Optional GC Preview & Status Aggregation:
         assemble_package_deploy_preview(...) [Layer 3]
             - Combines reverse_sync_plan, render_plan, stage_plan, install_plan, first phase error,
               and host drift_warning (filter_display_actions) into PackageDeployPreview
+        execute_plan_gc_phase(workspace_config, options, compiled_install_metadata) [Layer 3]
+            - When options.gc is True, runs read-only run_primitive_9_purge_workspace_garbage
+              (passing Phase 3 compiled_install_metadata as remaining_metadata_overrides) and maps
+              orphan DriftDetectedError into drift_warnings and other errors into global_errors
         preview_deploy [Layer 4]
-            - Aggregates package_previews, drift_warnings, and global_errors into
-              WorkspaceDeployPreview (status: "FAILED" | "DRIFT_DETECTED" | "SUCCESS")
+            - Aggregates package_previews, gc_preview (or disabled_installed_packages hint when
+              not options.gc), drift_warnings, and global_errors into WorkspaceDeployPreview
+              (status: "FAILED" | "DRIFT_DETECTED" | "SUCCESS")
 
 -------------------------------------------------------------------------------
 Layers (ordered bottom-up by dependency):
@@ -62,8 +67,9 @@ Layers (ordered bottom-up by dependency):
         execute_plan_render_phase
         execute_plan_stage_phase
         execute_plan_install_phase
-    Layer 3: Single Package Preview Assembly
+    Layer 3: Single Package Preview Assembly & GC Preview
         assemble_package_deploy_preview
+        execute_plan_gc_phase
     Layer 4: Workspace Deploy Preview Orchestration
         preview_deploy
 ===============================================================================
@@ -85,10 +91,13 @@ from ..core.constants import (
     PACKAGE_CONFIG_FILE_NAME,
     STATE_REGISTRY_FILE_NAME,
 )
+from ..core.exceptions import DriftDetectedError
 from ..core.file_action import filter_display_actions
 from ..core.state_registry import load_state_registry, StateRegistry
-from ..utils.func_utils import branch, format_counted_items, pluralize, star_filter
+from ..utils.func_utils import branch, choose, format_counted_items, pluralize, star_filter
 from ..models import (
+    GcOptions,
+    GcResult,
     PackageDeployPreview,
     WorkspaceDeployPreview,
     PackageReverseSyncPlan,
@@ -111,7 +120,8 @@ from .install_repo import (
     PackageInstallContext,
     plan_package_install,
 )
-from .deploy_repo import DeployOptions
+from .deploy_repo import DeployOptions, check_disabled_installed_packages
+from .workspace_gc import run_primitive_9_purge_workspace_garbage
 
 logger = logging.getLogger(__name__)
 
@@ -330,7 +340,7 @@ def execute_plan_install_phase(
     state_registry: StateRegistry,
     stage_plans: Mapping[str, PackageStagePlan] = {},
     skipped_pkgs: FrozenSet[str] = frozenset(),
-) -> Tuple[Dict[str, PackageInstallPlan], Dict[str, str], List[Exception]]:
+) -> Tuple[Dict[str, PackageInstallPlan], Dict[str, str], List[Exception], Dict[str, PackageConfig]]:
     """Executes host install planning package-by-package with batch cross-package conflict validation."""
     global_errors: List[Exception] = []
 
@@ -347,7 +357,7 @@ def execute_plan_install_phase(
         )
     )
     if not eligible_pkgs:
-        return {}, {}, global_errors
+        return {}, {}, global_errors, {}
 
     # Point install_directory at canonical render/ while preserving install_path_mask
     # so host delivery planning inspects freshly rendered payloads without touching install/.
@@ -382,7 +392,7 @@ def execute_plan_install_phase(
     )
     ready_pkgs = list(filter(install_metadata_map.__contains__, eligible_pkgs))
     if not ready_pkgs:
-        return {}, meta_errors, global_errors
+        return {}, meta_errors, global_errors, {}
 
     # Gate hook existence validation strictly on --no-hooks (not --with-hooks) so default
     # `drift plan` catches missing hook scripts and binaries just like live `drift deploy`.
@@ -467,7 +477,7 @@ def execute_plan_install_phase(
             star_filter(lambda _pkg, _plan, err: err is not None, install_outcomes),
         )
     )
-    return install_plans, {**meta_errors, **plan_errors}, global_errors
+    return install_plans, {**meta_errors, **plan_errors}, global_errors, install_metadata_map
 
 
 # =====================================================================
@@ -513,6 +523,46 @@ def assemble_package_deploy_preview(
         drift_warning=drift_warning,
         error=error_obj,
     )
+
+
+def execute_plan_gc_phase(
+    workspace_config: WorkspaceConfig,
+    options: DeployOptions,
+    compiled_install_metadata: Mapping[str, PackageConfig],
+) -> Tuple[Optional[GcResult], Dict[str, str], List[Exception]]:
+    """Previews optional Stage 3 garbage collection without mutating host files or databases."""
+    if not options.gc:
+        return None, {}, []
+
+    # Gate orphan uninstall hook existence validation strictly on --no-hooks (matching
+    # execute_plan_install_phase), while keeping dry_run=True so hooks never execute.
+    gc_hook_flags = resolve_options_hook_flags(
+        options.flags,
+        settings=workspace_config.settings,
+        dry_run=True,
+        no_cache=options.no_cache,
+        fallback_no_hooks=options.no_hooks,
+    )
+    gc_options = GcOptions(
+        dry_run=True,
+        force=options.force,
+        no_deps=options.no_deps,
+        flags=gc_hook_flags,
+    )
+    try:
+        gc_res = run_primitive_9_purge_workspace_garbage(
+            workspace_config,
+            options=gc_options,
+            command_name="deploy --gc",
+            remaining_metadata_overrides=compiled_install_metadata,
+        )
+        return gc_res, {}, []
+    except DriftDetectedError as e:
+        affected: Tuple[str, ...] = tuple(e.packages or ())
+        drift_key = branch(len(affected) == 1, lambda: affected[0], lambda: "gc")
+        return None, {drift_key: str(e)}, []
+    except Exception as e:
+        return None, {}, [e]
 
 
 # =====================================================================
@@ -568,11 +618,32 @@ def preview_deploy(
 
     if not discovered_pkgs:
         logger.info("No active packages selected or enabled for deployment planning.")
+        gc_preview, gc_drifts, gc_errors = execute_plan_gc_phase(
+            workspace_config=workspace_config,
+            options=opts,
+            compiled_install_metadata={},
+        )
+        disabled_installed = branch(
+            opts.gc,
+            lambda: [],
+            lambda: check_disabled_installed_packages(workspace_config),
+        )
+        empty_status = choose(
+            bool(gc_errors),
+            "FAILED",
+            bool(gc_drifts) and not opts.force,
+            "DRIFT_DETECTED",
+            "SUCCESS",
+        )
         return WorkspaceDeployPreview(
             command=command_name,
-            status="SUCCESS",
+            status=empty_status,
             packages_install_order=[],
             package_previews={},
+            global_errors=gc_errors,
+            drift_warnings=gc_drifts,
+            gc_preview=gc_preview,
+            disabled_installed_packages=disabled_installed,
         )
 
     install_base = workspace_config.install_path
@@ -642,7 +713,7 @@ def preview_deploy(
         )
 
     # Phase 3: Physical Install Planning (via install_path_mask pointing at canonical render/)
-    install_plans, install_errors, install_global_errors = execute_plan_install_phase(
+    install_plans, install_errors, install_global_errors, compiled_install_metadata = execute_plan_install_phase(
         workspace_config=workspace_config,
         packages_order=packages_install_order,
         pkg_metadata=pkg_metadata,
@@ -679,12 +750,33 @@ def preview_deploy(
 
     global_errors = list(install_global_errors)
 
+    # Phase 4 (Optional): Garbage Collection Preview (--gc)
+    gc_preview, gc_drifts, gc_errors = execute_plan_gc_phase(
+        workspace_config=workspace_config,
+        options=opts,
+        compiled_install_metadata=compiled_install_metadata,
+    )
+    drift_warnings = {
+        **drift_warnings,
+        **dict(star_filter(lambda pkg, _warn: pkg not in drift_warnings, gc_drifts.items())),
+    }
+    global_errors: List[Exception] = [*install_global_errors, *gc_errors]
+
+    disabled_installed = branch(
+        opts.gc,
+        lambda: [],
+        lambda: list(filter(lambda p: p not in discovered_pkgs, check_disabled_installed_packages(workspace_config))),
+    )
+
     # 8. Determine overall preview status
-    status = "SUCCESS"
-    if any(p.error is not None for p in package_previews.values()) or global_errors:
-        status = "FAILED"
-    elif drift_warnings and not opts.force:
-        status = "DRIFT_DETECTED"
+    has_errors = any(p.error is not None for p in package_previews.values()) or bool(global_errors)
+    status = choose(
+        has_errors,
+        "FAILED",
+        bool(drift_warnings) and not opts.force,
+        "DRIFT_DETECTED",
+        "SUCCESS",
+    )
 
     return WorkspaceDeployPreview(
         command=command_name,
@@ -693,4 +785,6 @@ def preview_deploy(
         package_previews=package_previews,
         global_errors=global_errors,
         drift_warnings=drift_warnings,
+        gc_preview=gc_preview,
+        disabled_installed_packages=disabled_installed,
     )

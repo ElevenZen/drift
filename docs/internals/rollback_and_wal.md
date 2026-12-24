@@ -152,7 +152,7 @@ Implemented in [`src/drift/primitives/workspace_gc.py`](../../src/drift/primitiv
 
 1. **Stage 1 — Orphan Package Uninstallation (`filter_uninstallable_packages` via `run_primitive_7_uninstall_packages`)**:
    * Identifies packages marked `"installed"` in `install/state.toml` that are disabled in `drift_workspace.toml` (`not is_package_enabled(pkg)`), missing a source package configuration in `src/`, or configured with `enable_install = false`.
-   * Executes **Primitive 7 (`run_primitive_7_uninstall_packages`)** with `UninstallOptions(force=True, dry_run=dry_run, flags=flags)`.
+   * Executes **Primitive 7 (`run_primitive_7_uninstall_packages`)** with `UninstallOptions` derived from [`GcOptions`](../../src/drift/models/workspace_models.py) (`force=opts.force, no_deps=opts.no_deps, keep_modified=opts.keep_modified, remove_modified=opts.remove_modified, dry_run=effective_dry_run, flags=effective_flags`). By default (`force=False`), enforces both host-drift protection (`DriftDetectedError`, exit code `3`, resolved via `--keep-modified`, `--remove-modified`, or `--force`) and remaining-package dependency protection (`MissingDependencyError`, exit code `2`, bypassed via `--no-deps` or `--force`).
 2. **Stage 1b — Ghost Package Registry Purge**:
    * Removes entries from `install/state.toml` whose `install/<pkg>/` directory is missing on disk, and commits `state.toml`.
 3. **Stage 2 — Database & WAL Folder Purge**:

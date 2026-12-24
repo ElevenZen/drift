@@ -77,7 +77,7 @@ Layers (ordered bottom-up by dependency):
             * handle_status(ctx, packages, list_only)
             * handle_diff(ctx, packages, template, system, side_by_side, stat)
               -- maps flags to WorkspaceDiffType
-            * handle_gc(ctx, dry_run, no_hooks)
+            * handle_gc(ctx, dry_run, force, keep_modified, remove_modified, no_deps, no_hooks)
             * handle_repair(ctx, dry_run)
         - Static Docs, Completion & Guidance Stub (no workspace discovery):
             * handle_help(ctx, topic, raw, list_topics) -- forces json_mode=False in error boundary
@@ -588,13 +588,27 @@ def handle_diff(
 def handle_gc(
     ctx: Any,
     dry_run: bool = False,
-    no_hooks: bool = False
+    force: bool = False,
+    keep_modified: bool = False,
+    remove_modified: bool = False,
+    no_deps: bool = False,
+    no_hooks: bool = False,
 ) -> None:
     """Identify and uninstall orphan packages (present in state but disabled in config)."""
     cli_ctx = _extract_cli_context(ctx)
     with cli_error_boundary(json_mode=cli_ctx.json_mode, use_rich=cli_ctx.use_rich, raw_errors=cli_ctx.raw_errors):
         drift_root = cli_ctx.get_drift_root()
-        execute_gc(drift_root, dry_run=dry_run, json_mode=cli_ctx.json_mode, no_hooks=no_hooks)
+        execute_gc(
+            drift_root,
+            dry_run=dry_run,
+            force=force,
+            keep_modified=keep_modified,
+            remove_modified=remove_modified,
+            no_deps=no_deps,
+            json_mode=cli_ctx.json_mode,
+            no_hooks=no_hooks,
+            verbose=cli_ctx.verbose,
+        )
 
 
 def handle_repair(

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import shlex
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, Iterable, List, Optional, Sequence, TYPE_CHECKING
 
 from ..core.constants import ExitCode, InstallMethod, RollbackPolicy
 from ..core.file_action import (
@@ -289,6 +290,20 @@ class PackageDeployPreview(SerializableModel):
         return data
 
 
+def format_disabled_installed_packages_hint(
+    disabled_installed_pkgs: Sequence[str],
+) -> Optional[str]:
+    """Formats a non-destructive hint when disabled packages remain installed on the host."""
+    if not disabled_installed_pkgs:
+        return None
+    pkgs_csv = ", ".join(disabled_installed_pkgs)
+    pkgs_args = shlex.join(disabled_installed_pkgs)
+    return (
+        f"💡 Hint: Installed package(s) [{pkgs_csv}] are currently disabled in workspace config. "
+        f"Run 'drift deploy --gc', 'drift gc', or 'drift uninstall {pkgs_args}' to uninstall them."
+    )
+
+
 @dataclass
 class WorkspaceDeployPreview(SerializableModel):
     """Full-cycle deployment preview and execution plan across the workspace."""
@@ -298,10 +313,14 @@ class WorkspaceDeployPreview(SerializableModel):
     package_previews: Dict[str, PackageDeployPreview] = field(default_factory=dict)
     global_errors: List[Exception] = field(default_factory=list)
     drift_warnings: Dict[str, str] = field(default_factory=dict)
+    gc_preview: Optional[GcResult] = None
+    disabled_installed_packages: List[str] = field(default_factory=list)
 
     @property
     def has_changes(self) -> bool:
-        return any(p.has_changes for p in self.package_previews.values())
+        return any(p.has_changes for p in self.package_previews.values()) or (
+            self.gc_preview is not None and self.gc_preview.has_changes
+        )
 
     @property
     def has_drift(self) -> bool:
@@ -327,8 +346,9 @@ class WorkspaceDeployPreview(SerializableModel):
 
     @property
     def packages_with_drift(self) -> List[str]:
-        drifted = list(filter(lambda pkg: self.package_previews[pkg].has_drift, self.package_previews))
-        return self._order_package_names(drifted)
+        active_drifted = list(filter(lambda pkg: self.package_previews[pkg].has_drift, self.package_previews))
+        extra_drifted = list(filter(lambda pkg: pkg not in self.package_previews, self.drift_warnings))
+        return self._order_package_names(active_drifted) + extra_drifted
 
     @property
     def packages_with_errors(self) -> List[str]:
@@ -374,7 +394,10 @@ class WorkspaceDeployPreview(SerializableModel):
             lines.append("⚠️  Drift Warnings:")
             for pkg, warn in self.drift_warnings.items():
                 lines.append(f"  • {pkg}: {warn}")
-            lines.append("     💡 Host changes detected. Run 'drift adopt' to absorb changes into src/ or pass '--force' to overwrite.")
+            # GC orphan uninstall warnings already embed their own `drift gc` flags, so emit
+            # the `drift adopt` hint only when at least one planned target package drifted.
+            if any(p.has_drift for p in self.package_previews.values()):
+                lines.append("     💡 Host changes detected. Run 'drift adopt' to absorb changes into src/ or pass '--force' to overwrite.")
         for pkg in self.packages_install_order:
             if pkg in self.package_previews:
                 p = self.package_previews[pkg]
@@ -388,6 +411,13 @@ class WorkspaceDeployPreview(SerializableModel):
         unchanged = self.packages_unchanged
         if unchanged and not show_all and not verbose:
             lines.append(f"✨ {len(unchanged)} package(s) unchanged: {', '.join(unchanged)}")
+        if self.gc_preview is not None:
+            lines.append("🧹 Garbage Collection Preview (--gc):")
+            lines.append(self.gc_preview.format_text(verbose=verbose))
+        elif self.disabled_installed_packages:
+            hint_msg = format_disabled_installed_packages_hint(self.disabled_installed_packages)
+            if hint_msg is not None:
+                lines.append(hint_msg)
         if self.global_errors or self.packages_with_errors:
             lines.append("💥 Real deployment pipeline will fail due to detected errors.")
         return "\n".join(lines)

@@ -535,6 +535,144 @@ class TestWorkspaceGc(unittest.TestCase):
         self.assertEqual(res2.status, "SUCCESS")
         self.assertEqual(res2.uninstalled_orphans, [])
 
+    def _setup_installed_copy_pkg(self, pkg: str, files: dict, dependencies: list = None, enabled: bool = True) -> None:
+        """Helper to install and commit a copy-mode package in install/ and system_target_dir."""
+        from drift.core.constants import InstallMethod
+        from drift.core.state_registry import PackageState, load_state_registry
+
+        deps_line = f"dependencies = {dependencies!r}\n" if dependencies else ""
+        pkg_toml = (
+            f'[package]\nname = "{pkg}"\ninstall_method = "copy"\n'
+            f'target_directory = "{self.system_target_dir.as_posix()}"\n{deps_line}'
+        )
+        (self.source_dir / pkg).mkdir(parents=True, exist_ok=True)
+        (self.source_dir / pkg / PACKAGE_CONFIG_FILE_NAME).write_text(pkg_toml, encoding="utf-8")
+        (self.install_dir / pkg / DRIFT_INTERNAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+        (self.install_dir / pkg / DRIFT_INTERNAL_DIR_NAME / PACKAGE_CONFIG_FILE_NAME).write_text(pkg_toml, encoding="utf-8")
+        for rel_name, content in files.items():
+            (self.install_dir / pkg / rel_name).write_text(content, encoding="utf-8")
+            (self.system_target_dir / rel_name).write_text(content, encoding="utf-8")
+
+        self.workspace_config.packages_enable[pkg] = enabled
+        state_file = self.install_dir / "state.toml"
+        reg = load_state_registry(state_file)
+        reg.packages[pkg] = PackageState(
+            state="installed",
+            target_directory=self.system_target_dir,
+            install_method=InstallMethod.COPY,
+            deployed_files=[Path(k) for k in files],
+        )
+        reg.save()
+        subprocess.run(["git", "add", "."], cwd=self.install_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"Install {pkg}"], cwd=self.install_dir, check=True, capture_output=True)
+
+    def test_gc_aborts_on_modified_orphan_host_file_and_supports_keep_or_remove_modified(self) -> None:
+        """BUG-086: drift gc enforces host-drift protection by default, and honors keep_modified / remove_modified / force."""
+        from drift.core.exceptions import ConfigError, DriftDetectedError
+        from drift.models import GcOptions
+
+        with self.assertRaises(ConfigError):
+            GcOptions(keep_modified=True, remove_modified=True)
+
+        pkg = "pkg_mod_orphan"
+        self._setup_installed_copy_pkg(pkg, {"clean.conf": "clean\n", "edited.conf": "orig\n"}, enabled=False)
+        edited_host = self.system_target_dir / "edited.conf"
+        clean_host = self.system_target_dir / "clean.conf"
+        edited_host.write_text("user_modified\n", encoding="utf-8")
+
+        # 1. Default GC (and dry-run GC) must abort with DriftDetectedError and suggest drift gc flags
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run):
+                with self.assertRaises(DriftDetectedError) as ctx:
+                    run_primitive_9_purge_workspace_garbage(self.workspace_config, dry_run=dry_run)
+                self.assertIn("drift gc --keep-modified", str(ctx.exception))
+                self.assertIn("drift gc --remove-modified", str(ctx.exception))
+                self.assertTrue(edited_host.is_file())
+                self.assertTrue(clean_host.is_file())
+
+        # 2. keep_modified=True keeps modified host file, removes clean sibling, and purges package from state
+        res_keep = run_primitive_9_purge_workspace_garbage(
+            self.workspace_config,
+            options=GcOptions(keep_modified=True),
+        )
+        self.assertEqual(res_keep.status, "SUCCESS")
+        self.assertEqual(res_keep.uninstalled_orphans, [pkg])
+        self.assertFalse(clean_host.exists())
+        self.assertEqual(edited_host.read_text(encoding="utf-8"), "user_modified\n")
+
+        # 3. remove_modified=True backs up modified host file to backup/<pkg>/deleted/ and removes it
+        pkg2 = "pkg_rm_orphan"
+        self._setup_installed_copy_pkg(pkg2, {"edited2.conf": "orig2\n"}, enabled=False)
+        edited2 = self.system_target_dir / "edited2.conf"
+        edited2.write_text("user_modified_2\n", encoding="utf-8")
+        res_rm = run_primitive_9_purge_workspace_garbage(
+            self.workspace_config,
+            options=GcOptions(remove_modified=True),
+        )
+        self.assertEqual(res_rm.status, "SUCCESS")
+        self.assertEqual(res_rm.uninstalled_orphans, [pkg2])
+        self.assertFalse(edited2.exists())
+        self.assertEqual(
+            (self.backup_dir / pkg2 / BackupSubfolder.DELETED / "edited2.conf").read_text(encoding="utf-8"),
+            "user_modified_2\n",
+        )
+
+    def test_gc_enforces_remaining_dependency_check_unless_no_deps_or_force(self) -> None:
+        """BUG-086: drift gc refuses to uninstall an orphan required by a remaining installed package unless no_deps/force."""
+        from drift.core.exceptions import MissingDependencyError
+        from drift.models import GcOptions
+
+        self._setup_installed_copy_pkg("pkg_lib", {"lib.conf": "lib\n"}, enabled=False)
+        self._setup_installed_copy_pkg("pkg_app", {"app.conf": "app\n"}, dependencies=["pkg_lib"], enabled=True)
+
+        with self.assertRaises(MissingDependencyError):
+            run_primitive_9_purge_workspace_garbage(self.workspace_config)
+        self.assertTrue((self.system_target_dir / "lib.conf").is_file())
+
+        res_no_deps = run_primitive_9_purge_workspace_garbage(
+            self.workspace_config,
+            options=GcOptions(no_deps=True),
+        )
+        self.assertEqual(res_no_deps.status, "SUCCESS")
+        self.assertEqual(res_no_deps.uninstalled_orphans, ["pkg_lib"])
+        self.assertFalse((self.system_target_dir / "lib.conf").exists())
+
+    def test_gc_result_tracks_ghost_packages_and_formats_dry_run_text(self) -> None:
+        """GcResult populates purged_ghost_packages, uninstall_result, has_changes, and format_text()."""
+        from drift.core.state_registry import PackageState, StateRegistry
+
+        self._setup_installed_copy_pkg("pkg_orphan_txt", {"a.conf": "a\n"}, enabled=False)
+        self.workspace_config.packages_enable["pkg_ghost_txt"] = True
+        self.workspace_config.packages_enable["pkg_disabled_ghost"] = False
+        self._create_pkg_wal("pkg_orphan_txt")
+        state_file = self.install_dir / "state.toml"
+        reg = StateRegistry(
+            packages={
+                "pkg_orphan_txt": PackageState(
+                    state="installed",
+                    target_directory=self.system_target_dir,
+                    deployed_files=[Path("a.conf")],
+                ),
+                "pkg_ghost_txt": PackageState(state="installed"),
+                "pkg_disabled_ghost": PackageState(state="installed"),
+            },
+            state_file=state_file,
+        )
+        reg.save()
+
+        res = run_primitive_9_purge_workspace_garbage(self.workspace_config, dry_run=True)
+        self.assertTrue(res.has_changes)
+        # Disabled ghost is handled by Part 1 uninstall and NOT double-counted in purged_ghost_packages;
+        # orphan's WAL is cleared by Part 1 uninstall and NOT double-counted in purged_wal_packages.
+        self.assertCountEqual(res.uninstalled_orphans, ["pkg_orphan_txt", "pkg_disabled_ghost"])
+        self.assertEqual(res.purged_ghost_packages, ["pkg_ghost_txt"])
+        self.assertNotIn("pkg_orphan_txt", res.purged_wal_packages)
+        self.assertIsNotNone(res.uninstall_result)
+        text = res.format_text(verbose=True)
+        self.assertIn("Orphan packages to uninstall (2):", text)
+        self.assertIn("Ghost state.toml entry to purge (1): pkg_ghost_txt", text)
+        self.assertIn("Package 'pkg_orphan_txt':", text)
+
 
 if __name__ == "__main__":
     unittest.main()
