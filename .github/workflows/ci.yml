@@ -167,8 +167,17 @@ jobs:
 
       - name: Verify Installed Completion Files
         run: |
-          test -f "$HOME/.local/share/bash-completion/completions/drift"
-          test -f "$HOME/.local/share/zsh/site-functions/_drift"
-          test -f "$HOME/.config/fish/completions/drift.fish"
-          test -f "$HOME/.config/nushell/completions/drift.nu"
+          DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+          CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+          test -f "$DATA_HOME/bash-completion/completions/drift"
+          test -f "$DATA_HOME/zsh/site-functions/_drift"
+          test -f "$CONFIG_HOME/fish/completions/drift.fish"
+          if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+            NU_COMPLETION="$XDG_CONFIG_HOME/nushell/autoload/drift.nu"
+          elif [[ "${RUNNER_OS:-}" == "macOS" ]]; then
+            NU_COMPLETION="$HOME/Library/Application Support/nushell/autoload/drift.nu"
+          else
+            NU_COMPLETION="$HOME/.config/nushell/autoload/drift.nu"
+          fi
+          test -f "$NU_COMPLETION"
           echo "All shell completion files verified successfully on disk!"
