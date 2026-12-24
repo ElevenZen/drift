@@ -31,6 +31,21 @@ This document is Drift's permanent record of **open, deferred, and fixed enginee
 
 ## 2. Fixed Bugs (Newest First)
 
+### Batch 4 — GC Host-Drift/Dependency Safeguards & `drift plan --gc` Preview (`712d5b3`)
+
+Discovered during rollback-scope design review at **`0c311cc`**, fixed and hardened through two-stage (`logic-reuse-auditor` + `aesthetic-diff-refiner`) review in **`712d5b3`** (also synced CI Nushell autoload completion verification in `c00c275`).
+
+| ID | Severity | Subsystem | Summary | Found At | Fixed In | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| `BUG-086` | High | `workspace_gc.py`, `uninstall_repo.py`, `deploy_repo.py`, `cli/` | `drift gc` / `drift deploy --gc` hardcoded `UninstallOptions(force=True)`, silently bypassing orphan host-drift and remaining-dependency safeguards | `0c311cc` | `712d5b3` | `test_gc.py`, `test_deploy.py`, `test_cli.py` |
+| `BUG-087` | Medium | `plan_repo.py`, `deploy_models.py`, `workspace_models.py`, `cli/` | `drift plan` lacked `--gc` and `drift deploy --dry-run --gc` silently ignored `opts.gc` without previewing orphan uninstalls, ghost entries, zombies, or orphan drift | `0c311cc` | `712d5b3` | `test_plan.py`, `test_gc.py`, `test_cli.py` |
+
+**Profound Postmortems (Batch 4):**
+- **`BUG-086` (`workspace_gc.py`, `deploy_repo.py`)**: Passing hardcoded `UninstallOptions(force=True)` inside `run_primitive_9_purge_workspace_garbage()` silently activated `remove_modified=True` and `no_deps=True` after Milestone 34 introduced uninstall host-drift protection, wiping locally edited orphan host files and breaking active dependents. **Fix:** Introduced frozen `GcOptions` + orthogonal `--keep-modified` / `--remove-modified` / `--no-deps` / `--force` flags on `drift gc`, enforced both safeguards by default, formatted command-accurate error hints (`drift gc` vs `drift deploy --gc`), and preserved Stage 2 `deployed_packages` when Stage 3 `--gc` aborts in `deploy_repo.py`.
+- **`BUG-087` (`plan_repo.py`, `deploy_models.py`, `workspace_models.py`)**: `handle_deploy(..., dry_run=True, gc=True)` forwarded `gc=True` into `DeployOptions`, which `preview_deploy()` never read, and `drift plan` did not expose `--gc`. **Fix:** Added `--gc` on `drift plan`, `execute_plan_gc_phase()` using Phase 3 `compiled_install_metadata` (handling newly-planned dependents, dropped dependencies, and missing orphan uninstall hooks via `resolve_options_hook_flags`), `GcResult.purged_ghost_packages` / `uninstall_result` / `format_text()`, and `WorkspaceDeployPreview.gc_preview` + `disabled_installed_packages`.
+
+---
+
 ### Batch 3 — Post-Fix Cold-Context Audit (Waves 1–4 Re-Audit) & `adopt --dry-run` Render Buffer (`1be1145`)
 
 Audited immediately after Waves 1–4 landed via 2 parallel cold-context `logic-reuse-auditor` runs (`c4684f7`, `d3d6576`, `96727f1`, `d1a9013`) followed by 2 short-window `aesthetic-diff-refiner` passes; all resolved in **`1be1145`** with 12 new regression tests in `tests/test_post_fix_regressions.py`.
